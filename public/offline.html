@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#0A192F" />
+    <title>Offline — ABHAY BATCH</title>
+    <style>
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: #0A192F;
+        color: #FFFFFF;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+      }
+      .card {
+        width: 100%;
+        max-width: 400px;
+        background: #112240;
+        border: 1px solid rgba(251, 191, 36, 0.25);
+        border-radius: 20px;
+        padding: 28px 24px;
+        text-align: center;
+      }
+      .logo {
+        width: 72px;
+        height: 72px;
+        border-radius: 16px;
+        margin: 0 auto 16px;
+        display: block;
+      }
+      h1 {
+        margin: 0 0 8px;
+        font-size: 20px;
+        color: #FBBF24;
+      }
+      p {
+        margin: 0 0 20px;
+        font-size: 14px;
+        line-height: 1.5;
+        color: #CBD5E1;
+      }
+      button {
+        appearance: none;
+        border: none;
+        background: #F59E0B;
+        color: #0A192F;
+        font-weight: 700;
+        font-size: 14px;
+        padding: 12px 24px;
+        border-radius: 12px;
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <img class="logo" src="/pwa-192x192.png" alt="ABHAY BATCH Logo" />
+      <h1>You're Offline</h1>
+      <p>
+        ABHAY BATCH needs an active connection to load new live classes, tests, and account updates. Reconnect to continue studying.
+      </p>
+      <button type="button" onclick="window.location.reload()">Try Again</button>
+    </main>
+  </body>
+</html>

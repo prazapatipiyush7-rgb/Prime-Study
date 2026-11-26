@@ -1,0 +1,1920 @@
+import 'dotenv/config';
+import express from 'express';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { createServer as createViteServer } from 'vite';
+import { db, UPLOADS_DIR, generateId, nextStudentCode } from './server/db.ts';
+import {
+  buildValidPdfBuffer,
+  clearSessionCookie,
+  extractSession,
+  hashOtp,
+  hashPassword,
+  isValidHttpOrLocalUrl,
+  normalizeMobile,
+  resolveSafeUploadPath,
+  setSessionCookie,
+  signSessionToken,
+  verifyCsrfIfCookieAuth,
+  verifyPassword,
+} from './server/security.ts';
+import { createZipBuffer, type ZipEntryInput } from './server/zip.ts';
+
+interface AuthenticatedRequest extends express.Request {
+  authUser?: {
+    id: string;
+    student_code: string;
+    full_name: string;
+    mobile: string;
+    email: string;
+    role: 'student' | 'admin';
+    avatar_url: string;
+    class_name: string;
+    batch_name: string;
+    is_active: number;
+    created_at: string;
+    updated_at: string;
+  };
+}
+
+function getEffectiveLiveStatus(row: {
+  scheduled_start: string;
+  scheduled_end: string;
+  status_override: string;
+}): 'live' | 'upcoming' | 'completed' {
+  if (row.status_override === 'live') return 'live';
+  if (row.status_override === 'upcoming') return 'upcoming';
+  if (row.status_override === 'completed') return 'completed';
+  const now = Date.now();
+  const start = Date.parse(row.scheduled_start);
+  const end = Date.parse(row.scheduled_end);
+  if (!Number.isNaN(start) && !Number.isNaN(end)) {
+    if (now < start) return 'upcoming';
+    if (now >= start && now <= end) return 'live';
+    return 'completed';
+  }
+  return 'upcoming';
+}
+
+function sanitizeUser(row: AuthenticatedRequest['authUser']) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    studentCode: row.student_code,
+    fullName: row.full_name,
+    mobile: row.mobile,
+    email: row.email || '',
+    role: row.role,
+    avatarUrl: row.avatar_url || '',
+    className: row.class_name,
+    batchName: row.batch_name,
+    isActive: row.is_active === 1,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function requireAuth(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction): void {
+  const session = extractSession(req);
+  if (!session) {
+    res.status(401).json({ error: 'Authentication required. Please log in.' });
+    return;
+  }
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(session.userId) as
+    | AuthenticatedRequest['authUser']
+    | undefined;
+  if (!user || user.is_active !== 1) {
+    clearSessionCookie(res);
+    res.status(401).json({ error: 'Account unavailable or disabled.' });
+    return;
+  }
+  req.authUser = user;
+  next();
+}
+
+function requireAdmin(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction): void {
+  requireAuth(req, res, () => {
+    if (req.authUser?.role !== 'admin') {
+      res.status(403).json({ error: 'Administrator privileges required.' });
+      return;
+    }
+    next();
+  });
+}
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '25mb' }));
+  app.use('/api', verifyCsrfIfCookieAuth);
+
+  // ==================== AUTH ROUTES ====================
+  app.post('/api/auth/request-otp', (req, res) => {
+    const mobile = normalizeMobile(req.body?.mobile);
+    const purpose = String(req.body?.purpose || 'signup');
+    if (!mobile) {
+      res.status(400).json({ error: 'Please enter a valid 10-digit Indian mobile number.' });
+      return;
+    }
+    if (!['signup', 'login', 'reset', 'change_mobile'].includes(purpose)) {
+      res.status(400).json({ error: 'Invalid OTP purpose.' });
+      return;
+    }
+
+    const existingUser = db.prepare('SELECT id FROM users WHERE mobile = ?').get(mobile) as { id: string } | undefined;
+    if (purpose === 'signup' && existingUser) {
+      res.status(409).json({ error: 'This mobile number is already registered. Please log in.' });
+      return;
+    }
+    if ((purpose === 'login' || purpose === 'reset') && !existingUser) {
+      res.status(404).json({ error: 'No student account found with this mobile number.' });
+      return;
+    }
+    if (purpose === 'change_mobile' && existingUser) {
+      res.status(409).json({ error: 'This mobile number is already linked to another account.' });
+      return;
+    }
+
+    const otp = String(crypto.randomInt(100000, 999999));
+    const codeHash = hashOtp(mobile, otp);
+    const expiresAt = Date.now() + 10 * 60 * 1000;
+    const nowIso = new Date().toISOString();
+
+    db.prepare('UPDATE otp_codes SET used = 1 WHERE mobile = ? AND purpose = ? AND used = 0').run(mobile, purpose);
+    db.prepare(`
+      INSERT INTO otp_codes (id, mobile, purpose, code_hash, expires_at, attempts, used, created_at)
+      VALUES (?, ?, ?, ?, ?, 0, 0, ?)
+    `).run(generateId('otp'), mobile, purpose, codeHash, expiresAt, nowIso);
+
+    // Return OTP preview code when SMS gateway is not configured so interactive verification works end-to-end
+    const smsConfigured = Boolean(process.env.SMS_GATEWAY_URL);
+    res.json({
+      success: true,
+      message: `6-digit OTP sent to +91 ${mobile}. Valid for 10 minutes.`,
+      ...(smsConfigured ? {} : { previewOtp: otp }),
+    });
+  });
+
+  function verifyAndConsumeOtp(mobile: string, purpose: string, otpInput: unknown): { ok: boolean; error?: string } {
+    const code = typeof otpInput === 'string' ? otpInput.trim() : '';
+    if (!/^\d{6}$/.test(code)) {
+      return { ok: false, error: 'Please enter the 6-digit numeric OTP.' };
+    }
+    const row = db
+      .prepare('SELECT * FROM otp_codes WHERE mobile = ? AND purpose = ? AND used = 0 ORDER BY created_at DESC LIMIT 1')
+      .get(mobile, purpose) as
+      | { id: string; code_hash: string; expires_at: number; attempts: number }
+      | undefined;
+    if (!row) {
+      return { ok: false, error: 'No active OTP found. Please request a new OTP.' };
+    }
+    if (Date.now() > row.expires_at) {
+      db.prepare('UPDATE otp_codes SET used = 1 WHERE id = ?').run(row.id);
+      return { ok: false, error: 'OTP has expired. Please request a new OTP.' };
+    }
+    if (row.attempts >= 5) {
+      db.prepare('UPDATE otp_codes SET used = 1 WHERE id = ?').run(row.id);
+      return { ok: false, error: 'Too many failed OTP attempts. Please request a new OTP.' };
+    }
+    const expectedHash = hashOtp(mobile, code);
+    if (row.code_hash !== expectedHash) {
+      db.prepare('UPDATE otp_codes SET attempts = attempts + 1 WHERE id = ?').run(row.id);
+      return { ok: false, error: 'Incorrect OTP code.' };
+    }
+    db.prepare('UPDATE otp_codes SET used = 1 WHERE id = ?').run(row.id);
+    return { ok: true };
+  }
+
+  app.post('/api/auth/signup', (req, res) => {
+    const fullName = String(req.body?.fullName || '').trim();
+    const mobile = normalizeMobile(req.body?.mobile);
+    const email = String(req.body?.email || '').trim().slice(0, 120);
+    const password = String(req.body?.password || '');
+    const otp = req.body?.otp;
+
+    if (fullName.length < 2 || fullName.length > 80) {
+      res.status(400).json({ error: 'Full name must be between 2 and 80 characters.' });
+      return;
+    }
+    if (!mobile) {
+      res.status(400).json({ error: 'Valid 10-digit mobile number is required.' });
+      return;
+    }
+    if (password.length < 6 || password.length > 100) {
+      res.status(400).json({ error: 'Password must be at least 6 characters.' });
+      return;
+    }
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+
+    const existing = db.prepare('SELECT id FROM users WHERE mobile = ?').get(mobile);
+    if (existing) {
+      res.status(409).json({ error: 'Mobile number already registered.' });
+      return;
+    }
+
+    const otpCheck = verifyAndConsumeOtp(mobile, 'signup', otp);
+    if (!otpCheck.ok) {
+      res.status(400).json({ error: otpCheck.error });
+      return;
+    }
+
+    const userId = generateId('stu');
+    const studentCode = nextStudentCode();
+    const nowIso = new Date().toISOString();
+    const passwordHash = hashPassword(password);
+
+    db.prepare(`
+      INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'student', '', '10th', 'ABHAY BATCH', 1, ?, ?)
+    `).run(userId, studentCode, fullName, mobile, email, passwordHash, nowIso, nowIso);
+
+    // Enroll student into ABHAY BATCH Class 10th course in purchases
+    db.prepare(`
+      INSERT INTO purchases (id, user_id, course_id, order_code, amount_inr, status, purchased_at)
+      VALUES (?, ?, 'abhay_batch_10', ?, 0, 'Active', ?)
+    `).run(generateId('pur'), userId, `ORD-${studentCode}`, nowIso);
+
+    // Welcome notification
+    db.prepare(`
+      INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
+      VALUES (?, ?, 'announcement', ?, ?, 'course_dashboard', 'abhay_batch_10', ?)
+    `).run(
+      generateId('ntf'),
+      userId,
+      'Welcome to ABHAY BATCH Class 10th',
+      `Hello ${fullName}! Your Class 10th ABHAY BATCH account (${studentCode}) is active.`,
+      nowIso
+    );
+
+    const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as AuthenticatedRequest['authUser'];
+    const token = signSessionToken({ userId, role: 'student' });
+    setSessionCookie(res, token);
+    res.status(201).json({ user: sanitizeUser(user), token });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const mobile = normalizeMobile(req.body?.mobile);
+    const mode = String(req.body?.mode || 'password');
+    const password = String(req.body?.password || '');
+    const otp = req.body?.otp;
+
+    if (!mobile) {
+      res.status(400).json({ error: 'Please enter a valid 10-digit mobile number.' });
+      return;
+    }
+    const user = db.prepare('SELECT * FROM users WHERE mobile = ?').get(mobile) as
+      | (AuthenticatedRequest['authUser'] & { password_hash: string })
+      | undefined;
+
+    if (!user) {
+      res.status(401).json({ error: 'No account found for this mobile number.' });
+      return;
+    }
+    if (user.is_active !== 1) {
+      res.status(403).json({ error: 'Your account has been suspended by an administrator.' });
+      return;
+    }
+
+    if (mode === 'otp') {
+      const otpCheck = verifyAndConsumeOtp(mobile, 'login', otp);
+      if (!otpCheck.ok) {
+        res.status(401).json({ error: otpCheck.error });
+        return;
+      }
+    } else {
+      if (!password || !verifyPassword(password, user.password_hash)) {
+        res.status(401).json({ error: 'Invalid mobile number or password.' });
+        return;
+      }
+    }
+
+    const token = signSessionToken({ userId: user.id, role: user.role });
+    setSessionCookie(res, token);
+    res.json({ user: sanitizeUser(user), token });
+  });
+
+  app.post('/api/auth/reset-password', (req, res) => {
+    const mobile = normalizeMobile(req.body?.mobile);
+    const otp = req.body?.otp;
+    const newPassword = String(req.body?.newPassword || '');
+
+    if (!mobile) {
+      res.status(400).json({ error: 'Valid 10-digit mobile number is required.' });
+      return;
+    }
+    if (newPassword.length < 6 || newPassword.length > 100) {
+      res.status(400).json({ error: 'New password must be at least 6 characters.' });
+      return;
+    }
+    const user = db.prepare('SELECT id FROM users WHERE mobile = ?').get(mobile) as { id: string } | undefined;
+    if (!user) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+
+    const otpCheck = verifyAndConsumeOtp(mobile, 'reset', otp);
+    if (!otpCheck.ok) {
+      res.status(400).json({ error: otpCheck.error });
+      return;
+    }
+
+    db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
+      hashPassword(newPassword),
+      new Date().toISOString(),
+      user.id
+    );
+    res.json({ success: true, message: 'Password updated successfully. Please log in.' });
+  });
+
+  app.post('/api/auth/logout', (_req, res) => {
+    clearSessionCookie(res);
+    res.json({ success: true });
+  });
+
+  app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json({ user: sanitizeUser(req.authUser) });
+  });
+
+  // ==================== PROFILE ROUTES ====================
+  app.put('/api/profile', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    const fullName = req.body?.fullName !== undefined ? String(req.body.fullName).trim() : user.full_name;
+    const email = req.body?.email !== undefined ? String(req.body.email).trim().slice(0, 120) : user.email;
+    let avatarUrl = req.body?.avatarUrl !== undefined ? String(req.body.avatarUrl).trim() : user.avatar_url;
+    const newMobileRaw = req.body?.newMobile;
+    const mobileOtp = req.body?.otp;
+
+    if (fullName.length < 2 || fullName.length > 80) {
+      res.status(400).json({ error: 'Full name must be between 2 and 80 characters.' });
+      return;
+    }
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+
+    // Handle uploaded base64 avatar image safely
+    if (avatarUrl.startsWith('data:image/')) {
+      const match = avatarUrl.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/);
+      if (!match) {
+        res.status(400).json({ error: 'Unsupported avatar image format.' });
+        return;
+      }
+      const ext = match[1] === 'jpeg' ? 'jpg' : match[1];
+      const buffer = Buffer.from(match[2], 'base64');
+      if (buffer.length > 3 * 1024 * 1024) {
+        res.status(400).json({ error: 'Avatar image must be under 3 MB.' });
+        return;
+      }
+      const filename = `avatar_${user.id}_${Date.now()}.${ext}`;
+      const target = resolveSafeUploadPath(UPLOADS_DIR, filename);
+      if (!target) {
+        res.status(400).json({ error: 'Invalid upload filename.' });
+        return;
+      }
+      fs.writeFileSync(target, buffer);
+      avatarUrl = `/api/files/upload/${filename}`;
+    } else if (avatarUrl && !isValidHttpOrLocalUrl(avatarUrl)) {
+      res.status(400).json({ error: 'Invalid avatar URL.' });
+      return;
+    }
+
+    let finalMobile = user.mobile;
+    if (newMobileRaw && String(newMobileRaw).trim() !== '' && normalizeMobile(String(newMobileRaw)) !== user.mobile) {
+      const normalized = normalizeMobile(String(newMobileRaw));
+      if (!normalized) {
+        res.status(400).json({ error: 'Invalid new mobile number.' });
+        return;
+      }
+      const taken = db.prepare('SELECT id FROM users WHERE mobile = ? AND id != ?').get(normalized, user.id);
+      if (taken) {
+        res.status(409).json({ error: 'Mobile number is already in use.' });
+        return;
+      }
+      const otpCheck = verifyAndConsumeOtp(normalized, 'change_mobile', mobileOtp);
+      if (!otpCheck.ok) {
+        res.status(400).json({ error: otpCheck.error });
+        return;
+      }
+      finalMobile = normalized;
+    }
+
+    const nowIso = new Date().toISOString();
+    db.prepare(`
+      UPDATE users SET full_name = ?, email = ?, avatar_url = ?, mobile = ?, updated_at = ? WHERE id = ?
+    `).run(fullName, email, avatarUrl, finalMobile, nowIso, user.id);
+
+    const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id) as AuthenticatedRequest['authUser'];
+    res.json({ user: sanitizeUser(updated) });
+  });
+
+  app.get('/api/profile/purchases', requireAuth, (req: AuthenticatedRequest, res) => {
+    const rows = db
+      .prepare(
+        `SELECT p.*, c.title as course_title, c.class_name, c.academic_session
+         FROM purchases p
+         LEFT JOIN courses c ON c.id = p.course_id
+         WHERE p.user_id = ?
+         ORDER BY p.purchased_at DESC`
+      )
+      .all(req.authUser!.id);
+    res.json({ purchases: rows });
+  });
+
+  app.get('/api/profile/certificates', requireAuth, (req: AuthenticatedRequest, res) => {
+    const rows = db
+      .prepare(
+        `SELECT cert.*, c.title as course_title, c.class_name, c.academic_session
+         FROM certificates cert
+         LEFT JOIN courses c ON c.id = cert.course_id
+         WHERE cert.user_id = ?
+         ORDER BY cert.issued_at DESC`
+      )
+      .all(req.authUser!.id);
+    res.json({ certificates: rows });
+  });
+
+  // ==================== COURSES & STUDY MATERIALS ====================
+  app.get('/api/courses', requireAuth, (_req, res) => {
+    const courses = db.prepare('SELECT * FROM courses WHERE is_active = 1 ORDER BY created_at ASC').all();
+    res.json({ courses });
+  });
+
+  app.get('/api/materials', requireAuth, (req: AuthenticatedRequest, res) => {
+    const category = typeof req.query.category === 'string' ? req.query.category.trim() : '';
+    const subject = typeof req.query.subject === 'string' ? req.query.subject.trim() : '';
+
+    let sql = `
+      SELECT m.*,
+        COALESCE(sp.watched_seconds, 0) as watched_seconds,
+        COALESCE(sp.completed, 0) as is_completed,
+        COALESCE(sp.dpp_completed, 0) as is_dpp_completed,
+        CASE WHEN d.id IS NOT NULL THEN 1 ELSE 0 END as is_downloaded
+      FROM study_materials m
+      LEFT JOIN student_progress sp ON sp.material_id = m.id AND sp.user_id = ?
+      LEFT JOIN downloads d ON d.material_id = m.id AND d.user_id = ?
+      WHERE 1=1
+    `;
+    const params: (string | number)[] = [req.authUser!.id, req.authUser!.id];
+
+    if (category) {
+      sql += ' AND m.category = ?';
+      params.push(category);
+    }
+    if (subject && subject !== 'All') {
+      sql += ' AND m.subject = ?';
+      params.push(subject);
+    }
+    sql += ' ORDER BY m.chapter_number ASC, m.created_at DESC';
+
+    const materials = db.prepare(sql).all(...params);
+    res.json({ materials });
+  });
+
+  app.get('/api/materials/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const mat = db
+      .prepare(
+        `SELECT m.*,
+          COALESCE(sp.watched_seconds, 0) as watched_seconds,
+          COALESCE(sp.completed, 0) as is_completed,
+          COALESCE(sp.dpp_completed, 0) as is_dpp_completed,
+          CASE WHEN d.id IS NOT NULL THEN 1 ELSE 0 END as is_downloaded
+         FROM study_materials m
+         LEFT JOIN student_progress sp ON sp.material_id = m.id AND sp.user_id = ?
+         LEFT JOIN downloads d ON d.material_id = m.id AND d.user_id = ?
+         WHERE m.id = ?`
+      )
+      .get(req.authUser!.id, req.authUser!.id, req.params.id);
+
+    if (!mat) {
+      res.status(404).json({ error: 'Study material not found.' });
+      return;
+    }
+    res.json({ material: mat });
+  });
+
+  // Serve safe uploaded files
+  app.get('/api/files/upload/:filename', (req, res) => {
+    const safePath = resolveSafeUploadPath(UPLOADS_DIR, req.params.filename);
+    if (!safePath || !fs.existsSync(safePath)) {
+      res.status(404).json({ error: 'File not found.' });
+      return;
+    }
+    res.sendFile(safePath);
+  });
+
+  // Serve real generated PDF for any study material
+  app.get('/api/files/pdf/:id', requireAuth, (req, res) => {
+    const mat = db.prepare('SELECT * FROM study_materials WHERE id = ?').get(req.params.id) as
+      | {
+          id: string;
+          title: string;
+          subject: string;
+          category: string;
+          teacher_name: string;
+          description: string;
+          content_body: string;
+          file_url: string;
+        }
+      | undefined;
+
+    if (!mat) {
+      res.status(404).json({ error: 'Document not found.' });
+      return;
+    }
+
+    // If an actual uploaded PDF exists in /api/files/upload/, stream that file
+    if (mat.file_url.startsWith('/api/files/upload/')) {
+      const filename = mat.file_url.replace('/api/files/upload/', '');
+      const safePath = resolveSafeUploadPath(UPLOADS_DIR, filename);
+      if (safePath && fs.existsSync(safePath)) {
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `inline; filename="${mat.id}.pdf"`);
+        res.sendFile(safePath);
+        return;
+      }
+    }
+
+    const bodyLines = (mat.content_body || mat.description || '').split('\n').filter(Boolean);
+    const pdfBuf = buildValidPdfBuffer(
+      mat.title,
+      `Subject: ${mat.subject} | Category: ${mat.category.toUpperCase()} | Educator: ${mat.teacher_name}`,
+      [mat.description, ...bodyLines]
+    );
+    const download = req.query.download === '1';
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader(
+      'Content-Disposition',
+      `${download ? 'attachment' : 'inline'}; filename="${mat.title.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48)}.pdf"`
+    );
+    res.send(pdfBuf);
+  });
+
+  // ==================== TESTS (SINGLE UNIFIED SYSTEM) ====================
+  app.get('/api/tests', requireAuth, (req: AuthenticatedRequest, res) => {
+    const rows = db
+      .prepare(
+        `SELECT t.*,
+          (SELECT score FROM test_attempts ta WHERE ta.test_id = t.id AND ta.user_id = ? ORDER BY ta.submitted_at DESC LIMIT 1) as latest_score,
+          (SELECT submitted_at FROM test_attempts ta WHERE ta.test_id = t.id AND ta.user_id = ? ORDER BY ta.submitted_at DESC LIMIT 1) as last_attempted_at,
+          (SELECT COUNT(*) FROM test_attempts ta WHERE ta.test_id = t.id AND ta.user_id = ?) as attempt_count
+         FROM tests t
+         WHERE t.is_published = 1
+         ORDER BY t.scheduled_date ASC, t.created_at DESC`
+      )
+      .all(req.authUser!.id, req.authUser!.id, req.authUser!.id) as Array<{
+      id: string;
+      title: string;
+      subject: string;
+      description: string;
+      duration_minutes: number;
+      total_marks: number;
+      scheduled_date: string;
+      questions_json: string;
+      latest_score: number | null;
+      last_attempted_at: string | null;
+      attempt_count: number;
+    }>;
+
+    const tests = rows.map((t) => {
+      let questionCount = 0;
+      try {
+        const parsed = JSON.parse(t.questions_json);
+        questionCount = Array.isArray(parsed) ? parsed.length : 0;
+      } catch {
+        questionCount = 0;
+      }
+      return {
+        id: t.id,
+        title: t.title,
+        subject: t.subject,
+        description: t.description,
+        duration_minutes: t.duration_minutes,
+        total_marks: t.total_marks,
+        scheduled_date: t.scheduled_date,
+        question_count: questionCount,
+        latest_score: t.latest_score,
+        last_attempted_at: t.last_attempted_at,
+        attempt_count: t.attempt_count,
+      };
+    });
+
+    res.json({ tests });
+  });
+
+  app.get('/api/tests/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const row = db.prepare('SELECT * FROM tests WHERE id = ?').get(req.params.id) as
+      | {
+          id: string;
+          title: string;
+          subject: string;
+          description: string;
+          duration_minutes: number;
+          total_marks: number;
+          scheduled_date: string;
+          questions_json: string;
+        }
+      | undefined;
+
+    if (!row) {
+      res.status(404).json({ error: 'Test not found.' });
+      return;
+    }
+
+    const rawQuestions = JSON.parse(row.questions_json) as Array<{
+      id: string;
+      question: string;
+      options: string[];
+      correctIndex: number;
+      marks: number;
+      explanation?: string;
+    }>;
+
+    // Strip correctIndex for active student attempt unless admin
+    const isAdmin = req.authUser?.role === 'admin';
+    const questions = rawQuestions.map((q) => ({
+      id: q.id,
+      question: q.question,
+      options: q.options,
+      marks: q.marks,
+      ...(isAdmin ? { correctIndex: q.correctIndex, explanation: q.explanation } : {}),
+    }));
+
+    const attempts = db
+      .prepare('SELECT * FROM test_attempts WHERE test_id = ? AND user_id = ? ORDER BY submitted_at DESC')
+      .all(row.id, req.authUser!.id);
+
+    res.json({
+      test: {
+        id: row.id,
+        title: row.title,
+        subject: row.subject,
+        description: row.description,
+        duration_minutes: row.duration_minutes,
+        total_marks: row.total_marks,
+        scheduled_date: row.scheduled_date,
+        questions,
+      },
+      attempts,
+    });
+  });
+
+  app.post('/api/tests/:id/submit', requireAuth, (req: AuthenticatedRequest, res) => {
+    const row = db.prepare('SELECT * FROM tests WHERE id = ?').get(req.params.id) as
+      | {
+          id: string;
+          course_id: string;
+          title: string;
+          total_marks: number;
+          questions_json: string;
+        }
+      | undefined;
+
+    if (!row) {
+      res.status(404).json({ error: 'Test not found.' });
+      return;
+    }
+
+    const answers = (req.body?.answers || {}) as Record<string, number>;
+    const timeTakenSeconds = Math.max(1, Math.min(18000, Number(req.body?.timeTakenSeconds || 0)));
+
+    const questions = JSON.parse(row.questions_json) as Array<{
+      id: string;
+      question: string;
+      options: string[];
+      correctIndex: number;
+      marks: number;
+      explanation?: string;
+    }>;
+
+    let score = 0;
+    let correctCount = 0;
+    let wrongCount = 0;
+
+    const breakdown = questions.map((q) => {
+      const chosen = typeof answers[q.id] === 'number' ? answers[q.id] : -1;
+      const isCorrect = chosen === q.correctIndex;
+      if (chosen !== -1) {
+        if (isCorrect) {
+          score += q.marks;
+          correctCount += 1;
+        } else {
+          wrongCount += 1;
+        }
+      }
+      return {
+        questionId: q.id,
+        question: q.question,
+        options: q.options,
+        chosenIndex: chosen,
+        correctIndex: q.correctIndex,
+        isCorrect,
+        marks: q.marks,
+        explanation: q.explanation || '',
+      };
+    });
+
+    const nowIso = new Date().toISOString();
+    const attemptId = generateId('att');
+    db.prepare(`
+      INSERT INTO test_attempts (id, test_id, user_id, answers_json, score, total_marks, correct_count, wrong_count, time_taken_seconds, submitted_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      attemptId,
+      row.id,
+      req.authUser!.id,
+      JSON.stringify(answers),
+      score,
+      row.total_marks,
+      correctCount,
+      wrongCount,
+      timeTakenSeconds,
+      nowIso
+    );
+
+    // Award genuine merit certificate if score >= 60% and not already issued for this test
+    const pct = row.total_marks > 0 ? (score / row.total_marks) * 100 : 0;
+    let newCertificate = null;
+    if (pct >= 60) {
+      const certTitle = `Merit Achievement — ${row.title}`;
+      const existingCert = db
+        .prepare('SELECT id FROM certificates WHERE user_id = ? AND title = ?')
+        .get(req.authUser!.id, certTitle);
+      if (!existingCert) {
+        const certId = generateId('cert');
+        const certCode = `ABH-CERT-${Date.now().toString().slice(-6)}`;
+        db.prepare(`
+          INSERT INTO certificates (id, user_id, course_id, title, certificate_code, issued_at)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `).run(certId, req.authUser!.id, row.course_id, certTitle, certCode, nowIso);
+        newCertificate = { id: certId, title: certTitle, certificate_code: certCode, issued_at: nowIso };
+      }
+    }
+
+    res.json({
+      attempt: {
+        id: attemptId,
+        score,
+        total_marks: row.total_marks,
+        correct_count: correctCount,
+        wrong_count: wrongCount,
+        time_taken_seconds: timeTakenSeconds,
+        submitted_at: nowIso,
+      },
+      breakdown,
+      newCertificate,
+    });
+  });
+
+  // ==================== LIVE CLASSES ====================
+  app.get('/api/live-classes', requireAuth, (req: AuthenticatedRequest, res) => {
+    const rows = db.prepare('SELECT * FROM live_classes ORDER BY scheduled_start ASC').all() as Array<{
+      id: string;
+      course_id: string;
+      title: string;
+      subject: string;
+      teacher_name: string;
+      thumbnail_url: string;
+      scheduled_start: string;
+      scheduled_end: string;
+      status_override: string;
+      meeting_url: string;
+      recording_url: string;
+      duration_label: string;
+      created_at: string;
+    }>;
+
+    const reminders = db
+      .prepare('SELECT live_class_id FROM live_class_reminders WHERE user_id = ?')
+      .all(req.authUser!.id) as Array<{ live_class_id: string }>;
+    const reminderSet = new Set(reminders.map((r) => r.live_class_id));
+
+    const classes = rows.map((row) => ({
+      ...row,
+      effective_status: getEffectiveLiveStatus(row),
+      has_reminder: reminderSet.has(row.id),
+    }));
+
+    res.json({ classes });
+  });
+
+  app.post('/api/live-classes/:id/reminder', requireAuth, (req: AuthenticatedRequest, res) => {
+    const lc = db.prepare('SELECT id, title FROM live_classes WHERE id = ?').get(req.params.id) as
+      | { id: string; title: string }
+      | undefined;
+    if (!lc) {
+      res.status(404).json({ error: 'Live class not found.' });
+      return;
+    }
+
+    const existing = db
+      .prepare('SELECT id FROM live_class_reminders WHERE live_class_id = ? AND user_id = ?')
+      .get(lc.id, req.authUser!.id) as { id: string } | undefined;
+
+    if (existing) {
+      db.prepare('DELETE FROM live_class_reminders WHERE id = ?').run(existing.id);
+      res.json({ hasReminder: false });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    db.prepare('INSERT INTO live_class_reminders (id, live_class_id, user_id, created_at) VALUES (?, ?, ?, ?)').run(
+      generateId('rem'),
+      lc.id,
+      req.authUser!.id,
+      nowIso
+    );
+    db.prepare(`
+      INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
+      VALUES (?, ?, 'live_upcoming', ?, ?, 'live_classes', ?, ?)
+    `).run(
+      generateId('ntf'),
+      req.authUser!.id,
+      'Reminder Set for Live Class',
+      `We will alert you before "${lc.title}" begins.`,
+      lc.id,
+      nowIso
+    );
+
+    res.json({ hasReminder: true });
+  });
+
+  // ==================== PROGRESS & DOWNLOADS ====================
+  app.get('/api/progress', requireAuth, (req: AuthenticatedRequest, res) => {
+    const userId = req.authUser!.id;
+    const totalLecturesRow = db
+      .prepare("SELECT COUNT(*) as cnt FROM study_materials WHERE category = 'lectures'")
+      .get() as { cnt: number };
+    const totalDppsRow = db
+      .prepare("SELECT COUNT(*) as cnt FROM study_materials WHERE category = 'dpps'")
+      .get() as { cnt: number };
+    const totalTestsRow = db.prepare('SELECT COUNT(*) as cnt FROM tests WHERE is_published = 1').get() as {
+      cnt: number;
+    };
+
+    const completedLecturesRow = db
+      .prepare(
+        `SELECT COUNT(*) as cnt FROM student_progress sp
+         JOIN study_materials m ON m.id = sp.material_id
+         WHERE sp.user_id = ? AND m.category = 'lectures' AND sp.completed = 1`
+      )
+      .get(userId) as { cnt: number };
+
+    const completedDppsRow = db
+      .prepare(
+        `SELECT COUNT(*) as cnt FROM student_progress sp
+         JOIN study_materials m ON m.id = sp.material_id
+         WHERE sp.user_id = ? AND m.category = 'dpps' AND sp.dpp_completed = 1`
+      )
+      .get(userId) as { cnt: number };
+
+    const attempts = db
+      .prepare(
+        `SELECT ta.*, t.title as test_title, t.subject
+         FROM test_attempts ta
+         JOIN tests t ON t.id = ta.test_id
+         WHERE ta.user_id = ?
+         ORDER BY ta.submitted_at DESC`
+      )
+      .all(userId) as Array<{
+      id: string;
+      test_id: string;
+      test_title: string;
+      subject: string;
+      score: number;
+      total_marks: number;
+      submitted_at: string;
+    }>;
+
+    const continueLearning = db
+      .prepare(
+        `SELECT m.*, sp.watched_seconds, sp.duration_seconds as tracked_duration, sp.completed, sp.last_accessed_at
+         FROM student_progress sp
+         JOIN study_materials m ON m.id = sp.material_id
+         WHERE sp.user_id = ? AND m.category = 'lectures'
+         ORDER BY sp.last_accessed_at DESC
+         LIMIT 4`
+      )
+      .all(userId);
+
+    const avgScorePercent =
+      attempts.length > 0
+        ? Math.round(
+            attempts.reduce((acc, a) => acc + (a.total_marks > 0 ? (a.score / a.total_marks) * 100 : 0), 0) /
+              attempts.length
+          )
+        : 0;
+
+    res.json({
+      summary: {
+        totalLectures: totalLecturesRow.cnt,
+        completedLectures: completedLecturesRow.cnt,
+        totalDpps: totalDppsRow.cnt,
+        completedDpps: completedDppsRow.cnt,
+        totalTests: totalTestsRow.cnt,
+        attemptedTests: new Set(attempts.map((a) => a.test_id)).size,
+        avgScorePercent,
+      },
+      recentAttempts: attempts.slice(0, 5),
+      continueLearning,
+    });
+  });
+
+  app.post('/api/progress/lecture', requireAuth, (req: AuthenticatedRequest, res) => {
+    const materialId = String(req.body?.materialId || '');
+    const watchedSeconds = Math.max(0, Math.floor(Number(req.body?.watchedSeconds || 0)));
+    const durationSeconds = Math.max(0, Math.floor(Number(req.body?.durationSeconds || 0)));
+    const completed = Boolean(req.body?.completed);
+
+    const mat = db.prepare('SELECT id FROM study_materials WHERE id = ?').get(materialId);
+    if (!mat) {
+      res.status(404).json({ error: 'Lecture not found.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const existing = db
+      .prepare('SELECT id, completed FROM student_progress WHERE user_id = ? AND material_id = ?')
+      .get(req.authUser!.id, materialId) as { id: string; completed: number } | undefined;
+
+    if (existing) {
+      const nextCompleted = existing.completed === 1 || completed ? 1 : 0;
+      db.prepare(`
+        UPDATE student_progress
+        SET watched_seconds = ?, duration_seconds = CASE WHEN ? > 0 THEN ? ELSE duration_seconds END, completed = ?, last_accessed_at = ?
+        WHERE id = ?
+      `).run(watchedSeconds, durationSeconds, durationSeconds, nextCompleted, nowIso, existing.id);
+    } else {
+      db.prepare(`
+        INSERT INTO student_progress (id, user_id, material_id, watched_seconds, duration_seconds, completed, dpp_completed, last_accessed_at)
+        VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+      `).run(generateId('prog'), req.authUser!.id, materialId, watchedSeconds, durationSeconds, completed ? 1 : 0, nowIso);
+    }
+
+    res.json({ success: true });
+  });
+
+  app.post('/api/progress/dpp', requireAuth, (req: AuthenticatedRequest, res) => {
+    const materialId = String(req.body?.materialId || '');
+    const completed = Boolean(req.body?.completed);
+
+    const mat = db.prepare('SELECT id FROM study_materials WHERE id = ?').get(materialId);
+    if (!mat) {
+      res.status(404).json({ error: 'DPP not found.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const existing = db
+      .prepare('SELECT id FROM student_progress WHERE user_id = ? AND material_id = ?')
+      .get(req.authUser!.id, materialId) as { id: string } | undefined;
+
+    if (existing) {
+      db.prepare('UPDATE student_progress SET dpp_completed = ?, last_accessed_at = ? WHERE id = ?').run(
+        completed ? 1 : 0,
+        nowIso,
+        existing.id
+      );
+    } else {
+      db.prepare(`
+        INSERT INTO student_progress (id, user_id, material_id, watched_seconds, duration_seconds, completed, dpp_completed, last_accessed_at)
+        VALUES (?, ?, ?, 0, 0, 0, ?, ?)
+      `).run(generateId('prog'), req.authUser!.id, materialId, completed ? 1 : 0, nowIso);
+    }
+
+    res.json({ success: true, dppCompleted: completed });
+  });
+
+  app.get('/api/downloads', requireAuth, (req: AuthenticatedRequest, res) => {
+    const rows = db
+      .prepare(
+        `SELECT d.downloaded_at, m.*
+         FROM downloads d
+         JOIN study_materials m ON m.id = d.material_id
+         WHERE d.user_id = ?
+         ORDER BY d.downloaded_at DESC`
+      )
+      .all(req.authUser!.id);
+    res.json({ downloads: rows });
+  });
+
+  app.post('/api/downloads', requireAuth, (req: AuthenticatedRequest, res) => {
+    const materialId = String(req.body?.materialId || '');
+    const mat = db.prepare('SELECT id FROM study_materials WHERE id = ?').get(materialId);
+    if (!mat) {
+      res.status(404).json({ error: 'Material not found.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const existing = db
+      .prepare('SELECT id FROM downloads WHERE user_id = ? AND material_id = ?')
+      .get(req.authUser!.id, materialId);
+    if (!existing) {
+      db.prepare('INSERT INTO downloads (id, user_id, material_id, downloaded_at) VALUES (?, ?, ?, ?)').run(
+        generateId('dl'),
+        req.authUser!.id,
+        materialId,
+        nowIso
+      );
+    }
+    res.json({ success: true });
+  });
+
+  app.delete('/api/downloads/:materialId', requireAuth, (req: AuthenticatedRequest, res) => {
+    db.prepare('DELETE FROM downloads WHERE user_id = ? AND material_id = ?').run(
+      req.authUser!.id,
+      req.params.materialId
+    );
+    res.json({ success: true });
+  });
+
+  // ==================== NOTIFICATIONS & SUPPORT ====================
+  app.get('/api/notifications', requireAuth, (req: AuthenticatedRequest, res) => {
+    const rows = db
+      .prepare(
+        `SELECT n.*,
+          CASE WHEN nr.notification_id IS NOT NULL THEN 1 ELSE 0 END as is_read
+         FROM notifications n
+         LEFT JOIN notification_reads nr ON nr.notification_id = n.id AND nr.user_id = ?
+         WHERE n.user_id IS NULL OR n.user_id = ?
+         ORDER BY n.created_at DESC
+         LIMIT 50`
+      )
+      .all(req.authUser!.id, req.authUser!.id) as Array<{ is_read: number }>;
+
+    const unreadCount = rows.filter((r) => r.is_read === 0).length;
+    res.json({ notifications: rows, unreadCount });
+  });
+
+  app.post('/api/notifications/:id/read', requireAuth, (req: AuthenticatedRequest, res) => {
+    db.prepare(
+      'INSERT OR IGNORE INTO notification_reads (notification_id, user_id, read_at) VALUES (?, ?, ?)'
+    ).run(req.params.id, req.authUser!.id, new Date().toISOString());
+    res.json({ success: true });
+  });
+
+  app.post('/api/notifications/read-all', requireAuth, (req: AuthenticatedRequest, res) => {
+    const rows = db
+      .prepare('SELECT id FROM notifications WHERE user_id IS NULL OR user_id = ?')
+      .all(req.authUser!.id) as Array<{ id: string }>;
+    const nowIso = new Date().toISOString();
+    const stmt = db.prepare(
+      'INSERT OR IGNORE INTO notification_reads (notification_id, user_id, read_at) VALUES (?, ?, ?)'
+    );
+    for (const r of rows) {
+      stmt.run(r.id, req.authUser!.id, nowIso);
+    }
+    res.json({ success: true });
+  });
+
+  app.get('/api/support', requireAuth, (req: AuthenticatedRequest, res) => {
+    const tickets = db
+      .prepare('SELECT * FROM support_tickets WHERE user_id = ? ORDER BY created_at DESC')
+      .all(req.authUser!.id);
+    res.json({ tickets });
+  });
+
+  app.post('/api/support', requireAuth, (req: AuthenticatedRequest, res) => {
+    const subject = String(req.body?.subject || '').trim();
+    const message = String(req.body?.message || '').trim();
+    if (subject.length < 3 || message.length < 5) {
+      res.status(400).json({ error: 'Please provide both a subject and message.' });
+      return;
+    }
+    const id = generateId('tkt');
+    const nowIso = new Date().toISOString();
+    db.prepare('INSERT INTO support_tickets (id, user_id, subject, message, status, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(
+      id,
+      req.authUser!.id,
+      subject.slice(0, 120),
+      message.slice(0, 2000),
+      'Open',
+      nowIso
+    );
+    res.status(201).json({ success: true, id });
+  });
+
+  // ==================== ADMIN BOOTSTRAP & PANEL ====================
+  app.get('/api/admin/bootstrap-status', (_req, res) => {
+    const adminRow = db.prepare("SELECT COUNT(*) as cnt FROM users WHERE role = 'admin'").get() as { cnt: number };
+    const envPasscodeConfigured = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
+    res.json({
+      hasAdmin: adminRow.cnt > 0,
+      envPasscodeConfigured,
+    });
+  });
+
+  app.post('/api/admin/claim', (req, res) => {
+    const fullName = String(req.body?.fullName || 'ABHAY Admin').trim();
+    const mobile = normalizeMobile(req.body?.mobile);
+    const password = String(req.body?.password || '');
+    const passcode = String(req.body?.passcode || '');
+
+    const envPasscode = process.env.ADMIN_PASSCODE?.trim();
+    const adminCount = (db.prepare("SELECT COUNT(*) as cnt FROM users WHERE role = 'admin'").get() as { cnt: number }).cnt;
+
+    if (envPasscode) {
+      if (passcode !== envPasscode) {
+        res.status(403).json({ error: 'Invalid server ADMIN_PASSCODE.' });
+        return;
+      }
+    } else if (adminCount > 0) {
+      res.status(403).json({ error: 'An administrator account has already been claimed. Please sign in.' });
+      return;
+    }
+
+    if (!mobile) {
+      res.status(400).json({ error: 'Valid 10-digit admin mobile number is required.' });
+      return;
+    }
+    if (password.length < 6) {
+      res.status(400).json({ error: 'Admin password must be at least 6 characters.' });
+      return;
+    }
+
+    const existingMobile = db.prepare('SELECT id FROM users WHERE mobile = ?').get(mobile) as { id: string } | undefined;
+    const nowIso = new Date().toISOString();
+    const passwordHash = hashPassword(password);
+    let adminId: string;
+
+    if (existingMobile) {
+      adminId = existingMobile.id;
+      db.prepare("UPDATE users SET role = 'admin', full_name = ?, password_hash = ?, updated_at = ? WHERE id = ?").run(
+        fullName,
+        passwordHash,
+        nowIso,
+        adminId
+      );
+    } else {
+      adminId = generateId('adm');
+      db.prepare(`
+        INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, created_at, updated_at)
+        VALUES (?, ?, ?, ?, '', ?, 'admin', '', '10th', 'ABHAY BATCH', 1, ?, ?)
+      `).run(adminId, nextStudentCode(), fullName, mobile, passwordHash, nowIso, nowIso);
+    }
+
+    const adminUser = db.prepare('SELECT * FROM users WHERE id = ?').get(adminId) as AuthenticatedRequest['authUser'];
+    const token = signSessionToken({ userId: adminId, role: 'admin' });
+    setSessionCookie(res, token);
+    res.status(201).json({ user: sanitizeUser(adminUser), token });
+  });
+
+  app.post('/api/admin/login', (req, res) => {
+    const mobile = normalizeMobile(req.body?.mobile);
+    const password = String(req.body?.password || '');
+    const passcode = String(req.body?.passcode || '');
+    const envPasscode = process.env.ADMIN_PASSCODE?.trim();
+
+    if (envPasscode && passcode && passcode === envPasscode) {
+      let adminUser = db.prepare("SELECT * FROM users WHERE role = 'admin' LIMIT 1").get() as
+        | AuthenticatedRequest['authUser']
+        | undefined;
+      if (!adminUser) {
+        const nowIso = new Date().toISOString();
+        const adminId = generateId('adm');
+        db.prepare(`
+          INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, created_at, updated_at)
+          VALUES (?, ?, 'ABHAY Administrator', '9999999999', '', ?, 'admin', '', '10th', 'ABHAY BATCH', 1, ?, ?)
+        `).run(adminId, nextStudentCode(), hashPassword(envPasscode), nowIso, nowIso);
+        adminUser = db.prepare('SELECT * FROM users WHERE id = ?').get(adminId) as AuthenticatedRequest['authUser'];
+      }
+      const token = signSessionToken({ userId: adminUser!.id, role: 'admin' });
+      setSessionCookie(res, token);
+      res.json({ user: sanitizeUser(adminUser), token });
+      return;
+    }
+
+    if (!mobile || !password) {
+      res.status(400).json({ error: 'Admin mobile number and password are required.' });
+      return;
+    }
+
+    const user = db.prepare("SELECT * FROM users WHERE mobile = ? AND role = 'admin'").get(mobile) as
+      | (AuthenticatedRequest['authUser'] & { password_hash: string })
+      | undefined;
+
+    if (!user || !verifyPassword(password, user.password_hash)) {
+      res.status(401).json({ error: 'Invalid administrator credentials.' });
+      return;
+    }
+
+    const token = signSessionToken({ userId: user.id, role: 'admin' });
+    setSessionCookie(res, token);
+    res.json({ user: sanitizeUser(user), token });
+  });
+
+  app.get('/api/admin/overview', requireAdmin, (_req, res) => {
+    const students = (db.prepare("SELECT COUNT(*) as cnt FROM users WHERE role = 'student'").get() as { cnt: number }).cnt;
+    const materials = (db.prepare('SELECT COUNT(*) as cnt FROM study_materials').get() as { cnt: number }).cnt;
+    const tests = (db.prepare('SELECT COUNT(*) as cnt FROM tests').get() as { cnt: number }).cnt;
+    const attempts = (db.prepare('SELECT COUNT(*) as cnt FROM test_attempts').get() as { cnt: number }).cnt;
+    const liveClasses = (db.prepare('SELECT COUNT(*) as cnt FROM live_classes').get() as { cnt: number }).cnt;
+    res.json({ students, materials, tests, attempts, liveClasses });
+  });
+
+  app.get('/api/admin/students', requireAdmin, (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    let sql = `
+      SELECT u.id, u.student_code, u.full_name, u.mobile, u.email, u.class_name, u.batch_name, u.is_active, u.created_at,
+        (SELECT COUNT(*) FROM student_progress sp WHERE sp.user_id = u.id AND sp.completed = 1) as completed_lectures,
+        (SELECT COUNT(*) FROM test_attempts ta WHERE ta.user_id = u.id) as test_attempts_count
+      FROM users u
+      WHERE u.role = 'student'
+    `;
+    const params: string[] = [];
+    if (q) {
+      sql += ' AND (u.full_name LIKE ? OR u.mobile LIKE ? OR u.student_code LIKE ?)';
+      const like = `%${q}%`;
+      params.push(like, like, like);
+    }
+    sql += ' ORDER BY u.created_at DESC';
+    const students = db.prepare(sql).all(...params);
+    res.json({ students });
+  });
+
+  app.patch('/api/admin/students/:id', requireAdmin, (req, res) => {
+    const target = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'student'").get(req.params.id) as
+      | AuthenticatedRequest['authUser']
+      | undefined;
+    if (!target) {
+      res.status(404).json({ error: 'Student not found.' });
+      return;
+    }
+    const isActive = req.body?.isActive !== undefined ? (req.body.isActive ? 1 : 0) : target.is_active;
+    const fullName = req.body?.fullName ? String(req.body.fullName).trim().slice(0, 80) : target.full_name;
+    const batchName = req.body?.batchName ? String(req.body.batchName).trim().slice(0, 80) : target.batch_name;
+    db.prepare('UPDATE users SET is_active = ?, full_name = ?, batch_name = ?, updated_at = ? WHERE id = ?').run(
+      isActive,
+      fullName,
+      batchName,
+      new Date().toISOString(),
+      target.id
+    );
+    res.json({ success: true });
+  });
+
+  app.put('/api/admin/courses/:id', requireAdmin, (req, res) => {
+    const course = db.prepare('SELECT * FROM courses WHERE id = ?').get(req.params.id);
+    if (!course) {
+      res.status(404).json({ error: 'Course not found.' });
+      return;
+    }
+    const title = String(req.body?.title || 'ABHAY BATCH').trim().slice(0, 100);
+    const className = String(req.body?.className || '10th').trim().slice(0, 30);
+    const academicSession = String(req.body?.academicSession || '2026-27').trim().slice(0, 30);
+    const description = String(req.body?.description || '').trim().slice(0, 1000);
+    db.prepare(`
+      UPDATE courses SET title = ?, class_name = ?, academic_session = ?, description = ?, updated_at = ? WHERE id = ?
+    `).run(title, className, academicSession, description, new Date().toISOString(), req.params.id);
+    res.json({ success: true });
+  });
+
+  app.post('/api/admin/materials', requireAdmin, (req, res) => {
+    const category = String(req.body?.category || '').trim();
+    const allowedCategories = [
+      'lectures',
+      'notes',
+      'dpps',
+      'pyqs',
+      'assignments',
+      'important_questions',
+      'revision_materials',
+      'sample_papers',
+      'syllabus',
+      'ebooks',
+    ];
+    if (!allowedCategories.includes(category)) {
+      res.status(400).json({ error: 'Invalid content category.' });
+      return;
+    }
+
+    const title = String(req.body?.title || '').trim().slice(0, 160);
+    const subject = String(req.body?.subject || 'Science').trim().slice(0, 60);
+    const description = String(req.body?.description || '').trim().slice(0, 1000);
+    const teacherName = String(req.body?.teacherName || 'ABHAY Faculty').trim().slice(0, 80);
+    const contentBody = String(req.body?.contentBody || '').trim().slice(0, 10000);
+    const chapterNumber = Math.max(1, Math.min(30, Number(req.body?.chapterNumber || 1)));
+    const durationSeconds = Math.max(0, Math.min(36000, Number(req.body?.durationSeconds || 1800)));
+
+    if (title.length < 3) {
+      res.status(400).json({ error: 'Title is required.' });
+      return;
+    }
+
+    let fileUrl = String(req.body?.fileUrl || '').trim();
+    let videoUrl = String(req.body?.videoUrl || '').trim();
+    let fileSizeLabel = String(req.body?.fileSizeLabel || (category === 'lectures' ? '30 mins HD' : '1.5 MB PDF')).trim();
+    const id = generateId('mat');
+
+    // Optional base64 PDF/video file upload from admin
+    const uploadedBase64 = typeof req.body?.uploadedFileBase64 === 'string' ? req.body.uploadedFileBase64 : '';
+    if (uploadedBase64) {
+      const pdfMatch = uploadedBase64.match(/^data:application\/pdf;base64,([A-Za-z0-9+/=]+)$/);
+      const vidMatch = uploadedBase64.match(/^data:video\/(mp4|webm);base64,([A-Za-z0-9+/=]+)$/);
+      if (pdfMatch) {
+        const buf = Buffer.from(pdfMatch[1], 'base64');
+        const fname = `${id}.pdf`;
+        const target = resolveSafeUploadPath(UPLOADS_DIR, fname);
+        if (target) {
+          fs.writeFileSync(target, buf);
+          fileUrl = `/api/files/upload/${fname}`;
+          fileSizeLabel = `${Math.max(0.1, Number((buf.length / (1024 * 1024)).toFixed(1)))} MB PDF`;
+        }
+      } else if (vidMatch) {
+        const buf = Buffer.from(vidMatch[2], 'base64');
+        const fname = `${id}.${vidMatch[1]}`;
+        const target = resolveSafeUploadPath(UPLOADS_DIR, fname);
+        if (target) {
+          fs.writeFileSync(target, buf);
+          videoUrl = `/api/files/upload/${fname}`;
+        }
+      }
+    }
+
+    if (fileUrl && !isValidHttpOrLocalUrl(fileUrl)) {
+      res.status(400).json({ error: 'Invalid file URL.' });
+      return;
+    }
+    if (videoUrl && !videoUrl.startsWith('internal-lesson://') && !isValidHttpOrLocalUrl(videoUrl)) {
+      res.status(400).json({ error: 'Invalid video URL.' });
+      return;
+    }
+
+    if (category !== 'lectures' && !fileUrl) {
+      fileUrl = `/api/files/pdf/${id}`;
+    }
+    if (category === 'lectures' && !videoUrl) {
+      videoUrl = `internal-lesson://${id}`;
+    }
+
+    const thumbnailUrl =
+      subject.toLowerCase().includes('math')
+        ? '/src/assets/images/lecture_math_thumb_1795701900151.jpg'
+        : '/src/assets/images/lecture_science_thumb_1795701900482.jpg';
+
+    const nowIso = new Date().toISOString();
+    db.prepare(`
+      INSERT INTO study_materials (id, course_id, category, subject, title, description, teacher_name, file_url, video_url, thumbnail_url, duration_seconds, file_size_label, chapter_number, content_body, created_at)
+      VALUES (?, 'abhay_batch_10', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      category,
+      subject,
+      title,
+      description || `${subject} Class 10th study resource`,
+      teacherName,
+      fileUrl,
+      videoUrl,
+      thumbnailUrl,
+      category === 'lectures' ? durationSeconds : 0,
+      fileSizeLabel,
+      chapterNumber,
+      contentBody,
+      nowIso
+    );
+
+    if (category === 'lectures' || category === 'dpps') {
+      db.prepare(`
+        INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
+        VALUES (?, NULL, ?, ?, ?, 'course_category', ?, ?)
+      `).run(
+        generateId('ntf'),
+        category === 'lectures' ? 'new_lecture' : 'new_dpp',
+        category === 'lectures' ? `New Lecture: ${title}` : `New DPP: ${title}`,
+        `${subject} — Uploaded by ${teacherName} for Class 10th ABHAY BATCH.`,
+        category,
+        nowIso
+      );
+    }
+
+    res.status(201).json({ success: true, id });
+  });
+
+  app.delete('/api/admin/materials/:id', requireAdmin, (req, res) => {
+    db.prepare('DELETE FROM study_materials WHERE id = ?').run(req.params.id);
+    res.json({ success: true });
+  });
+
+  app.post('/api/admin/tests', requireAdmin, (req, res) => {
+    const title = String(req.body?.title || '').trim().slice(0, 140);
+    const subject = String(req.body?.subject || 'Mathematics').trim().slice(0, 60);
+    const description = String(req.body?.description || '').trim().slice(0, 500);
+    const durationMinutes = Math.max(5, Math.min(180, Number(req.body?.durationMinutes || 30)));
+    const scheduledDate = String(req.body?.scheduledDate || new Date().toISOString().slice(0, 10));
+    const questions = Array.isArray(req.body?.questions) ? req.body.questions : [];
+
+    if (title.length < 3 || questions.length === 0) {
+      res.status(400).json({ error: 'Test title and at least one question are required.' });
+      return;
+    }
+
+    const sanitizedQuestions = questions.map((q: Record<string, unknown>, idx: number) => ({
+      id: `q_${idx + 1}_${crypto.randomBytes(2).toString('hex')}`,
+      question: String(q.question || '').trim(),
+      options: Array.isArray(q.options) ? q.options.map((o) => String(o).trim()).slice(0, 4) : ['A', 'B', 'C', 'D'],
+      correctIndex: Math.max(0, Math.min(3, Number(q.correctIndex || 0))),
+      marks: Math.max(1, Math.min(20, Number(q.marks || 4))),
+      explanation: String(q.explanation || '').trim(),
+    }));
+
+    const totalMarks = sanitizedQuestions.reduce((acc: number, q: { marks: number }) => acc + q.marks, 0);
+    const id = generateId('tst');
+    const nowIso = new Date().toISOString();
+
+    db.prepare(`
+      INSERT INTO tests (id, course_id, title, subject, description, duration_minutes, total_marks, scheduled_date, questions_json, is_published, created_at)
+      VALUES (?, 'abhay_batch_10', ?, ?, ?, ?, ?, ?, ?, 1, ?)
+    `).run(
+      id,
+      title,
+      subject,
+      description || `Class 10th ${subject} Assessment`,
+      durationMinutes,
+      totalMarks,
+      scheduledDate,
+      JSON.stringify(sanitizedQuestions),
+      nowIso
+    );
+
+    db.prepare(`
+      INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
+      VALUES (?, NULL, 'new_test', ?, ?, 'tests', ?, ?)
+    `).run(
+      generateId('ntf'),
+      `New Test Published: ${title}`,
+      `${subject} (${totalMarks} Marks · ${durationMinutes} mins) is now live in Tests.`,
+      id,
+      nowIso
+    );
+
+    res.status(201).json({ success: true, id });
+  });
+
+  app.delete('/api/admin/tests/:id', requireAdmin, (req, res) => {
+    db.prepare('DELETE FROM tests WHERE id = ?').run(req.params.id);
+    res.json({ success: true });
+  });
+
+  app.get('/api/admin/test-results', requireAdmin, (_req, res) => {
+    const results = db
+      .prepare(
+        `SELECT ta.*, u.full_name, u.student_code, u.mobile, t.title as test_title, t.subject
+         FROM test_attempts ta
+         JOIN users u ON u.id = ta.user_id
+         JOIN tests t ON t.id = ta.test_id
+         ORDER BY ta.submitted_at DESC
+         LIMIT 100`
+      )
+      .all();
+    res.json({ results });
+  });
+
+  app.post('/api/admin/live-classes', requireAdmin, (req, res) => {
+    const title = String(req.body?.title || '').trim().slice(0, 140);
+    const subject = String(req.body?.subject || 'Science').trim().slice(0, 60);
+    const teacherName = String(req.body?.teacherName || '').trim().slice(0, 80);
+    const scheduledStart = String(req.body?.scheduledStart || '');
+    const scheduledEnd = String(req.body?.scheduledEnd || '');
+    const meetingUrl = String(req.body?.meetingUrl || '').trim();
+    const recordingUrl = String(req.body?.recordingUrl || '').trim();
+    const statusOverride = String(req.body?.statusOverride || 'auto');
+    const durationLabel = String(req.body?.durationLabel || '60 mins').trim();
+
+    if (title.length < 3 || !teacherName || !scheduledStart || !scheduledEnd) {
+      res.status(400).json({ error: 'Title, teacher name, start time, and end time are required.' });
+      return;
+    }
+    if (meetingUrl && !isValidHttpOrLocalUrl(meetingUrl)) {
+      res.status(400).json({ error: 'Invalid meeting URL.' });
+      return;
+    }
+    if (recordingUrl && !recordingUrl.startsWith('internal-lesson://') && !isValidHttpOrLocalUrl(recordingUrl)) {
+      res.status(400).json({ error: 'Invalid recording URL.' });
+      return;
+    }
+
+    const id = generateId('live');
+    const nowIso = new Date().toISOString();
+    const thumbnailUrl = '/src/assets/images/live_class_banner_1795701900781.jpg';
+
+    db.prepare(`
+      INSERT INTO live_classes (id, course_id, title, subject, teacher_name, thumbnail_url, scheduled_start, scheduled_end, status_override, meeting_url, recording_url, duration_label, created_at)
+      VALUES (?, 'abhay_batch_10', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      title,
+      subject,
+      teacherName,
+      thumbnailUrl,
+      new Date(scheduledStart).toISOString(),
+      new Date(scheduledEnd).toISOString(),
+      ['auto', 'live', 'upcoming', 'completed'].includes(statusOverride) ? statusOverride : 'auto',
+      meetingUrl,
+      recordingUrl,
+      durationLabel,
+      nowIso
+    );
+
+    const effStatus = getEffectiveLiveStatus({
+      scheduled_start: new Date(scheduledStart).toISOString(),
+      scheduled_end: new Date(scheduledEnd).toISOString(),
+      status_override: statusOverride,
+    });
+
+    db.prepare(`
+      INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
+      VALUES (?, NULL, ?, ?, ?, 'live_classes', ?, ?)
+    `).run(
+      generateId('ntf'),
+      effStatus === 'live' ? 'live_starting' : 'live_upcoming',
+      effStatus === 'live' ? `Live Now: ${title}` : `Scheduled Live Class: ${title}`,
+      `${subject} by ${teacherName}. Tap to open Live Classes.`,
+      id,
+      nowIso
+    );
+
+    res.status(201).json({ success: true, id });
+  });
+
+  app.patch('/api/admin/live-classes/:id', requireAdmin, (req, res) => {
+    const existing = db.prepare('SELECT * FROM live_classes WHERE id = ?').get(req.params.id) as
+      | {
+          id: string;
+          title: string;
+          subject: string;
+          teacher_name: string;
+          status_override: string;
+          meeting_url: string;
+          recording_url: string;
+        }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Live class not found.' });
+      return;
+    }
+
+    const statusOverride = req.body?.statusOverride !== undefined ? String(req.body.statusOverride) : existing.status_override;
+    const recordingUrl = req.body?.recordingUrl !== undefined ? String(req.body.recordingUrl).trim() : existing.recording_url;
+    const meetingUrl = req.body?.meetingUrl !== undefined ? String(req.body.meetingUrl).trim() : existing.meeting_url;
+
+    if (!['auto', 'live', 'upcoming', 'completed'].includes(statusOverride)) {
+      res.status(400).json({ error: 'Invalid status override.' });
+      return;
+    }
+    if (meetingUrl && !isValidHttpOrLocalUrl(meetingUrl)) {
+      res.status(400).json({ error: 'Invalid meeting URL.' });
+      return;
+    }
+    if (recordingUrl && !recordingUrl.startsWith('internal-lesson://') && !isValidHttpOrLocalUrl(recordingUrl)) {
+      res.status(400).json({ error: 'Invalid recording URL.' });
+      return;
+    }
+
+    db.prepare('UPDATE live_classes SET status_override = ?, meeting_url = ?, recording_url = ? WHERE id = ?').run(
+      statusOverride,
+      meetingUrl,
+      recordingUrl,
+      existing.id
+    );
+
+    if (statusOverride === 'live') {
+      db.prepare(`
+        INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
+        VALUES (?, NULL, 'live_starting', ?, ?, 'live_classes', ?, ?)
+      `).run(
+        generateId('ntf'),
+        `Live Class Starting Now: ${existing.title}`,
+        `${existing.subject} with ${existing.teacher_name} has started! Join now.`,
+        existing.id,
+        new Date().toISOString()
+      );
+    }
+
+    res.json({ success: true });
+  });
+
+  app.delete('/api/admin/live-classes/:id', requireAdmin, (req, res) => {
+    db.prepare('DELETE FROM live_classes WHERE id = ?').run(req.params.id);
+    res.json({ success: true });
+  });
+
+  app.post('/api/admin/notifications', requireAdmin, (req, res) => {
+    const type = String(req.body?.type || 'announcement');
+    const title = String(req.body?.title || '').trim().slice(0, 140);
+    const message = String(req.body?.message || '').trim().slice(0, 600);
+    const targetScreen = String(req.body?.targetScreen || 'home');
+
+    if (title.length < 3 || message.length < 3) {
+      res.status(400).json({ error: 'Notification title and message are required.' });
+      return;
+    }
+
+    const id = generateId('ntf');
+    db.prepare(`
+      INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
+      VALUES (?, NULL, ?, ?, ?, ?, '', ?)
+    `).run(id, type, title, message, targetScreen, new Date().toISOString());
+
+    res.status(201).json({ success: true, id });
+  });
+
+  // ==================== ANDROID APK BUILDER EXPORT ====================
+  app.get('/api/export/android-project.zip', requireAuth, (req, res) => {
+    const host = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host || 'localhost:3000';
+    const proto = (req.headers['x-forwarded-proto'] as string | undefined) || 'https';
+    const appUrl = process.env.APP_URL?.trim() || `${proto}://${host}`;
+
+    const packageJson = JSON.stringify(
+      {
+        name: 'abhay-batch-android',
+        version: '1.0.0',
+        private: true,
+        scripts: {
+          sync: 'npx cap sync android',
+          'open:android': 'npx cap open android',
+        },
+        dependencies: {
+          '@capacitor/core': '^6.1.2',
+        },
+        devDependencies: {
+          '@capacitor/android': '^6.1.2',
+          '@capacitor/cli': '^6.1.2',
+        },
+      },
+      null,
+      2
+    );
+
+    const capacitorConfig = JSON.stringify(
+      {
+        appId: 'edu.abhaybatch.class10',
+        appName: 'ABHAY BATCH',
+        webDir: 'www',
+        server: {
+          url: appUrl,
+          cleartext: false,
+          androidScheme: 'https',
+        },
+        android: {
+          allowMixedContent: false,
+          backgroundColor: '#0A192F',
+        },
+      },
+      null,
+      2
+    );
+
+    const fallbackManifest = JSON.stringify(
+      {
+        id: '/',
+        name: 'ABHAY BATCH',
+        short_name: 'ABHAY BATCH',
+        description:
+          'ABHAY BATCH – Class 10th online learning platform featuring live classes, recorded lectures, notes, DPPs, PYQs, mock tests, e-books, offline study downloads, and progress tracking.',
+        start_url: '/',
+        scope: '/',
+        display: 'standalone',
+        display_override: ['standalone', 'minimal-ui'],
+        orientation: 'any',
+        theme_color: '#0A192F',
+        background_color: '#0A192F',
+        lang: 'en',
+        dir: 'ltr',
+        categories: ['education', 'books'],
+        prefer_related_applications: false,
+        related_applications: [],
+        protocol_handlers: [],
+        icons: [
+          {
+            src: '/pwa-192x192.png',
+            sizes: '192x192',
+            type: 'image/png',
+            purpose: 'any',
+          },
+          {
+            src: '/pwa-512x512.png',
+            sizes: '512x512',
+            type: 'image/png',
+            purpose: 'any',
+          },
+          {
+            src: '/pwa-maskable-512x512.png',
+            sizes: '512x512',
+            type: 'image/png',
+            purpose: 'maskable',
+          },
+        ],
+      },
+      null,
+      2
+    );
+
+    const fallbackIndexHtml = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ABHAY BATCH</title>
+  <meta name="description" content="ABHAY BATCH – Class 10th Online Learning Platform" />
+  <link rel="manifest" href="manifest.webmanifest" />
+</head>
+<body style="margin:0;background:#0A192F;color:#fff;font-family:sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;">
+  <div style="text-align:center;padding:24px;">
+    <h1 style="color:#FBBF24;margin-bottom:8px;">ABHAY BATCH</h1>
+    <p style="color:#cbd5e1;font-size:14px;">Connecting to Class 10th Learning Portal...</p>
+  </div>
+</body>
+</html>`;
+
+    const workflowYaml = `name: Build ABHAY BATCH Android APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - name: Install Capacitor & Generate Android Project
+        run: |
+          npm install
+          npx cap add android || true
+          npx cap sync android
+      - name: Build Debug APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug --stacktrace --no-daemon
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - name: Publish APK to GitHub Releases
+        id: publish_release
+        continue-on-error: true
+        env:
+          GH_TOKEN: \${{ github.token }}
+        run: |
+          TAG="debug-apk-build-\${GITHUB_RUN_NUMBER}-\${GITHUB_RUN_ATTEMPT}"
+          gh release create "\$TAG" android/app/build/outputs/apk/debug/app-debug.apk \\
+            --title "Debug APK Build #\${GITHUB_RUN_NUMBER}" \\
+            --notes "Automatically generated ABHAY BATCH debug APK for testing." \\
+            --target "\${GITHUB_SHA}" \\
+            --latest
+`;
+
+    const readmeMd = `# ABHAY BATCH — Android APK Build Instructions
+
+Because AI Studio runs in a web container without the Android SDK / Gradle installed, use either of these two methods to generate your installable \`.apk\` file in minutes:
+
+## Option 1: Zero-Code Online APK Builder (Fastest, 1 Minute)
+1. Open **https://www.pwabuilder.com/** in your browser.
+2. Paste your live ABHAY BATCH URL:
+   \`${appUrl}\`
+3. Click **Start** -> **Package for Stores** -> **Android** -> **Generate Package**.
+4. Download the generated \`.zip\`, extract it, and install the included signed \`.apk\` directly on any Android device.
+
+## Option 2: Automated Cloud APK Build via GitHub Actions (No Android Studio Needed)
+1. Create a new GitHub repository and upload the files from this ZIP.
+2. Open the **Actions** tab on GitHub and run **Build ABHAY BATCH Android APK**.
+3. Download **ABHAY-BATCH-Class10-APK** (\`app-debug.apk\`) from the workflow artifacts.
+
+## Option 3: Local Build with Android Studio
+\`\`\`bash
+npm install
+npx cap add android
+npx cap sync android
+cd android && ./gradlew assembleDebug
+\`\`\`
+The compiled APK will be output at:
+\`android/app/build/outputs/apk/debug/app-debug.apk\`
+`;
+
+    const entries: ZipEntryInput[] = [
+      { name: 'package.json', content: packageJson },
+      { name: 'capacitor.config.json', content: capacitorConfig },
+      { name: 'www/index.html', content: fallbackIndexHtml },
+      { name: 'www/manifest.webmanifest', content: fallbackManifest },
+      { name: '.github/workflows/build-apk.yml', content: workflowYaml },
+      { name: 'BUILD_APK.md', content: readmeMd },
+    ];
+
+    const iconPath = path.resolve(process.cwd(), 'public', 'pwa-512x512.png');
+    if (fs.existsSync(iconPath)) {
+      const iconBuf = fs.readFileSync(iconPath);
+      entries.push({ name: 'assets/icon.png', content: iconBuf });
+      entries.push({ name: 'www/pwa-512x512.png', content: iconBuf });
+    }
+    const icon192Path = path.resolve(process.cwd(), 'public', 'pwa-192x192.png');
+    if (fs.existsSync(icon192Path)) {
+      entries.push({ name: 'www/pwa-192x192.png', content: fs.readFileSync(icon192Path) });
+    }
+    const iconMaskablePath = path.resolve(process.cwd(), 'public', 'pwa-maskable-512x512.png');
+    if (fs.existsSync(iconMaskablePath)) {
+      entries.push({ name: 'www/pwa-maskable-512x512.png', content: fs.readFileSync(iconMaskablePath) });
+    }
+
+    const zipBuf = createZipBuffer(entries);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', 'attachment; filename="abhay-batch-android-apk-builder.zip"');
+    res.send(zipBuf);
+  });
+
+  const httpServer = http.createServer(app);
+
+  // Ensure Web App Manifest serves with canonical MIME types
+  app.get('/manifest.webmanifest', (_req, res, next) => {
+    const prodManifest = path.resolve(process.cwd(), 'dist', 'manifest.webmanifest');
+    const publicManifest = path.resolve(process.cwd(), 'public', 'manifest.webmanifest');
+    const target = fs.existsSync(prodManifest) && process.env.NODE_ENV === 'production' ? prodManifest : publicManifest;
+    if (fs.existsSync(target)) {
+      res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      return res.sendFile(target);
+    }
+    next();
+  });
+
+  app.get('/manifest.json', (_req, res, next) => {
+    const prodManifest = path.resolve(process.cwd(), 'dist', 'manifest.json');
+    const publicManifest = path.resolve(process.cwd(), 'public', 'manifest.json');
+    const target = fs.existsSync(prodManifest) && process.env.NODE_ENV === 'production' ? prodManifest : publicManifest;
+    if (fs.existsSync(target)) {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      return res.sendFile(target);
+    }
+    next();
+  });
+
+  // ==================== VITE / STATIC SERVING ====================
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    // Allow direct /sw.js and /workbox-*.js checks in dev mode alongside Vite's /dev-sw.js?dev-sw
+    app.get(/^\/(sw\.js|workbox-[^/]+\.js)$/, (req, res, next) => {
+      const candidate = path.resolve(process.cwd(), 'dev-dist', req.path.replace(/^\//, ''));
+      if (fs.existsSync(candidate)) {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Service-Worker-Allowed', '/');
+        res.setHeader('Cache-Control', 'no-cache');
+        return res.sendFile(candidate);
+      }
+      next();
+    });
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        ws: { server: httpServer },
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(process.cwd(), 'dist');
+    app.get('/sw.js', (_req, res, next) => {
+      const swPath = path.resolve(distPath, 'sw.js');
+      if (fs.existsSync(swPath)) {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Service-Worker-Allowed', '/');
+        res.setHeader('Cache-Control', 'no-cache');
+        return res.sendFile(swPath);
+      }
+      next();
+    });
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.resolve(distPath, 'index.html'));
+    });
+  }
+
+  const PORT = 3000;
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`ABHAY BATCH server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

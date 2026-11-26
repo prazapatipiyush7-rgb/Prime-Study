@@ -1,0 +1,181 @@
+import React, { useState } from 'react';
+import { ArrowLeft, CheckCircle2, Download, FileText, Play } from 'lucide-react';
+import { apiRequest } from '../lib/api';
+import { MaterialCategory, StudyMaterial } from '../types';
+
+interface StudySectionScreenProps {
+  category: MaterialCategory;
+  title: string;
+  materials: StudyMaterial[];
+  onBack: () => void;
+  onPlayLecture: (lecture: StudyMaterial) => void;
+  onOpenPdf: (material: StudyMaterial) => void;
+  onRefresh: () => void;
+}
+
+export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
+  category,
+  title,
+  materials,
+  onBack,
+  onPlayLecture,
+  onOpenPdf,
+  onRefresh,
+}) => {
+  const [selectedSubject, setSelectedSubject] = useState<string>('All');
+  const [togglingId, setTogglingId] = useState<string | null>(null);
+
+  const filteredByCategory = materials.filter((m) => m.category === category);
+  const subjects = ['All', ...Array.from(new Set(filteredByCategory.map((m) => m.subject)))];
+  const visible =
+    selectedSubject === 'All'
+      ? filteredByCategory
+      : filteredByCategory.filter((m) => m.subject === selectedSubject);
+
+  const handleToggleDpp = async (mat: StudyMaterial) => {
+    setTogglingId(mat.id);
+    try {
+      await apiRequest('/api/progress/dpp', {
+        method: 'POST',
+        body: JSON.stringify({
+          materialId: mat.id,
+          completed: mat.is_dpp_completed !== 1,
+        }),
+      });
+      onRefresh();
+    } finally {
+      setTogglingId(null);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 pb-24">
+      <header className="sticky top-0 z-30 bg-[#0A192F] text-white border-b border-white/10">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center gap-3">
+          <button
+            type="button"
+            onClick={onBack}
+            className="min-h-[44px] min-w-[44px] -ml-2 flex items-center justify-center rounded-xl hover:bg-white/10"
+          >
+            <ArrowLeft className="w-5 h-5" />
+          </button>
+          <div>
+            <h1 className="font-display text-lg font-bold">{title}</h1>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5 space-y-5">
+        {subjects.length > 1 && (
+          <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
+            {subjects.map((subj) => (
+              <button
+                key={subj}
+                type="button"
+                onClick={() => setSelectedSubject(subj)}
+                className={`min-h-[40px] px-4 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition ${
+                  selectedSubject === subj
+                    ? 'bg-[#0A192F] text-amber-400'
+                    : 'bg-white border border-slate-200 text-slate-700 hover:border-[#0A192F]'
+                }`}
+              >
+                {subj}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {visible.length === 0 ? (
+          <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center">
+            <FileText className="w-9 h-9 text-slate-400 mx-auto" />
+            <h2 className="font-display text-base font-bold text-[#0A192F] mt-3">No {title} Available Yet</h2>
+            <p className="text-xs text-slate-500 mt-1">Faculty uploads for Class 10th {title} will appear here.</p>
+          </div>
+        ) : (
+          <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {visible.map((item) => {
+              const isLecture = item.category === 'lectures';
+              const isDpp = item.category === 'dpps';
+              return (
+                <div
+                  key={item.id}
+                  className="bg-white rounded-2xl border border-slate-200 overflow-hidden flex flex-col justify-between"
+                >
+                  {isLecture && (
+                    <div className="relative aspect-video bg-[#0A192F]">
+                      <img
+                        src={item.thumbnail_url}
+                        alt={item.title}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                      <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-transparent flex items-end justify-between p-3 text-white text-xs">
+                        <span className="font-semibold text-amber-400">{item.subject}</span>
+                        <span className="font-mono tabular-nums">{item.file_size_label}</span>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="p-4 sm:p-5 flex-1 flex flex-col justify-between gap-4">
+                    <div>
+                      <div className="text-xs font-semibold text-amber-600">
+                        {item.subject} · Chapter {item.chapter_number} · {item.file_size_label}
+                      </div>
+                      <h3 className="font-display text-base font-bold text-[#0A192F] mt-1">{item.title}</h3>
+                      <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">{item.description}</p>
+                      <div className="text-[11px] text-slate-500 mt-2">Educator: {item.teacher_name}</div>
+                    </div>
+
+                    <div className="space-y-2">
+                      {isLecture ? (
+                        <button
+                          type="button"
+                          onClick={() => onPlayLecture(item)}
+                          className="w-full min-h-[44px] rounded-xl bg-[#0A192F] text-white text-xs font-semibold flex items-center justify-center gap-2 hover:bg-[#112240] transition"
+                        >
+                          <Play className="w-4 h-4 text-amber-400" />
+                          <span>
+                            {item.is_completed === 1
+                              ? 'Rewatch Lecture'
+                              : (item.watched_seconds || 0) > 0
+                                ? 'Resume Lecture'
+                                : 'Watch Lecture'}
+                          </span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => onOpenPdf(item)}
+                          className="w-full min-h-[44px] rounded-xl bg-[#0A192F] text-white text-xs font-semibold flex items-center justify-center gap-2 hover:bg-[#112240] transition"
+                        >
+                          <Download className="w-4 h-4 text-amber-400" />
+                          <span>View &amp; Download PDF</span>
+                        </button>
+                      )}
+
+                      {isDpp && (
+                        <button
+                          type="button"
+                          disabled={togglingId === item.id}
+                          onClick={() => handleToggleDpp(item)}
+                          className={`w-full min-h-[40px] rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 border transition ${
+                            item.is_dpp_completed === 1
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                              : 'bg-slate-50 border-slate-200 text-slate-700 hover:border-[#0A192F]'
+                          }`}
+                        >
+                          <CheckCircle2 className="w-4 h-4" />
+                          <span>{item.is_dpp_completed === 1 ? 'DPP Completed' : 'Mark DPP Solved'}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </main>
+    </div>
+  );
+};

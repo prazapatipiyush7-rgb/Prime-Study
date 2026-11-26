@@ -1,0 +1,1033 @@
+import React, { useEffect, useState } from 'react';
+import {
+  ArrowLeft,
+  Bell,
+  BookOpen,
+  ClipboardList,
+  FileText,
+  Plus,
+  Radio,
+  Search,
+  Trash2,
+  Users,
+} from 'lucide-react';
+import { apiRequest } from '../lib/api';
+import { Course, LiveClassItem, MaterialCategory, StudyMaterial, TestSummary } from '../types';
+
+interface AdminPanelProps {
+  course: Course | null;
+  onBack: () => void;
+  onDataChanged: () => void;
+}
+
+type AdminTab = 'students' | 'course' | 'content' | 'tests' | 'live' | 'notifications';
+
+interface AdminStudent {
+  id: string;
+  student_code: string;
+  full_name: string;
+  mobile: string;
+  email: string;
+  class_name: string;
+  batch_name: string;
+  is_active: number;
+  created_at: string;
+  completed_lectures: number;
+  test_attempts_count: number;
+}
+
+interface AdminTestResult {
+  id: string;
+  full_name: string;
+  student_code: string;
+  mobile: string;
+  test_title: string;
+  subject: string;
+  score: number;
+  total_marks: number;
+  submitted_at: string;
+}
+
+const CATEGORIES: Array<{ value: MaterialCategory; label: string }> = [
+  { value: 'lectures', label: 'Lectures' },
+  { value: 'notes', label: 'Notes' },
+  { value: 'dpps', label: 'DPPs' },
+  { value: 'pyqs', label: 'PYQs' },
+  { value: 'assignments', label: 'Assignments' },
+  { value: 'important_questions', label: 'Important Questions' },
+  { value: 'revision_materials', label: 'Revision Materials' },
+  { value: 'sample_papers', label: 'Sample Papers' },
+  { value: 'syllabus', label: 'Syllabus' },
+  { value: 'ebooks', label: 'E-Books' },
+];
+
+export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataChanged }) => {
+  const [tab, setTab] = useState<AdminTab>('students');
+  const [overview, setOverview] = useState({ students: 0, materials: 0, tests: 0, attempts: 0, liveClasses: 0 });
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  // Students state
+  const [students, setStudents] = useState<AdminStudent[]>([]);
+  const [searchQ, setSearchQ] = useState('');
+
+  // Course edit state
+  const [courseTitle, setCourseTitle] = useState(course?.title || 'ABHAY BATCH');
+  const [courseClass, setCourseClass] = useState(course?.class_name || '10th');
+  const [courseSession, setCourseSession] = useState(course?.academic_session || '2026-27');
+  const [courseDesc, setCourseDesc] = useState(course?.description || '');
+
+  // Content upload state
+  const [materials, setMaterials] = useState<StudyMaterial[]>([]);
+  const [matCategory, setMatCategory] = useState<MaterialCategory>('lectures');
+  const [matSubject, setMatSubject] = useState('Science');
+  const [matTitle, setMatTitle] = useState('');
+  const [matDesc, setMatDesc] = useState('');
+  const [matTeacher, setMatTeacher] = useState('Er. Aarav Sharma');
+  const [matVideoUrl, setMatVideoUrl] = useState('');
+  const [matFileUrl, setMatFileUrl] = useState('');
+  const [matContentBody, setMatContentBody] = useState('');
+  const [matChapter, setMatChapter] = useState(1);
+  const [uploadedBase64, setUploadedBase64] = useState('');
+
+  // Tests state
+  const [tests, setTests] = useState<TestSummary[]>([]);
+  const [testResults, setTestResults] = useState<AdminTestResult[]>([]);
+  const [testTitle, setTestTitle] = useState('');
+  const [testSubject, setTestSubject] = useState('Mathematics');
+  const [testDuration, setTestDuration] = useState(30);
+  const [testDate, setTestDate] = useState(new Date().toISOString().slice(0, 10));
+  const [qText, setQText] = useState('');
+  const [qOpt1, setQOpt1] = useState('');
+  const [qOpt2, setQOpt2] = useState('');
+  const [qOpt3, setQOpt3] = useState('');
+  const [qOpt4, setQOpt4] = useState('');
+  const [qCorrect, setQCorrect] = useState(0);
+  const [qMarks, setQMarks] = useState(4);
+  const [draftQuestions, setDraftQuestions] = useState<
+    Array<{ question: string; options: string[]; correctIndex: number; marks: number; explanation: string }>
+  >([]);
+
+  // Live classes state
+  const [liveClasses, setLiveClasses] = useState<LiveClassItem[]>([]);
+  const [lcTitle, setLcTitle] = useState('');
+  const [lcSubject, setLcSubject] = useState('Science');
+  const [lcTeacher, setLcTeacher] = useState('Er. Aarav Sharma');
+  const [lcStart, setLcStart] = useState('');
+  const [lcEnd, setLcEnd] = useState('');
+  const [lcMeetingUrl, setLcMeetingUrl] = useState('https://meet.jit.si/AbhayBatchClass10Live');
+  const [lcStatus, setLcStatus] = useState<'auto' | 'live' | 'upcoming' | 'completed'>('upcoming');
+  const [recordingInput, setRecordingInput] = useState<Record<string, string>>({});
+
+  // Notifications state
+  const [notifType, setNotifType] = useState('announcement');
+  const [notifTitle, setNotifTitle] = useState('');
+  const [notifMessage, setNotifMessage] = useState('');
+  const [notifTarget, setNotifTarget] = useState('home');
+
+  const loadAll = async () => {
+    try {
+      const [ov, st, mats, tsts, res, lcs] = await Promise.all([
+        apiRequest<typeof overview>('/api/admin/overview'),
+        apiRequest<{ students: AdminStudent[] }>(`/api/admin/students?q=${encodeURIComponent(searchQ)}`),
+        apiRequest<{ materials: StudyMaterial[] }>('/api/materials'),
+        apiRequest<{ tests: TestSummary[] }>('/api/tests'),
+        apiRequest<{ results: AdminTestResult[] }>('/api/admin/test-results'),
+        apiRequest<{ classes: LiveClassItem[] }>('/api/live-classes'),
+      ]);
+      setOverview(ov);
+      setStudents(st.students);
+      setMaterials(mats.materials);
+      setTests(tsts.tests);
+      setTestResults(res.results);
+      setLiveClasses(lcs.classes);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load admin data.');
+    }
+  };
+
+  useEffect(() => {
+    loadAll();
+  }, []);
+
+  const searchStudents = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const st = await apiRequest<{ students: AdminStudent[] }>(
+      `/api/admin/students?q=${encodeURIComponent(searchQ)}`
+    );
+    setStudents(st.students);
+  };
+
+  const toggleStudentStatus = async (s: AdminStudent) => {
+    await apiRequest(`/api/admin/students/${s.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ isActive: s.is_active !== 1 }),
+    });
+    loadAll();
+  };
+
+  const handleSaveCourse = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    try {
+      await apiRequest(`/api/admin/courses/${course?.id || 'abhay_batch_10'}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          title: courseTitle,
+          className: courseClass,
+          academicSession: courseSession,
+          description: courseDesc,
+        }),
+      });
+      setFeedback('Course & academic session updated.');
+      onDataChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Update failed.');
+    }
+  };
+
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    if (f.size > 15 * 1024 * 1024) {
+      setError('Uploaded file must be under 15 MB.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') setUploadedBase64(reader.result);
+    };
+    reader.readAsDataURL(f);
+  };
+
+  const handleCreateMaterial = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    try {
+      await apiRequest('/api/admin/materials', {
+        method: 'POST',
+        body: JSON.stringify({
+          category: matCategory,
+          subject: matSubject,
+          title: matTitle,
+          description: matDesc,
+          teacherName: matTeacher,
+          videoUrl: matVideoUrl,
+          fileUrl: matFileUrl,
+          contentBody: matContentBody,
+          chapterNumber: matChapter,
+          uploadedFileBase64: uploadedBase64,
+        }),
+      });
+      setMatTitle('');
+      setMatDesc('');
+      setMatVideoUrl('');
+      setMatFileUrl('');
+      setMatContentBody('');
+      setUploadedBase64('');
+      setFeedback('Study content uploaded and published.');
+      await loadAll();
+      onDataChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Upload failed.');
+    }
+  };
+
+  const handleDeleteMaterial = async (id: string) => {
+    await apiRequest(`/api/admin/materials/${id}`, { method: 'DELETE' });
+    await loadAll();
+    onDataChanged();
+  };
+
+  const addDraftQuestion = () => {
+    if (!qText.trim() || !qOpt1.trim() || !qOpt2.trim()) return;
+    setDraftQuestions((prev) => [
+      ...prev,
+      {
+        question: qText.trim(),
+        options: [qOpt1.trim(), qOpt2.trim(), qOpt3.trim() || 'None', qOpt4.trim() || 'All'],
+        correctIndex: qCorrect,
+        marks: qMarks,
+        explanation: '',
+      },
+    ]);
+    setQText('');
+    setQOpt1('');
+    setQOpt2('');
+    setQOpt3('');
+    setQOpt4('');
+  };
+
+  const handleCreateTest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    try {
+      await apiRequest('/api/admin/tests', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: testTitle,
+          subject: testSubject,
+          durationMinutes: testDuration,
+          scheduledDate: testDate,
+          questions: draftQuestions,
+        }),
+      });
+      setTestTitle('');
+      setDraftQuestions([]);
+      setFeedback('Test published to ABHAY BATCH Tests.');
+      await loadAll();
+      onDataChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create test.');
+    }
+  };
+
+  const handleCreateLiveClass = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    try {
+      const startIso = lcStart ? new Date(lcStart).toISOString() : new Date(Date.now() + 3600 * 1000).toISOString();
+      const endIso = lcEnd ? new Date(lcEnd).toISOString() : new Date(Date.now() + 7200 * 1000).toISOString();
+      await apiRequest('/api/admin/live-classes', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: lcTitle,
+          subject: lcSubject,
+          teacherName: lcTeacher,
+          scheduledStart: startIso,
+          scheduledEnd: endIso,
+          meetingUrl: lcMeetingUrl,
+          statusOverride: lcStatus,
+        }),
+      });
+      setLcTitle('');
+      setFeedback('Live class scheduled.');
+      await loadAll();
+      onDataChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create live class.');
+    }
+  };
+
+  const updateLiveClassStatus = async (id: string, statusOverride: string, recordingUrl?: string) => {
+    await apiRequest(`/api/admin/live-classes/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ statusOverride, ...(recordingUrl !== undefined ? { recordingUrl } : {}) }),
+    });
+    await loadAll();
+    onDataChanged();
+  };
+
+  const handleSendNotification = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    try {
+      await apiRequest('/api/admin/notifications', {
+        method: 'POST',
+        body: JSON.stringify({
+          type: notifType,
+          title: notifTitle,
+          message: notifMessage,
+          targetScreen: notifTarget,
+        }),
+      });
+      setNotifTitle('');
+      setNotifMessage('');
+      setFeedback('Notification broadcast sent to all students.');
+      onDataChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to send notification.');
+    }
+  };
+
+  const navTabs: Array<{ id: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+    { id: 'students', label: 'Students', icon: Users },
+    { id: 'course', label: 'Course', icon: BookOpen },
+    { id: 'content', label: 'Content', icon: FileText },
+    { id: 'tests', label: 'Tests', icon: ClipboardList },
+    { id: 'live', label: 'Live Classes', icon: Radio },
+    { id: 'notifications', label: 'Notifications', icon: Bell },
+  ];
+
+  return (
+    <div className="min-h-screen bg-slate-50 pb-24">
+      <header className="sticky top-0 z-30 bg-[#0A192F] text-white border-b border-white/10">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={onBack}
+              className="min-h-[44px] min-w-[44px] -ml-2 flex items-center justify-center rounded-xl hover:bg-white/10"
+            >
+              <ArrowLeft className="w-5 h-5" />
+            </button>
+            <div>
+              <h1 className="font-display text-base sm:text-lg font-bold text-amber-400">ABHAY BATCH Admin Panel</h1>
+            </div>
+          </div>
+          <div className="text-xs text-slate-300 tabular-nums hidden sm:block">
+            {overview.students} Students · {overview.materials} Materials · {overview.tests} Tests
+          </div>
+        </div>
+
+        {/* Admin Section Tabs */}
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 flex items-center gap-1 overflow-x-auto no-scrollbar border-t border-white/10 py-1.5">
+          {navTabs.map((t) => {
+            const Icon = t.icon;
+            const active = tab === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => {
+                  setTab(t.id);
+                  setError(null);
+                  setFeedback(null);
+                }}
+                className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold flex items-center gap-2 whitespace-nowrap shrink-0 transition ${
+                  active ? 'bg-amber-400 text-[#0A192F]' : 'text-slate-300 hover:bg-white/10'
+                }`}
+              >
+                <Icon className="w-4 h-4" />
+                <span>{t.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </header>
+
+      <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5 space-y-5">
+        {error && (
+          <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-xs font-medium text-red-700">
+            {error}
+          </div>
+        )}
+        {feedback && (
+          <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-xs font-medium text-emerald-800">
+            {feedback}
+          </div>
+        )}
+
+        {/* 1. STUDENT MANAGEMENT */}
+        {tab === 'students' && (
+          <div className="space-y-4">
+            <form onSubmit={searchStudents} className="flex gap-2">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={searchQ}
+                  onChange={(e) => setSearchQ(e.target.value)}
+                  placeholder="Search by student name, mobile, or ID..."
+                  className="w-full h-11 pl-10 pr-4 rounded-xl bg-white border border-slate-200 text-sm"
+                />
+              </div>
+              <button type="submit" className="px-5 rounded-xl bg-[#0A192F] text-white text-xs font-semibold">
+                Search
+              </button>
+            </form>
+
+            <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-100 font-display text-sm font-bold text-[#0A192F]">
+                Registered Students ({students.length})
+              </div>
+              {students.length === 0 ? (
+                <div className="p-8 text-center text-xs text-slate-500">No students registered yet.</div>
+              ) : (
+                <div className="divide-y divide-slate-100">
+                  {students.map((s) => (
+                    <div key={s.id} className="p-4 flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <div className="font-semibold text-sm text-[#0A192F]">{s.full_name}</div>
+                        <div className="text-xs text-slate-500 tabular-nums">
+                          {s.student_code} · +91 {s.mobile} {s.email ? `· ${s.email}` : ''}
+                        </div>
+                        <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                          Lectures Completed: {s.completed_lectures} · Tests Attempted: {s.test_attempts_count}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => toggleStudentStatus(s)}
+                        className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold border ${
+                          s.is_active === 1
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                            : 'bg-red-50 border-red-200 text-red-700'
+                        }`}
+                      >
+                        {s.is_active === 1 ? 'Active (Suspend)' : 'Suspended (Activate)'}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* 2. COURSE MANAGEMENT */}
+        {tab === 'course' && (
+          <form onSubmit={handleSaveCourse} className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-4 max-w-2xl">
+            <h2 className="font-display text-base font-bold text-[#0A192F]">Manage Course &amp; Batch Details</h2>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Batch / Course Name</label>
+              <input
+                type="text"
+                required
+                value={courseTitle}
+                onChange={(e) => setCourseTitle(e.target.value)}
+                className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm"
+              />
+            </div>
+            <div className="grid sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Class</label>
+                <input
+                  type="text"
+                  required
+                  value={courseClass}
+                  onChange={(e) => setCourseClass(e.target.value)}
+                  className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Academic Session</label>
+                <input
+                  type="text"
+                  required
+                  value={courseSession}
+                  onChange={(e) => setCourseSession(e.target.value)}
+                  className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Course Description</label>
+              <textarea
+                rows={3}
+                value={courseDesc}
+                onChange={(e) => setCourseDesc(e.target.value)}
+                className="w-full p-4 rounded-xl border border-slate-200 text-sm"
+              />
+            </div>
+            <button type="submit" className="min-h-[44px] px-6 rounded-xl bg-[#0A192F] text-amber-400 text-sm font-semibold">
+              Save Course Changes
+            </button>
+          </form>
+        )}
+
+        {/* 3. CONTENT MANAGEMENT */}
+        {tab === 'content' && (
+          <div className="grid lg:grid-cols-2 gap-6">
+            <form onSubmit={handleCreateMaterial} className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3.5">
+              <h2 className="font-display text-base font-bold text-[#0A192F]">Upload Study Content</h2>
+              <div className="grid sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Category</label>
+                  <select
+                    value={matCategory}
+                    onChange={(e) => setMatCategory(e.target.value as MaterialCategory)}
+                    className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm bg-white"
+                  >
+                    {CATEGORIES.map((c) => (
+                      <option key={c.value} value={c.value}>
+                        {c.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Subject</label>
+                  <input
+                    type="text"
+                    required
+                    value={matSubject}
+                    onChange={(e) => setMatSubject(e.target.value)}
+                    placeholder="Science / Mathematics"
+                    className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                  />
+                </div>
+              </div>
+              <input
+                type="text"
+                required
+                value={matTitle}
+                onChange={(e) => setMatTitle(e.target.value)}
+                placeholder="Resource Title"
+                className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm"
+              />
+              <div className="grid sm:grid-cols-2 gap-3">
+                <input
+                  type="text"
+                  value={matTeacher}
+                  onChange={(e) => setMatTeacher(e.target.value)}
+                  placeholder="Educator Name"
+                  className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                />
+                <input
+                  type="number"
+                  min={1}
+                  max={30}
+                  value={matChapter}
+                  onChange={(e) => setMatChapter(Number(e.target.value))}
+                  placeholder="Chapter #"
+                  className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <textarea
+                rows={2}
+                value={matDesc}
+                onChange={(e) => setMatDesc(e.target.value)}
+                placeholder="Description"
+                className="w-full p-3 rounded-xl border border-slate-200 text-sm"
+              />
+              {matCategory === 'lectures' ? (
+                <input
+                  type="text"
+                  value={matVideoUrl}
+                  onChange={(e) => setMatVideoUrl(e.target.value)}
+                  placeholder="Video URL (.mp4/.webm) or leave blank for Smart Board stream"
+                  className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                />
+              ) : (
+                <input
+                  type="text"
+                  value={matFileUrl}
+                  onChange={(e) => setMatFileUrl(e.target.value)}
+                  placeholder="PDF URL or leave blank to auto-generate PDF from text below"
+                  className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                />
+              )}
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Optional File Upload (PDF or MP4/WebM)
+                </label>
+                <input
+                  type="file"
+                  accept="application/pdf,video/mp4,video/webm"
+                  onChange={handleFileUpload}
+                  className="text-xs text-slate-600"
+                />
+              </div>
+              <textarea
+                rows={3}
+                value={matContentBody}
+                onChange={(e) => setMatContentBody(e.target.value)}
+                placeholder="Lesson points / PDF study text..."
+                className="w-full p-3 rounded-xl border border-slate-200 text-sm"
+              />
+              <button
+                type="submit"
+                className="w-full h-11 rounded-xl bg-[#0A192F] text-amber-400 text-sm font-semibold flex items-center justify-center gap-2"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Publish Material</span>
+              </button>
+            </form>
+
+            <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[640px]">
+              <div className="px-5 py-3.5 border-b border-slate-100 font-display text-sm font-bold text-[#0A192F]">
+                Existing Library Materials ({materials.length})
+              </div>
+              <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
+                {materials.map((m) => (
+                  <div key={m.id} className="p-3.5 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-semibold text-amber-600">
+                        {m.category.toUpperCase()} · {m.subject}
+                      </div>
+                      <div className="text-xs font-semibold text-[#0A192F] truncate">{m.title}</div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteMaterial(m.id)}
+                      className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-red-600 hover:bg-red-50"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 4. TEST MANAGEMENT */}
+        {tab === 'tests' && (
+          <div className="space-y-6">
+            <div className="grid lg:grid-cols-2 gap-6">
+              <form onSubmit={handleCreateTest} className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3.5">
+                <h2 className="font-display text-base font-bold text-[#0A192F]">Create New Test</h2>
+                <input
+                  type="text"
+                  required
+                  value={testTitle}
+                  onChange={(e) => setTestTitle(e.target.value)}
+                  placeholder="Test Title"
+                  className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                />
+                <div className="grid grid-cols-3 gap-2">
+                  <input
+                    type="text"
+                    value={testSubject}
+                    onChange={(e) => setTestSubject(e.target.value)}
+                    placeholder="Subject"
+                    className="h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                  />
+                  <input
+                    type="number"
+                    min={5}
+                    value={testDuration}
+                    onChange={(e) => setTestDuration(Number(e.target.value))}
+                    placeholder="Mins"
+                    className="h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                  />
+                  <input
+                    type="date"
+                    value={testDate}
+                    onChange={(e) => setTestDate(e.target.value)}
+                    className="h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                  />
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                  <div className="text-xs font-bold text-[#0A192F]">
+                    Add Question ({draftQuestions.length} added)
+                  </div>
+                  <input
+                    type="text"
+                    value={qText}
+                    onChange={(e) => setQText(e.target.value)}
+                    placeholder="Question prompt"
+                    className="w-full h-10 px-3 rounded-lg border border-slate-200 text-xs bg-white"
+                  />
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={qOpt1}
+                      onChange={(e) => setQOpt1(e.target.value)}
+                      placeholder="Option A"
+                      className="h-9 px-3 rounded-lg border border-slate-200 text-xs bg-white"
+                    />
+                    <input
+                      type="text"
+                      value={qOpt2}
+                      onChange={(e) => setQOpt2(e.target.value)}
+                      placeholder="Option B"
+                      className="h-9 px-3 rounded-lg border border-slate-200 text-xs bg-white"
+                    />
+                    <input
+                      type="text"
+                      value={qOpt3}
+                      onChange={(e) => setQOpt3(e.target.value)}
+                      placeholder="Option C"
+                      className="h-9 px-3 rounded-lg border border-slate-200 text-xs bg-white"
+                    />
+                    <input
+                      type="text"
+                      value={qOpt4}
+                      onChange={(e) => setQOpt4(e.target.value)}
+                      placeholder="Option D"
+                      className="h-9 px-3 rounded-lg border border-slate-200 text-xs bg-white"
+                    />
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={qCorrect}
+                      onChange={(e) => setQCorrect(Number(e.target.value))}
+                      className="h-9 px-2 rounded-lg border border-slate-200 text-xs bg-white"
+                    >
+                      <option value={0}>Correct: Option A</option>
+                      <option value={1}>Correct: Option B</option>
+                      <option value={2}>Correct: Option C</option>
+                      <option value={3}>Correct: Option D</option>
+                    </select>
+                    <input
+                      type="number"
+                      min={1}
+                      max={10}
+                      value={qMarks}
+                      onChange={(e) => setQMarks(Number(e.target.value))}
+                      className="w-20 h-9 px-2 rounded-lg border border-slate-200 text-xs bg-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={addDraftQuestion}
+                      className="px-3 h-9 rounded-lg bg-[#0A192F] text-white text-xs font-semibold"
+                    >
+                      Add Q
+                    </button>
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={draftQuestions.length === 0}
+                  className="w-full h-11 rounded-xl bg-[#0A192F] text-amber-400 text-sm font-semibold disabled:opacity-50"
+                >
+                  Publish Test ({draftQuestions.length} Questions)
+                </button>
+              </form>
+
+              <div className="space-y-4">
+                <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2.5">
+                  <h3 className="font-display text-sm font-bold text-[#0A192F]">Published Tests ({tests.length})</h3>
+                  {tests.map((t) => (
+                    <div key={t.id} className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50">
+                      <div>
+                        <div className="text-xs font-semibold text-[#0A192F]">{t.title}</div>
+                        <div className="text-[11px] text-slate-500">
+                          {t.subject} · {t.total_marks} Marks
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await apiRequest(`/api/admin/tests/${t.id}`, { method: 'DELETE' });
+                          loadAll();
+                        }}
+                        className="text-red-600 p-1.5"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2.5">
+                  <h3 className="font-display text-sm font-bold text-[#0A192F]">Student Test Results</h3>
+                  {testResults.length === 0 ? (
+                    <p className="text-xs text-slate-500">No student test submissions yet.</p>
+                  ) : (
+                    <div className="space-y-2 max-h-64 overflow-y-auto">
+                      {testResults.map((r) => (
+                        <div key={r.id} className="p-2.5 rounded-xl bg-slate-50 flex items-center justify-between text-xs">
+                          <div>
+                            <div className="font-semibold text-[#0A192F]">{r.full_name}</div>
+                            <div className="text-slate-500">{r.test_title}</div>
+                          </div>
+                          <div className="font-mono font-bold text-[#0A192F] tabular-nums">
+                            {r.score}/{r.total_marks}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 5. LIVE CLASS MANAGEMENT */}
+        {tab === 'live' && (
+          <div className="grid lg:grid-cols-2 gap-6">
+            <form onSubmit={handleCreateLiveClass} className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3.5">
+              <h2 className="font-display text-base font-bold text-[#0A192F]">Create / Schedule Live Class</h2>
+              <input
+                type="text"
+                required
+                value={lcTitle}
+                onChange={(e) => setLcTitle(e.target.value)}
+                placeholder="Live Class Title"
+                className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm"
+              />
+              <div className="grid sm:grid-cols-2 gap-3">
+                <input
+                  type="text"
+                  required
+                  value={lcSubject}
+                  onChange={(e) => setLcSubject(e.target.value)}
+                  placeholder="Subject"
+                  className="h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                />
+                <input
+                  type="text"
+                  required
+                  value={lcTeacher}
+                  onChange={(e) => setLcTeacher(e.target.value)}
+                  placeholder="Teacher Name"
+                  className="h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <div className="grid sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">Start Date &amp; Time</label>
+                  <input
+                    type="datetime-local"
+                    required
+                    value={lcStart}
+                    onChange={(e) => setLcStart(e.target.value)}
+                    className="w-full h-11 px-3 rounded-xl border border-slate-200 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">End Date &amp; Time</label>
+                  <input
+                    type="datetime-local"
+                    required
+                    value={lcEnd}
+                    onChange={(e) => setLcEnd(e.target.value)}
+                    className="w-full h-11 px-3 rounded-xl border border-slate-200 text-xs"
+                  />
+                </div>
+              </div>
+              <input
+                type="url"
+                value={lcMeetingUrl}
+                onChange={(e) => setLcMeetingUrl(e.target.value)}
+                placeholder="Live Streaming / Meeting Link"
+                className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm"
+              />
+              <select
+                value={lcStatus}
+                onChange={(e) => setLcStatus(e.target.value as typeof lcStatus)}
+                className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm bg-white"
+              >
+                <option value="auto">Auto Status by Schedule</option>
+                <option value="live">Start Immediately (Live)</option>
+                <option value="upcoming">Upcoming</option>
+                <option value="completed">Completed</option>
+              </select>
+              <button type="submit" className="w-full h-11 rounded-xl bg-[#0A192F] text-amber-400 text-sm font-semibold">
+                Save Live Class
+              </button>
+            </form>
+
+            <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+              <h3 className="font-display text-sm font-bold text-[#0A192F]">All Scheduled &amp; Live Classes</h3>
+              <div className="space-y-3 max-h-[560px] overflow-y-auto">
+                {liveClasses.map((lc) => (
+                  <div key={lc.id} className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="text-[11px] font-bold text-amber-600">
+                          {lc.effective_status.toUpperCase()} · {lc.subject}
+                        </div>
+                        <div className="text-sm font-semibold text-[#0A192F]">{lc.title}</div>
+                        <div className="text-xs text-slate-500">{lc.teacher_name}</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await apiRequest(`/api/admin/live-classes/${lc.id}`, { method: 'DELETE' });
+                          loadAll();
+                        }}
+                        className="text-red-600 p-1"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => updateLiveClassStatus(lc.id, 'live')}
+                        className="px-3 py-1.5 rounded-lg bg-red-600 text-white text-xs font-semibold"
+                      >
+                        Go Live Now
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateLiveClassStatus(lc.id, 'completed')}
+                        className="px-3 py-1.5 rounded-lg bg-[#0A192F] text-white text-xs font-semibold"
+                      >
+                        Mark Completed
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateLiveClassStatus(lc.id, 'auto')}
+                        className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold"
+                      >
+                        Auto Schedule
+                      </button>
+                    </div>
+
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={recordingInput[lc.id] ?? lc.recording_url}
+                        onChange={(e) => setRecordingInput((p) => ({ ...p, [lc.id]: e.target.value }))}
+                        placeholder="Add Recording URL..."
+                        className="flex-1 h-9 px-3 rounded-lg border border-slate-200 text-xs bg-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateLiveClassStatus(lc.id, lc.status_override, recordingInput[lc.id] ?? lc.recording_url)
+                        }
+                        className="px-3 h-9 rounded-lg bg-amber-400 text-[#0A192F] text-xs font-bold"
+                      >
+                        Save Rec
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 6. NOTIFICATIONS MANAGEMENT */}
+        {tab === 'notifications' && (
+          <form onSubmit={handleSendNotification} className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-4 max-w-2xl">
+            <h2 className="font-display text-base font-bold text-[#0A192F]">Send Notification to All Students</h2>
+            <div className="grid sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Notification Type</label>
+                <select
+                  value={notifType}
+                  onChange={(e) => setNotifType(e.target.value)}
+                  className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm bg-white"
+                >
+                  <option value="announcement">General Announcement</option>
+                  <option value="new_lecture">New Lecture Notification</option>
+                  <option value="new_dpp">DPP Notification</option>
+                  <option value="new_test">Test Notification</option>
+                  <option value="live_upcoming">Live Class Reminder</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Open Screen on Tap</label>
+                <select
+                  value={notifTarget}
+                  onChange={(e) => setNotifTarget(e.target.value)}
+                  className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm bg-white"
+                >
+                  <option value="home">Home Dashboard</option>
+                  <option value="live_classes">Live Classes</option>
+                  <option value="tests">Tests</option>
+                  <option value="course_dashboard">Course Dashboard</option>
+                </select>
+              </div>
+            </div>
+            <input
+              type="text"
+              required
+              value={notifTitle}
+              onChange={(e) => setNotifTitle(e.target.value)}
+              placeholder="Notification Headline"
+              className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm"
+            />
+            <textarea
+              rows={3}
+              required
+              value={notifMessage}
+              onChange={(e) => setNotifMessage(e.target.value)}
+              placeholder="Notification details..."
+              className="w-full p-4 rounded-xl border border-slate-200 text-sm"
+            />
+            <button type="submit" className="min-h-[44px] px-6 rounded-xl bg-[#0A192F] text-amber-400 text-sm font-semibold">
+              Broadcast Notification
+            </button>
+          </form>
+        )}
+      </main>
+    </div>
+  );
+};

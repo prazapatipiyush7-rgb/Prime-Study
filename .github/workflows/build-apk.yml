@@ -1,0 +1,224 @@
+name: Build ABHAY BATCH Android APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      app_url:
+        description: 'Live HTTPS URL of ABHAY BATCH (defaults to hosted app URL)'
+        required: false
+        default: 'https://ais-pre-56m4nz6vyh3chjsyg2fovo-934600863350.asia-northeast1.run.app'
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Temurin Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Verify Java environment
+        run: |
+          java -version
+          echo "JAVA_HOME=${JAVA_HOME:-}"
+          JAVA_VER=$(java -version 2>&1 | awk -F '"' '/version/ {print $2}' | cut -d'.' -f1)
+          if [ -z "$JAVA_VER" ] || [ "$JAVA_VER" -lt 17 ]; then
+            echo "ERROR: Java 17 or newer is required. Detected: ${JAVA_VER:-unknown}"
+            exit 1
+          fi
+          echo "Verified Java major version: $JAVA_VER"
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Build web assets & prepare Capacitor Android project
+        env:
+          INPUT_APP_URL: ${{ inputs.app_url }}
+          VAR_APP_URL: ${{ vars.APP_URL }}
+        run: |
+          APP_URL="${INPUT_APP_URL:-$VAR_APP_URL}"
+          if [ -z "$APP_URL" ]; then
+            APP_URL="https://ais-pre-56m4nz6vyh3chjsyg2fovo-934600863350.asia-northeast1.run.app"
+          fi
+
+          npm install
+          npm run build
+
+          CAP_DIR="/tmp/cap-android"
+          rm -rf "$CAP_DIR"
+          mkdir -p "$CAP_DIR/www" "$CAP_DIR/assets"
+          cp -r dist/. "$CAP_DIR/www/"
+
+          if [ -f public/pwa-512x512.png ]; then
+            cp public/pwa-512x512.png "$CAP_DIR/assets/logo.png"
+          fi
+
+          node -e '
+            const fs = require("node:fs");
+            const pkg = {
+              name: "abhay-batch-android",
+              version: "1.0.0",
+              private: true,
+              dependencies: {
+                "@capacitor/core": "^6.1.2"
+              },
+              devDependencies: {
+                "@capacitor/android": "^6.1.2",
+                "@capacitor/cli": "^6.1.2"
+              }
+            };
+            const cfg = {
+              appId: "edu.abhaybatch.class10",
+              appName: "ABHAY BATCH",
+              webDir: "www",
+              server: {
+                url: process.argv[1],
+                cleartext: false,
+                androidScheme: "https"
+              },
+              android: {
+                allowMixedContent: false,
+                backgroundColor: "#0A192F"
+              }
+            };
+            fs.writeFileSync(process.argv[2] + "/package.json", JSON.stringify(pkg, null, 2));
+            fs.writeFileSync(process.argv[2] + "/capacitor.config.json", JSON.stringify(cfg, null, 2));
+          ' "$APP_URL" "$CAP_DIR"
+
+          cd "$CAP_DIR"
+          npm install
+          npx cap add android
+          npx cap sync android
+
+          if [ -f "$CAP_DIR/assets/logo.png" ]; then
+            npx --yes @capacitor/assets@3.0.5 generate --android \
+              --iconBackgroundColor '#0A192F' \
+              --splashBackgroundColor '#0A192F' || true
+          fi
+
+      - name: Create temporary debug keystore
+        run: |
+          KEYSTORE_PATH="/tmp/cap-android/debug.keystore"
+          if [ ! -f "$KEYSTORE_PATH" ]; then
+            "${JAVA_HOME}/bin/keytool" -genkey -v \
+              -keystore "$KEYSTORE_PATH" \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -dname "CN=Android Debug,O=Android,C=US" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000
+          fi
+          if [ ! -f "$KEYSTORE_PATH" ]; then
+            echo "ERROR: Failed to create temporary debug keystore."
+            exit 1
+          fi
+
+      - name: Build debug APK
+        run: |
+          cd /tmp/cap-android/android
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug --stacktrace --no-daemon
+
+      - name: Verify the APK
+        run: |
+          APK_SRC="/tmp/cap-android/android/app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$APK_SRC" ] || [ ! -s "$APK_SRC" ]; then
+            echo "ERROR: Expected APK not found or empty at $APK_SRC"
+            find /tmp/cap-android/android/app/build/outputs/apk -type f -name "*.apk" 2>/dev/null || true
+            exit 1
+          fi
+          mkdir -p /tmp/apk-stage
+          cp "$APK_SRC" /tmp/apk-stage/app-debug.apk
+          ls -lh /tmp/apk-stage/app-debug.apk
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: /tmp/apk-stage/app-debug.apk
+          if-no-files-found: error
+
+      - name: Prepare APK release asset
+        id: prepare_release
+        run: |
+          RELEASE_DIR=$(mktemp -d)
+          cp /tmp/apk-stage/app-debug.apk "$RELEASE_DIR/app-debug.apk"
+          echo "asset_path=$RELEASE_DIR/app-debug.apk" >> "$GITHUB_OUTPUT"
+
+      - name: Publish APK to GitHub Releases
+        id: publish_release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_PATH: ${{ steps.prepare_release.outputs.asset_path }}
+        run: |
+          gh --version
+          if [ ! -f "$ASSET_PATH" ] || [ ! -s "$ASSET_PATH" ]; then
+            echo "ERROR: Prepared APK missing or empty."
+            exit 1
+          fi
+          if [ "$(basename "$ASSET_PATH")" != "app-debug.apk" ]; then
+            echo "ERROR: Release asset filename must be app-debug.apk."
+            exit 1
+          fi
+
+          TAG="debug-apk-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          NOTES=$(printf '%s\n' \
+            "Automatically generated debug APK for **ABHAY BATCH** (Class 10th)." \
+            "" \
+            "- **Built by:** GitHub Actions" \
+            "- **Run Number:** ${GITHUB_RUN_NUMBER}" \
+            "- **Run Attempt:** ${GITHUB_RUN_ATTEMPT}" \
+            "- **Source Commit:** ${GITHUB_SHA}" \
+            "- **Purpose:** Testing & direct Android installation (not a Play Store production release)" \
+            "- **Signing:** Temporary debug keystore")
+
+          gh release create "$TAG" "$ASSET_PATH" \
+            --title "Debug APK Build #${GITHUB_RUN_NUMBER}" \
+            --notes "$NOTES" \
+            --target "${GITHUB_SHA}" \
+            --latest
+
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Report APK download result
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_OUTCOME: ${{ steps.publish_release.outcome }}
+          RELEASE_TAG: ${{ steps.publish_release.outputs.release_tag }}
+        run: |
+          if [ "$RELEASE_OUTCOME" = "success" ] && [ -n "$RELEASE_TAG" ]; then
+            gh release view "$RELEASE_TAG"
+            DIRECT_URL="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/app-debug.apk"
+            {
+              echo "### DIRECT APK DOWNLOAD"
+              echo "$DIRECT_URL"
+              echo ""
+              echo "- **Release Tag:** \`$RELEASE_TAG\`"
+              echo "- **APK Filename:** \`app-debug.apk\`"
+              echo "- **Backup Actions Artifact:** \`app-debug-apk\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "DIRECT APK DOWNLOAD: $DIRECT_URL"
+          else
+            echo "::warning::GitHub Release publishing failed, but the APK build succeeded and the GitHub Actions artifact 'app-debug-apk' remains available."
+            {
+              echo "### APK Build Completed (Release Skipped/Failed)"
+              echo "Download the backup Actions artifact named \`app-debug-apk\` from this workflow run."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
