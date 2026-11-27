@@ -6,11 +6,6 @@ on:
       - main
       - master
   workflow_dispatch:
-    inputs:
-      app_url:
-        description: 'Live HTTPS URL of ABHAY BATCH (defaults to hosted app URL)'
-        required: false
-        default: 'https://ais-pre-56m4nz6vyh3chjsyg2fovo-934600863350.asia-northeast1.run.app'
 
 permissions:
   contents: write
@@ -45,16 +40,8 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Build web assets & prepare Capacitor Android project
-        env:
-          INPUT_APP_URL: ${{ inputs.app_url }}
-          VAR_APP_URL: ${{ vars.APP_URL }}
+      - name: Build web assets & prepare standalone Capacitor Android project
         run: |
-          APP_URL="${INPUT_APP_URL:-$VAR_APP_URL}"
-          if [ -z "$APP_URL" ]; then
-            APP_URL="https://ais-pre-56m4nz6vyh3chjsyg2fovo-934600863350.asia-northeast1.run.app"
-          fi
-
           npm install --legacy-peer-deps
           npm run build
 
@@ -88,8 +75,6 @@ jobs:
               appName: "ABHAY BATCH",
               webDir: "www",
               server: {
-                url: process.argv[1],
-                cleartext: false,
                 androidScheme: "https"
               },
               android: {
@@ -97,9 +82,9 @@ jobs:
                 backgroundColor: "#0A192F"
               }
             };
-            fs.writeFileSync(process.argv[2] + "/package.json", JSON.stringify(pkg, null, 2));
-            fs.writeFileSync(process.argv[2] + "/capacitor.config.json", JSON.stringify(cfg, null, 2));
-          ' "$APP_URL" "$CAP_DIR"
+            fs.writeFileSync(process.argv[1] + "/package.json", JSON.stringify(pkg, null, 2));
+            fs.writeFileSync(process.argv[1] + "/capacitor.config.json", JSON.stringify(cfg, null, 2));
+          ' "$CAP_DIR"
 
           cd "$CAP_DIR"
           npm install

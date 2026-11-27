@@ -1657,8 +1657,6 @@ async function startServer() {
         appName: 'ABHAY BATCH',
         webDir: 'www',
         server: {
-          url: appUrl,
-          cleartext: false,
           androidScheme: 'https',
         },
         android: {
@@ -1727,7 +1725,7 @@ async function startServer() {
 <body style="margin:0;background:#0A192F;color:#fff;font-family:sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;">
   <div style="text-align:center;padding:24px;">
     <h1 style="color:#FBBF24;margin-bottom:8px;">ABHAY BATCH</h1>
-    <p style="color:#cbd5e1;font-size:14px;">Connecting to Class 10th Learning Portal...</p>
+    <p style="color:#cbd5e1;font-size:14px;">Loading Class 10th Learning Portal...</p>
   </div>
 </body>
 </html>`;
@@ -1736,7 +1734,7 @@ async function startServer() {
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, master]
 
 permissions:
   contents: write
@@ -1748,14 +1746,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
       - uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
       - name: Install Capacitor & Generate Android Project
         run: |
-          npm install
+          npm install --legacy-peer-deps
           npx cap add android || true
           npx cap sync android
       - name: Build Debug APK

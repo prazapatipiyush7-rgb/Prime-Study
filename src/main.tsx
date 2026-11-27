@@ -2,8 +2,9 @@ import { createRoot } from 'react-dom/client';
 import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import './index.css';
+import { isNativeStandalone } from './lib/localBackend';
 
-if ('serviceWorker' in navigator) {
+if ('serviceWorker' in navigator && !isNativeStandalone()) {
   registerSW({
     immediate: true,
     onRegisteredSW(_swUrl, registration) {
