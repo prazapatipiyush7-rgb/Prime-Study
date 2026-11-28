@@ -267,8 +267,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0];
     if (!f) return;
-    if (f.size > 15 * 1024 * 1024) {
-      setError('Uploaded file must be under 15 MB.');
+    if (f.size > 35 * 1024 * 1024) {
+      setError('Uploaded file must be under 35 MB.');
       return;
     }
     const reader = new FileReader();
@@ -811,7 +811,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   type="text"
                   value={matVideoUrl}
                   onChange={(e) => setMatVideoUrl(e.target.value)}
-                  placeholder="Video URL (.mp4/.webm) or upload video file below"
+                  placeholder="YouTube, Google Drive, .mp4/.webm/.m3u8, or website URL"
                   className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
                 />
               ) : (
@@ -825,12 +825,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               )}
               <div className="min-w-0">
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Optional File Upload (PDF or MP4/WebM)
+                  Optional File Upload (PDF or Video: MP4, WebM, MOV, M4V, OGG)
                 </label>
                 <input
                   key={`file-${contentFileKey}`}
                   type="file"
-                  accept="application/pdf,video/mp4,video/webm"
+                  accept="application/pdf,video/mp4,video/webm,video/quicktime,video/x-m4v,video/ogg,.mp4,.webm,.mov,.m4v,.ogg"
                   onChange={handleFileUpload}
                   className="w-full max-w-full text-xs text-slate-600 file:mr-2.5 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-[#0A192F] file:text-white file:text-xs file:font-semibold"
                 />
@@ -1240,7 +1240,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           type="text"
                           value={recordingInput[lc.id] ?? lc.recording_url}
                           onChange={(e) => setRecordingInput((p) => ({ ...p, [lc.id]: e.target.value }))}
-                          placeholder="Add Recording URL..."
+                          placeholder="YouTube, Google Drive, .mp4/.webm/.m3u8, or website link..."
                           className="flex-1 min-w-0 h-9 px-3 rounded-lg border border-slate-200 text-xs bg-white"
                         />
                         <button

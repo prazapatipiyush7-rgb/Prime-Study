@@ -3,6 +3,7 @@ import { Bell, BellRing, Calendar, Clock, Play, Plus, Radio, Video, X } from 'lu
 import { requestNotificationPermission, sendBrowserNotification } from '../hooks/usePWAInstall';
 import { apiRequest } from '../lib/api';
 import { LiveClassItem } from '../types';
+import { SmartVideoPlayer } from './SmartVideoPlayer';
 
 interface LiveClassesScreenProps {
   initialTab?: 0 | 1 | 2;
@@ -383,88 +384,59 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
 
       {/* Live Class Join / Stream Modal */}
       {activeLiveModal && (
-        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
-          <div className="w-full max-w-2xl bg-[#0A192F] text-white rounded-2xl border border-white/15 overflow-hidden shadow-2xl">
-            <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between gap-3">
+        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-0 sm:p-4 overflow-y-auto">
+          <div className="w-full max-w-4xl bg-[#0A192F] text-white sm:rounded-2xl border border-white/15 overflow-hidden shadow-2xl">
+            <div className="px-4 sm:px-5 py-3.5 border-b border-white/10 flex items-center justify-between gap-3">
               <div className="min-w-0">
                 <div className="text-xs text-amber-400 font-semibold truncate">{activeLiveModal.subject} · Live Session</div>
-                <h3 className="font-display text-base font-bold truncate">{activeLiveModal.title}</h3>
+                <h3 className="font-display text-sm sm:text-base font-bold truncate">{activeLiveModal.title}</h3>
               </div>
               <button
                 type="button"
                 onClick={() => setActiveLiveModal(null)}
+                aria-label="Close live class player"
                 className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <div className="p-5 space-y-4">
-              <div className="aspect-video rounded-xl overflow-hidden bg-[#061021] border border-white/10 relative">
-                {activeLiveModal.thumbnail_url && (
-                  <img
-                    src={activeLiveModal.thumbnail_url}
-                    alt={activeLiveModal.title}
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover opacity-50"
-                  />
-                )}
-                <div className="absolute inset-0 flex flex-col items-center justify-center p-4 text-center">
-                  <div className="px-3 py-1 rounded-lg bg-red-600 text-white text-xs font-bold mb-3">
-                    LIVE BROADCAST READY
-                  </div>
-                  <p className="text-sm font-semibold">
-                    {activeLiveModal.teacher_name
-                      ? `${activeLiveModal.teacher_name} is hosting this live session.`
-                      : 'This live session is ready to join.'}
-                  </p>
-                  {activeLiveModal.meeting_url && (
-                    <a
-                      href={activeLiveModal.meeting_url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="mt-4 px-5 py-3 rounded-xl bg-amber-400 text-[#0A192F] font-bold text-sm hover:bg-amber-300 transition"
-                    >
-                      Launch Live Classroom Stream
-                    </a>
-                  )}
+            {activeLiveModal.meeting_url ? (
+              <SmartVideoPlayer url={activeLiveModal.meeting_url} title={activeLiveModal.title} />
+            ) : (
+              <div className="aspect-video bg-[#061021] flex flex-col items-center justify-center p-6 text-center">
+                <div className="px-3 py-1 rounded-lg bg-red-600 text-white text-xs font-bold mb-3">
+                  LIVE SESSION
                 </div>
+                <p className="text-sm font-semibold">
+                  {activeLiveModal.teacher_name
+                    ? `${activeLiveModal.teacher_name} is hosting this live session.`
+                    : 'No live stream link attached to this session yet.'}
+                </p>
               </div>
-            </div>
+            )}
           </div>
         </div>
       )}
 
-      {/* External Recording Modal */}
+      {/* Recorded Live Class Modal */}
       {recordingModal && (
-        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
-          <div className="w-full max-w-2xl bg-[#0A192F] text-white rounded-2xl border border-white/15 overflow-hidden">
-            <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between">
-              <h3 className="font-display text-base font-bold truncate">{recordingModal.title}</h3>
+        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-0 sm:p-4 overflow-y-auto">
+          <div className="w-full max-w-4xl bg-[#0A192F] text-white sm:rounded-2xl border border-white/15 overflow-hidden shadow-2xl">
+            <div className="px-4 sm:px-5 py-3.5 border-b border-white/10 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-xs text-amber-400 font-semibold truncate">{recordingModal.subject} · Recorded Class</div>
+                <h3 className="font-display text-sm sm:text-base font-bold truncate">{recordingModal.title}</h3>
+              </div>
               <button
                 type="button"
                 onClick={() => setRecordingModal(null)}
-                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl hover:bg-white/10"
+                aria-label="Close recording player"
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <div className="p-5 space-y-4">
-              {recordingModal.recording_url.endsWith('.mp4') || recordingModal.recording_url.endsWith('.webm') ? (
-                <video src={recordingModal.recording_url} controls className="w-full rounded-xl bg-black aspect-video" />
-              ) : (
-                <div className="p-6 text-center bg-[#061021] rounded-xl space-y-3">
-                  <p className="text-sm text-slate-300">Recorded class playback is ready.</p>
-                  <a
-                    href={recordingModal.recording_url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex px-5 py-2.5 rounded-xl bg-amber-400 text-[#0A192F] font-bold text-sm"
-                  >
-                    Open Recording Link
-                  </a>
-                </div>
-              )}
-            </div>
+            <SmartVideoPlayer url={recordingModal.recording_url} title={recordingModal.title} />
           </div>
         </div>
       )}

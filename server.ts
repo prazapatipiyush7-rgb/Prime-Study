@@ -107,7 +107,7 @@ function requireAdmin(req: AuthenticatedRequest, res: express.Response, next: ex
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '25mb' }));
+  app.use(express.json({ limit: '60mb' }));
   app.use('/api', verifyCsrfIfCookieAuth);
 
   // ==================== AUTH ROUTES ====================
@@ -502,13 +502,33 @@ async function startServer() {
     res.json({ material: mat });
   });
 
-  // Serve safe uploaded files
+  // Serve safe uploaded files with proper MIME types and byte-range support
   app.get('/api/files/upload/:filename', (req, res) => {
     const safePath = resolveSafeUploadPath(UPLOADS_DIR, req.params.filename);
     if (!safePath || !fs.existsSync(safePath)) {
       res.status(404).json({ error: 'File not found.' });
       return;
     }
+    const ext = path.extname(safePath).toLowerCase();
+    const mimeByExt: Record<string, string> = {
+      '.mp4': 'video/mp4',
+      '.m4v': 'video/mp4',
+      '.webm': 'video/webm',
+      '.ogg': 'video/ogg',
+      '.ogv': 'video/ogg',
+      '.mov': 'video/quicktime',
+      '.mkv': 'video/x-matroska',
+      '.m3u8': 'application/vnd.apple.mpegurl',
+      '.pdf': 'application/pdf',
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.webp': 'image/webp',
+    };
+    if (mimeByExt[ext]) {
+      res.type(mimeByExt[ext]);
+    }
+    res.setHeader('Accept-Ranges', 'bytes');
     res.sendFile(safePath);
   });
 
@@ -1392,19 +1412,33 @@ async function startServer() {
       return;
     }
 
-    let fileUrl = String(req.body?.fileUrl || '').trim();
-    let videoUrl = String(req.body?.videoUrl || '').trim();
-    let thumbnailUrl = String(req.body?.thumbnailUrl || '').trim();
+    const normalizeProvidedUrl = (raw: string): string => {
+      const trimmed = raw.trim();
+      if (!trimmed) return '';
+      if (
+        trimmed.startsWith('/') ||
+        trimmed.startsWith('http://') ||
+        trimmed.startsWith('https://') ||
+        trimmed.startsWith('internal-lesson://')
+      ) {
+        return trimmed;
+      }
+      return `https://${trimmed}`;
+    };
+
+    let fileUrl = normalizeProvidedUrl(String(req.body?.fileUrl || ''));
+    let videoUrl = normalizeProvidedUrl(String(req.body?.videoUrl || ''));
+    let thumbnailUrl = normalizeProvidedUrl(String(req.body?.thumbnailUrl || ''));
     let fileSizeLabel = String(req.body?.fileSizeLabel || '').trim();
     const id = generateId('mat');
 
     const uploadedThumbBase64 =
       typeof req.body?.uploadedThumbnailBase64 === 'string' ? req.body.uploadedThumbnailBase64 : '';
     if (uploadedThumbBase64) {
-      const imgMatch = uploadedThumbBase64.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/);
+      const imgMatch = uploadedThumbBase64.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/);
       if (imgMatch) {
         const ext = imgMatch[1] === 'jpeg' ? 'jpg' : imgMatch[1];
-        const buf = Buffer.from(imgMatch[2], 'base64');
+        const buf = Buffer.from(imgMatch[2].replace(/\s+/g, ''), 'base64');
         const fname = `${id}_thumb.${ext}`;
         const target = resolveSafeUploadPath(UPLOADS_DIR, fname);
         if (target) {
@@ -1417,10 +1451,10 @@ async function startServer() {
     // Optional base64 PDF/video file upload from admin
     const uploadedBase64 = typeof req.body?.uploadedFileBase64 === 'string' ? req.body.uploadedFileBase64 : '';
     if (uploadedBase64) {
-      const pdfMatch = uploadedBase64.match(/^data:application\/pdf;base64,([A-Za-z0-9+/=]+)$/);
-      const vidMatch = uploadedBase64.match(/^data:video\/(mp4|webm);base64,([A-Za-z0-9+/=]+)$/);
+      const pdfMatch = uploadedBase64.match(/^data:application\/pdf(?:;[^,]*)?;base64,([A-Za-z0-9+/=\s]+)$/);
+      const vidMatch = uploadedBase64.match(/^data:video\/([a-zA-Z0-9.+-]+)(?:;[^,]*)?;base64,([A-Za-z0-9+/=\s]+)$/);
       if (pdfMatch) {
-        const buf = Buffer.from(pdfMatch[1], 'base64');
+        const buf = Buffer.from(pdfMatch[1].replace(/\s+/g, ''), 'base64');
         const fname = `${id}.pdf`;
         const target = resolveSafeUploadPath(UPLOADS_DIR, fname);
         if (target) {
@@ -1429,8 +1463,18 @@ async function startServer() {
           fileSizeLabel = `${Math.max(0.1, Number((buf.length / (1024 * 1024)).toFixed(1)))} MB PDF`;
         }
       } else if (vidMatch) {
-        const buf = Buffer.from(vidMatch[2], 'base64');
-        const fname = `${id}.${vidMatch[1]}`;
+        const mimeSubtype = vidMatch[1].toLowerCase();
+        const extMap: Record<string, string> = {
+          mp4: 'mp4',
+          webm: 'webm',
+          quicktime: 'mov',
+          'x-m4v': 'm4v',
+          ogg: 'ogg',
+          'x-matroska': 'mkv',
+        };
+        const ext = extMap[mimeSubtype] || 'mp4';
+        const buf = Buffer.from(vidMatch[2].replace(/\s+/g, ''), 'base64');
+        const fname = `${id}.${ext}`;
         const target = resolveSafeUploadPath(UPLOADS_DIR, fname);
         if (target) {
           fs.writeFileSync(target, buf);
@@ -1674,9 +1718,20 @@ async function startServer() {
       return;
     }
 
+    const normalizeLink = (raw: string): string => {
+      const t = raw.trim();
+      if (!t) return '';
+      if (t.startsWith('/') || t.startsWith('http://') || t.startsWith('https://') || t.startsWith('internal-lesson://')) {
+        return t;
+      }
+      return `https://${t}`;
+    };
+
     const statusOverride = req.body?.statusOverride !== undefined ? String(req.body.statusOverride) : existing.status_override;
-    const recordingUrl = req.body?.recordingUrl !== undefined ? String(req.body.recordingUrl).trim() : existing.recording_url;
-    const meetingUrl = req.body?.meetingUrl !== undefined ? String(req.body.meetingUrl).trim() : existing.meeting_url;
+    const recordingUrl =
+      req.body?.recordingUrl !== undefined ? normalizeLink(String(req.body.recordingUrl)) : existing.recording_url;
+    const meetingUrl =
+      req.body?.meetingUrl !== undefined ? normalizeLink(String(req.body.meetingUrl)) : existing.meeting_url;
 
     if (!['auto', 'live', 'upcoming', 'completed'].includes(statusOverride)) {
       res.status(400).json({ error: 'Invalid status override.' });

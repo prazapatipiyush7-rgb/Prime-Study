@@ -12,6 +12,7 @@ import {
   TestSummary,
   User,
 } from '../types';
+import { deleteLocalVideo, saveLocalVideoDataUrl } from './idbVideoStore';
 
 const DB_KEY = 'abhay_batch_native_db_v1';
 
@@ -1004,7 +1005,11 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       fileUrl = uploadedFileBase64;
       if (!fileSizeLabel) fileSizeLabel = 'PDF';
     } else if (uploadedFileBase64.startsWith('data:video/')) {
-      videoUrl = uploadedFileBase64;
+      try {
+        videoUrl = await saveLocalVideoDataUrl(id, uploadedFileBase64);
+      } catch {
+        videoUrl = uploadedFileBase64;
+      }
       if (!fileSizeLabel) fileSizeLabel = 'Video';
     }
 
@@ -1055,6 +1060,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     requireAdminUser(db);
     const id = pathname.split('/').pop()!;
     db.materials = db.materials.filter((m) => m.id !== id);
+    await deleteLocalVideo(id);
     saveDb(db);
     return { success: true } as T;
   }
