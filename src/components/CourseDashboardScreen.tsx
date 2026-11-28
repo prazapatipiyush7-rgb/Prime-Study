@@ -11,41 +11,35 @@ import {
   FileSpreadsheet,
   FileText,
   Layers,
+  Plus,
   Video,
 } from 'lucide-react';
 import { Course, MaterialCategory } from '../types';
-import { ABHAY_BANNER_PATH } from './BrandMark';
 
 interface CourseDashboardScreenProps {
   course: Course | null;
   unreadCount: number;
+  isAdmin?: boolean;
   onBack: () => void;
   onOpenNotifications: () => void;
   onSelectCategory: (category: MaterialCategory, title: string) => void;
   onSelectTests: () => void;
+  onAddContent?: () => void;
 }
 
 export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
   course,
   unreadCount,
+  isAdmin = false,
   onBack,
   onOpenNotifications,
   onSelectCategory,
   onSelectTests,
+  onAddContent,
 }) => {
   const [bannerError, setBannerError] = useState(false);
 
-  // Exact 10 cards in exact order (NO Quizzes anywhere!):
-  // 1. Lectures
-  // 2. Notes
-  // 3. DPPs
-  // 4. PYQs
-  // 5. Tests (connects to existing Tests feature)
-  // 6. Assignments
-  // 7. Important Questions
-  // 8. Revision Materials
-  // 9. Sample Papers
-  // 10. Syllabus
+  // Exact 10 cards in exact order
   const cards: Array<{
     title: string;
     subtitle: string;
@@ -54,13 +48,13 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
   }> = [
     {
       title: 'Lectures',
-      subtitle: 'HD chapter video lessons',
+      subtitle: 'Chapter video lessons',
       icon: Video,
       onClick: () => onSelectCategory('lectures', 'Lectures'),
     },
     {
       title: 'Notes',
-      subtitle: 'Board-ready class PDFs',
+      subtitle: 'Class study PDFs',
       icon: FileText,
       onClick: () => onSelectCategory('notes', 'Notes'),
     },
@@ -78,7 +72,7 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
     },
     {
       title: 'Tests',
-      subtitle: 'Timed Board evaluation',
+      subtitle: 'Timed evaluation tests',
       icon: ClipboardList,
       onClick: onSelectTests,
     },
@@ -90,29 +84,31 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
     },
     {
       title: 'Important Questions',
-      subtitle: 'High-yield board proofs',
+      subtitle: 'Key board questions',
       icon: FileQuestion,
       onClick: () => onSelectCategory('important_questions', 'Important Questions'),
     },
     {
       title: 'Revision Materials',
-      subtitle: 'One-shot mind maps',
+      subtitle: 'Quick revision sheets',
       icon: Layers,
       onClick: () => onSelectCategory('revision_materials', 'Revision Materials'),
     },
     {
       title: 'Sample Papers',
-      subtitle: 'Full 80-mark pattern sets',
+      subtitle: 'Exam pattern paper sets',
       icon: FileSpreadsheet,
       onClick: () => onSelectCategory('sample_papers', 'Sample Papers'),
     },
     {
       title: 'Syllabus',
-      subtitle: 'Complete unit weightage',
+      subtitle: 'Unit & chapter overview',
       icon: BookOpen,
       onClick: () => onSelectCategory('syllabus', 'Syllabus'),
     },
   ];
+
+  const hasBannerImage = Boolean(course?.banner_url && !bannerError);
 
   return (
     <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-slate-50 pb-24">
@@ -129,50 +125,79 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
               <ArrowLeft className="w-5 h-5" />
             </button>
             <h1 className="font-display text-lg font-bold tracking-tight truncate">
-              {course?.title || 'ABHAY BATCH'}
+              {course?.title || 'Course Dashboard'}
             </h1>
           </div>
 
-          <button
-            type="button"
-            onClick={onOpenNotifications}
-            aria-label="Notifications"
-            className="relative min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
-          >
-            <Bell className="w-5 h-5" />
-            {unreadCount > 0 && (
-              <span className="absolute top-1.5 right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-amber-400 text-[#0A192F] text-[10px] font-bold flex items-center justify-center tabular-nums">
-                {unreadCount > 9 ? '9+' : unreadCount}
-              </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {isAdmin && onAddContent && (
+              <button
+                type="button"
+                onClick={onAddContent}
+                className="min-h-[36px] px-3 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold flex items-center gap-1.5"
+              >
+                <Plus className="w-3.5 h-3.5 shrink-0" />
+                <span>Add Content</span>
+              </button>
             )}
-          </button>
+            <button
+              type="button"
+              onClick={onOpenNotifications}
+              aria-label="Notifications"
+              className="relative min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
+            >
+              <Bell className="w-5 h-5" />
+              {unreadCount > 0 && (
+                <span className="absolute top-1.5 right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-amber-400 text-[#0A192F] text-[10px] font-bold flex items-center justify-center tabular-nums">
+                  {unreadCount > 9 ? '9+' : unreadCount}
+                </span>
+              )}
+            </button>
+          </div>
         </div>
       </header>
 
       <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5 space-y-6">
-        {/* Course Banner */}
+        {/* Course Header */}
         <section className="relative rounded-2xl overflow-hidden bg-[#0A192F] text-white border border-slate-200">
-          {!bannerError ? (
+          {hasBannerImage ? (
             <img
-              src={course?.banner_url || ABHAY_BANNER_PATH}
-              alt="ABHAY BATCH Course Banner"
+              src={course!.banner_url}
+              alt={course!.title}
               referrerPolicy="no-referrer"
               onError={() => setBannerError(true)}
               className="w-full h-48 sm:h-60 object-cover opacity-55"
             />
           ) : (
-            <div className="w-full h-48 sm:h-60 bg-gradient-to-br from-[#061021] via-[#0A192F] to-[#112240]" />
+            <div className="w-full h-44 sm:h-52 bg-gradient-to-br from-[#061021] via-[#0A192F] to-[#112240]" />
           )}
           <div className="absolute inset-0 bg-gradient-to-t from-[#061021] via-[#0A192F]/70 to-transparent flex flex-col justify-end p-4 sm:p-7">
-            <div className="text-xs font-semibold text-amber-400">
-              Class {course?.class_name || '10th'} · Academic Session {course?.academic_session || '2026-27'}
-            </div>
-            <h2 className="font-display text-2xl sm:text-3xl font-bold text-white mt-1 truncate">
-              {course?.title || 'ABHAY BATCH'}
-            </h2>
-            <p className="text-xs sm:text-sm text-slate-200 mt-1 max-w-2xl line-clamp-2 break-words">
-              {course?.description}
-            </p>
+            {course ? (
+              <>
+                <div className="text-xs font-semibold text-amber-400">
+                  Class {course.class_name}
+                  {course.academic_session ? ` · Academic Session ${course.academic_session}` : ''}
+                </div>
+                <h2 className="font-display text-2xl sm:text-3xl font-bold text-white mt-1 truncate">
+                  {course.title}
+                </h2>
+                {course.description && (
+                  <p className="text-xs sm:text-sm text-slate-200 mt-1 max-w-2xl line-clamp-2 break-words">
+                    {course.description}
+                  </p>
+                )}
+              </>
+            ) : (
+              <>
+                <div className="text-xs font-semibold text-amber-400">Course Workspace</div>
+                <h2 className="font-display text-xl sm:text-2xl font-bold text-white mt-1">
+                  No courses available yet
+                </h2>
+                <p className="text-xs sm:text-sm text-slate-300 mt-1 max-w-2xl break-words">
+                  Select any module below to view or add study materials.
+                </p>
+              </>
+            )}
           </div>
         </section>
 

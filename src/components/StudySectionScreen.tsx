@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ArrowLeft, CheckCircle2, Download, FileText, Play } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, Download, FileText, Play, Plus, Video } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { MaterialCategory, StudyMaterial } from '../types';
 
@@ -7,20 +7,24 @@ interface StudySectionScreenProps {
   category: MaterialCategory;
   title: string;
   materials: StudyMaterial[];
+  isAdmin?: boolean;
   onBack: () => void;
   onPlayLecture: (lecture: StudyMaterial) => void;
   onOpenPdf: (material: StudyMaterial) => void;
   onRefresh: () => void;
+  onAddContent?: () => void;
 }
 
 export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
   category,
   title,
   materials,
+  isAdmin = false,
   onBack,
   onPlayLecture,
   onOpenPdf,
   onRefresh,
+  onAddContent,
 }) => {
   const [selectedSubject, setSelectedSubject] = useState<string>('All');
   const [togglingId, setTogglingId] = useState<string | null>(null);
@@ -51,17 +55,29 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
   return (
     <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-slate-50 pb-24">
       <header className="sticky top-0 z-30 bg-[#0A192F] text-white border-b border-white/10">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center gap-3">
-          <button
-            type="button"
-            onClick={onBack}
-            className="min-h-[44px] min-w-[44px] -ml-2 flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
-          >
-            <ArrowLeft className="w-5 h-5" />
-          </button>
-          <div className="min-w-0">
-            <h1 className="font-display text-lg font-bold truncate">{title}</h1>
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={onBack}
+              className="min-h-[44px] min-w-[44px] -ml-2 flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
+            >
+              <ArrowLeft className="w-5 h-5" />
+            </button>
+            <div className="min-w-0">
+              <h1 className="font-display text-lg font-bold truncate">{title}</h1>
+            </div>
           </div>
+          {isAdmin && onAddContent && (
+            <button
+              type="button"
+              onClick={onAddContent}
+              className="min-h-[36px] px-3 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold flex items-center gap-1.5 shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5 shrink-0" />
+              <span>Add Content</span>
+            </button>
+          )}
         </div>
       </header>
 
@@ -86,16 +102,35 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
         )}
 
         {visible.length === 0 ? (
-          <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center">
+          <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center max-w-xl mx-auto">
             <FileText className="w-9 h-9 text-slate-400 mx-auto" />
-            <h2 className="font-display text-base font-bold text-[#0A192F] mt-3">No {title} Available Yet</h2>
-            <p className="text-xs text-slate-500 mt-1">Faculty uploads for Class 10th {title} will appear here.</p>
+            <h2 className="font-display text-base font-bold text-[#0A192F] mt-3">
+              No {title.toLowerCase()} available yet
+            </h2>
+            <p className="text-xs text-slate-500 mt-1">
+              Uploaded {title.toLowerCase()} will appear here once added.
+            </p>
+            {isAdmin && onAddContent && (
+              <button
+                type="button"
+                onClick={onAddContent}
+                className="mt-4 min-h-[42px] px-5 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Add {title}</span>
+              </button>
+            )}
           </div>
         ) : (
           <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-4">
             {visible.map((item) => {
               const isLecture = item.category === 'lectures';
               const isDpp = item.category === 'dpps';
+              const metaParts = [
+                item.subject,
+                `Chapter ${item.chapter_number}`,
+                item.file_size_label || undefined,
+              ].filter(Boolean);
               return (
                 <div
                   key={item.id}
@@ -103,15 +138,23 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
                 >
                   {isLecture && (
                     <div className="relative aspect-video bg-[#0A192F]">
-                      <img
-                        src={item.thumbnail_url}
-                        alt={item.title}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover"
-                      />
+                      {item.thumbnail_url ? (
+                        <img
+                          src={item.thumbnail_url}
+                          alt={item.title}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <div className="w-full h-full bg-gradient-to-br from-[#061021] via-[#0A192F] to-[#112240] flex items-center justify-center">
+                          <Video className="w-9 h-9 text-amber-400/75" />
+                        </div>
+                      )}
                       <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-transparent flex items-end justify-between gap-2 p-3 text-white text-xs">
                         <span className="font-semibold text-amber-400 truncate">{item.subject}</span>
-                        <span className="font-mono tabular-nums shrink-0">{item.file_size_label}</span>
+                        {item.file_size_label && (
+                          <span className="font-mono tabular-nums shrink-0">{item.file_size_label}</span>
+                        )}
                       </div>
                     </div>
                   )}
@@ -119,11 +162,15 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
                   <div className="p-4 sm:p-5 flex-1 flex flex-col justify-between gap-4 min-w-0">
                     <div className="min-w-0">
                       <div className="text-xs font-semibold text-amber-600 break-words">
-                        {item.subject} · Chapter {item.chapter_number} · {item.file_size_label}
+                        {metaParts.join(' · ')}
                       </div>
                       <h3 className="font-display text-base font-bold text-[#0A192F] mt-1 break-words">{item.title}</h3>
-                      <p className="text-xs text-slate-600 mt-1.5 leading-relaxed break-words">{item.description}</p>
-                      <div className="text-[11px] text-slate-500 mt-2 truncate">Educator: {item.teacher_name}</div>
+                      {item.description && (
+                        <p className="text-xs text-slate-600 mt-1.5 leading-relaxed break-words">{item.description}</p>
+                      )}
+                      {item.teacher_name && (
+                        <div className="text-[11px] text-slate-500 mt-2 truncate">Educator: {item.teacher_name}</div>
+                      )}
                     </div>
 
                     <div className="space-y-2">

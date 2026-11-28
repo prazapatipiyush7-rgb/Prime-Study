@@ -100,7 +100,8 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({ material, onClos
             </div>
             <div className="min-w-0 flex-1">
               <div className="text-[11px] text-amber-400 font-medium truncate">
-                {material.subject} · {material.file_size_label}
+                {material.subject}
+                {material.file_size_label ? ` · ${material.file_size_label}` : ''}
               </div>
               <h3 className="font-display text-sm sm:text-base font-bold truncate">{material.title}</h3>
             </div>
@@ -151,7 +152,8 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({ material, onClos
           <div className="min-w-0 overflow-y-auto overflow-x-hidden p-4 sm:p-6 bg-white space-y-4">
             <div className="min-w-0">
               <div className="text-xs font-semibold text-amber-600 break-words">
-                ABHAY BATCH Class 10th · {material.teacher_name}
+                {material.subject}
+                {material.teacher_name ? ` · ${material.teacher_name}` : ''}
               </div>
               <h4 className="font-display text-lg font-bold text-[#0A192F] mt-1 break-words">{material.title}</h4>
               <p className="text-xs sm:text-sm text-slate-600 mt-1.5 leading-relaxed break-words">{material.description}</p>

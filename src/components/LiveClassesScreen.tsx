@@ -1,14 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Bell, BellRing, Calendar, Clock, Play, Radio, Video, X } from 'lucide-react';
+import { Bell, BellRing, Calendar, Clock, Play, Plus, Radio, Video, X } from 'lucide-react';
 import { requestNotificationPermission, sendBrowserNotification } from '../hooks/usePWAInstall';
 import { apiRequest } from '../lib/api';
-import { LiveClassItem, StudyMaterial } from '../types';
+import { LiveClassItem } from '../types';
 
 interface LiveClassesScreenProps {
   initialTab?: 0 | 1 | 2;
   classes: LiveClassItem[];
+  isAdmin?: boolean;
   onRefresh: () => void;
   onWatchInternalRecording: (materialId: string) => void;
+  onAddLiveClass?: () => void;
 }
 
 function formatCountdown(targetIso: string, nowMs: number): string {
@@ -26,8 +28,10 @@ function formatCountdown(targetIso: string, nowMs: number): string {
 export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
   initialTab = 0,
   classes,
+  isAdmin = false,
   onRefresh,
   onWatchInternalRecording,
+  onAddLiveClass,
 }) => {
   // Fixed order: 1. Live, 2. Upcoming, 3. Completed
   const [activeTab, setActiveTab] = useState<number>(initialTab);
@@ -96,7 +100,7 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
       if (res.hasReminder && perm === 'granted') {
         sendBrowserNotification(
           `Reminder Set: ${item.title}`,
-          `${item.subject} with ${item.teacher_name} on ${new Date(item.scheduled_start).toLocaleString()}`
+          `${item.subject}${item.teacher_name ? ` with ${item.teacher_name}` : ''} on ${new Date(item.scheduled_start).toLocaleString()}`
         );
       }
       onRefresh();
@@ -129,9 +133,20 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
             <Radio className="w-5 h-5 text-amber-400 shrink-0" />
             <h1 className="font-display text-base sm:text-lg font-bold truncate">Live Classes</h1>
           </div>
-          <span className="text-[11px] sm:text-xs text-slate-300 font-medium truncate max-w-[48%] text-right">
-            ABHAY BATCH · Class 10th
-          </span>
+          {isAdmin && onAddLiveClass ? (
+            <button
+              type="button"
+              onClick={onAddLiveClass}
+              className="min-h-[36px] px-3 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold flex items-center gap-1.5 shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5 shrink-0" />
+              <span>Add Live Class</span>
+            </button>
+          ) : (
+            <span className="text-[11px] sm:text-xs text-slate-300 font-medium truncate max-w-[48%] text-right">
+              Class Schedule
+            </span>
+          )}
         </div>
 
         {/* Exact 3 Swipeable Slide Tabs: Live, Upcoming, Completed */}
@@ -171,12 +186,22 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
           <div className="w-full min-w-0 shrink-0 px-4 sm:px-6 py-5 sm:py-6">
             <div className="max-w-6xl mx-auto">
               {liveList.length === 0 ? (
-                <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center">
+                <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center max-w-xl mx-auto">
                   <Radio className="w-9 h-9 text-slate-400 mx-auto" />
-                  <h2 className="font-display text-lg font-bold text-[#0A192F] mt-3">No Live Classes Right Now</h2>
+                  <h2 className="font-display text-lg font-bold text-[#0A192F] mt-3">No live classes right now</h2>
                   <p className="text-xs text-slate-500 mt-1">
-                    Swipe to Upcoming to view scheduled sessions and set reminders.
+                    Swipe to Upcoming to check scheduled sessions and reminders.
                   </p>
+                  {isAdmin && onAddLiveClass && (
+                    <button
+                      type="button"
+                      onClick={onAddLiveClass}
+                      className="mt-4 min-h-[42px] px-5 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>Schedule Live Class</span>
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="grid md:grid-cols-2 gap-4">
@@ -186,12 +211,18 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
                       className="min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden flex flex-col"
                     >
                       <div className="relative aspect-video bg-[#0A192F]">
-                        <img
-                          src={lc.thumbnail_url}
-                          alt={lc.title}
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover"
-                        />
+                        {lc.thumbnail_url ? (
+                          <img
+                            src={lc.thumbnail_url}
+                            alt={lc.title}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <div className="w-full h-full bg-gradient-to-br from-[#061021] via-[#0A192F] to-[#112240] flex items-center justify-center">
+                            <Radio className="w-10 h-10 text-amber-400/75" />
+                          </div>
+                        )}
                         <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/25 to-transparent flex flex-col justify-between p-4">
                           <div className="inline-flex items-center gap-2 self-start bg-red-600 text-white text-[11px] font-bold px-2.5 py-1 rounded-lg">
                             <span className="w-2 h-2 rounded-full bg-white animate-pulse" />
@@ -203,7 +234,9 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
                       <div className="p-4 sm:p-5 flex-1 flex flex-col justify-between gap-4 min-w-0">
                         <div className="min-w-0">
                           <h3 className="font-display text-base font-bold text-[#0A192F] break-words">{lc.title}</h3>
-                          <p className="text-xs text-slate-600 mt-1 truncate">Educator: {lc.teacher_name}</p>
+                          {lc.teacher_name && (
+                            <p className="text-xs text-slate-600 mt-1 truncate">Educator: {lc.teacher_name}</p>
+                          )}
                         </div>
                         <button
                           type="button"
@@ -225,10 +258,20 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
           <div className="w-full min-w-0 shrink-0 px-4 sm:px-6 py-5 sm:py-6">
             <div className="max-w-6xl mx-auto">
               {upcomingList.length === 0 ? (
-                <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center">
+                <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center max-w-xl mx-auto">
                   <Calendar className="w-9 h-9 text-slate-400 mx-auto" />
-                  <h2 className="font-display text-lg font-bold text-[#0A192F] mt-3">No Upcoming Live Classes</h2>
-                  <p className="text-xs text-slate-500 mt-1">Check back soon for new scheduled Class 10th sessions.</p>
+                  <h2 className="font-display text-lg font-bold text-[#0A192F] mt-3">No live classes scheduled</h2>
+                  <p className="text-xs text-slate-500 mt-1">Upcoming live classes will appear here once scheduled.</p>
+                  {isAdmin && onAddLiveClass && (
+                    <button
+                      type="button"
+                      onClick={onAddLiveClass}
+                      className="mt-4 min-h-[42px] px-5 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>Schedule Live Class</span>
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="grid md:grid-cols-2 gap-4">
@@ -247,7 +290,9 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
                             </span>
                           </div>
                           <h3 className="font-display text-base font-bold text-[#0A192F] mt-1.5 break-words">{lc.title}</h3>
-                          <p className="text-xs text-slate-600 mt-1 truncate">Educator: {lc.teacher_name}</p>
+                          {lc.teacher_name && (
+                            <p className="text-xs text-slate-600 mt-1 truncate">Educator: {lc.teacher_name}</p>
+                          )}
                           <div className="mt-3 flex flex-wrap items-center gap-3 text-xs text-slate-500 tabular-nums">
                             <span className="inline-flex items-center gap-1">
                               <Calendar className="w-3.5 h-3.5 shrink-0" /> {startDt.toLocaleDateString()}
@@ -283,9 +328,10 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
           <div className="w-full min-w-0 shrink-0 px-4 sm:px-6 py-5 sm:py-6">
             <div className="max-w-6xl mx-auto">
               {completedList.length === 0 ? (
-                <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center">
+                <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center max-w-xl mx-auto">
                   <Video className="w-9 h-9 text-slate-400 mx-auto" />
-                  <h2 className="font-display text-lg font-bold text-[#0A192F] mt-3">No Completed Classes Yet</h2>
+                  <h2 className="font-display text-lg font-bold text-[#0A192F] mt-3">No completed classes yet</h2>
+                  <p className="text-xs text-slate-500 mt-1">Completed live sessions and recordings will appear here.</p>
                 </div>
               ) : (
                 <div className="grid md:grid-cols-2 gap-4">
@@ -299,10 +345,13 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
                       >
                         <div className="min-w-0">
                           <div className="text-xs font-semibold text-amber-600 truncate">
-                            {lc.subject} · {lc.duration_label}
+                            {lc.subject}
+                            {lc.duration_label ? ` · ${lc.duration_label}` : ''}
                           </div>
                           <h3 className="font-display text-base font-bold text-[#0A192F] mt-1 break-words">{lc.title}</h3>
-                          <p className="text-xs text-slate-600 mt-1 truncate">Educator: {lc.teacher_name}</p>
+                          {lc.teacher_name && (
+                            <p className="text-xs text-slate-600 mt-1 truncate">Educator: {lc.teacher_name}</p>
+                          )}
                           <div className="text-xs text-slate-500 mt-2 tabular-nums">
                             Completed on {endDt.toLocaleDateString()}
                           </div>
@@ -337,31 +386,37 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
         <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
           <div className="w-full max-w-2xl bg-[#0A192F] text-white rounded-2xl border border-white/15 overflow-hidden shadow-2xl">
             <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between gap-3">
-              <div>
-                <div className="text-xs text-amber-400 font-semibold">{activeLiveModal.subject} · Live Session</div>
-                <h3 className="font-display text-base font-bold">{activeLiveModal.title}</h3>
+              <div className="min-w-0">
+                <div className="text-xs text-amber-400 font-semibold truncate">{activeLiveModal.subject} · Live Session</div>
+                <h3 className="font-display text-base font-bold truncate">{activeLiveModal.title}</h3>
               </div>
               <button
                 type="button"
                 onClick={() => setActiveLiveModal(null)}
-                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl hover:bg-white/10"
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
             <div className="p-5 space-y-4">
               <div className="aspect-video rounded-xl overflow-hidden bg-[#061021] border border-white/10 relative">
-                <img
-                  src={activeLiveModal.thumbnail_url}
-                  alt={activeLiveModal.title}
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover opacity-50"
-                />
+                {activeLiveModal.thumbnail_url && (
+                  <img
+                    src={activeLiveModal.thumbnail_url}
+                    alt={activeLiveModal.title}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover opacity-50"
+                  />
+                )}
                 <div className="absolute inset-0 flex flex-col items-center justify-center p-4 text-center">
                   <div className="px-3 py-1 rounded-lg bg-red-600 text-white text-xs font-bold mb-3">
                     LIVE BROADCAST READY
                   </div>
-                  <p className="text-sm font-semibold">{activeLiveModal.teacher_name} is hosting this Class 10th session.</p>
+                  <p className="text-sm font-semibold">
+                    {activeLiveModal.teacher_name
+                      ? `${activeLiveModal.teacher_name} is hosting this live session.`
+                      : 'This live session is ready to join.'}
+                  </p>
                   {activeLiveModal.meeting_url && (
                     <a
                       href={activeLiveModal.meeting_url}

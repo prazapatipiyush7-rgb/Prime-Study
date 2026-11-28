@@ -176,7 +176,8 @@ export const VideoLecturePlayer: React.FC<VideoLecturePlayerProps> = ({
         <div className="bg-[#0A192F] text-white px-4 py-3 flex items-center justify-between gap-3">
           <div className="min-w-0 flex-1">
             <div className="text-[11px] text-amber-400 font-semibold truncate">
-              {lecture.subject} · Chapter {lecture.chapter_number} · {lecture.teacher_name}
+              {lecture.subject} · Chapter {lecture.chapter_number}
+              {lecture.teacher_name ? ` · ${lecture.teacher_name}` : ''}
             </div>
             <h3 className="font-display text-sm sm:text-base font-bold truncate">{lecture.title}</h3>
           </div>
@@ -218,12 +219,14 @@ export const VideoLecturePlayer: React.FC<VideoLecturePlayerProps> = ({
               onClick={togglePlay}
               className="relative w-full min-h-[220px] sm:aspect-video cursor-pointer flex flex-col justify-between p-4 sm:p-8 bg-gradient-to-br from-[#061021] via-[#0A192F] to-[#112240]"
             >
-              <img
-                src={lecture.thumbnail_url}
-                alt={lecture.title}
-                referrerPolicy="no-referrer"
-                className="absolute inset-0 w-full h-full object-cover opacity-20 pointer-events-none"
-              />
+              {lecture.thumbnail_url && (
+                <img
+                  src={lecture.thumbnail_url}
+                  alt={lecture.title}
+                  referrerPolicy="no-referrer"
+                  className="absolute inset-0 w-full h-full object-cover opacity-20 pointer-events-none"
+                />
+              )}
               <div className="relative z-10 flex items-center justify-between gap-2 text-xs text-slate-300">
                 <span className="font-semibold text-amber-400 truncate">ABHAY BATCH Smart Board</span>
                 <span className="tabular-nums shrink-0">
@@ -368,7 +371,8 @@ export const VideoLecturePlayer: React.FC<VideoLecturePlayerProps> = ({
                     <div className="min-w-0 flex-1">
                       <div className="text-xs font-semibold text-[#0A192F] truncate">{mat.title}</div>
                       <div className="text-[11px] text-slate-500 mt-0.5 truncate">
-                        {mat.category.toUpperCase()} · {mat.file_size_label}
+                        {mat.category.toUpperCase()}
+                        {mat.file_size_label ? ` · ${mat.file_size_label}` : ''}
                       </div>
                     </div>
                   </button>

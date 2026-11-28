@@ -4,6 +4,7 @@ import {
   Bell,
   BookOpen,
   ClipboardList,
+  Edit3,
   FileText,
   Plus,
   Radio,
@@ -12,15 +13,14 @@ import {
   Users,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
-import { Course, LiveClassItem, MaterialCategory, StudyMaterial, TestSummary } from '../types';
+import { AdminTab, Course, LiveClassItem, MaterialCategory, StudyMaterial, TestSummary } from '../types';
 
 interface AdminPanelProps {
-  course: Course | null;
+  courses: Course[];
+  initialTab?: AdminTab;
   onBack: () => void;
   onDataChanged: () => void;
 }
-
-type AdminTab = 'students' | 'course' | 'content' | 'tests' | 'live' | 'notifications';
 
 interface AdminStudent {
   id: string;
@@ -61,40 +61,58 @@ const CATEGORIES: Array<{ value: MaterialCategory; label: string }> = [
   { value: 'ebooks', label: 'E-Books' },
 ];
 
-export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataChanged }) => {
-  const [tab, setTab] = useState<AdminTab>('students');
+export const AdminPanel: React.FC<AdminPanelProps> = ({
+  courses,
+  initialTab = 'content',
+  onBack,
+  onDataChanged,
+}) => {
+  const [tab, setTab] = useState<AdminTab>(initialTab);
   const [overview, setOverview] = useState({ students: 0, materials: 0, tests: 0, attempts: 0, liveClasses: 0 });
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialTab) setTab(initialTab);
+  }, [initialTab]);
 
   // Students state
   const [students, setStudents] = useState<AdminStudent[]>([]);
   const [searchQ, setSearchQ] = useState('');
 
-  // Course edit state
-  const [courseTitle, setCourseTitle] = useState(course?.title || 'ABHAY BATCH');
-  const [courseClass, setCourseClass] = useState(course?.class_name || '10th');
-  const [courseSession, setCourseSession] = useState(course?.academic_session || '2026-27');
-  const [courseDesc, setCourseDesc] = useState(course?.description || '');
+  // Course management state (create & edit)
+  const [editingCourseId, setEditingCourseId] = useState<string | null>(null);
+  const [courseTitle, setCourseTitle] = useState('');
+  const [courseClass, setCourseClass] = useState('10th');
+  const [courseSession, setCourseSession] = useState('');
+  const [courseDesc, setCourseDesc] = useState('');
+  const [courseBannerBase64, setCourseBannerBase64] = useState('');
+  const [bannerFileKey, setBannerFileKey] = useState(0);
 
   // Content upload state
   const [materials, setMaterials] = useState<StudyMaterial[]>([]);
+  const [matCourseId, setMatCourseId] = useState('');
   const [matCategory, setMatCategory] = useState<MaterialCategory>('lectures');
-  const [matSubject, setMatSubject] = useState('Science');
+  const [matSubject, setMatSubject] = useState('');
   const [matTitle, setMatTitle] = useState('');
   const [matDesc, setMatDesc] = useState('');
-  const [matTeacher, setMatTeacher] = useState('Er. Aarav Sharma');
+  const [matTeacher, setMatTeacher] = useState('');
+  const [matDurationMins, setMatDurationMins] = useState('');
   const [matVideoUrl, setMatVideoUrl] = useState('');
   const [matFileUrl, setMatFileUrl] = useState('');
   const [matContentBody, setMatContentBody] = useState('');
   const [matChapter, setMatChapter] = useState(1);
   const [uploadedBase64, setUploadedBase64] = useState('');
+  const [uploadedThumbBase64, setUploadedThumbBase64] = useState('');
+  const [contentFileKey, setContentFileKey] = useState(0);
 
   // Tests state
   const [tests, setTests] = useState<TestSummary[]>([]);
   const [testResults, setTestResults] = useState<AdminTestResult[]>([]);
+  const [testCourseId, setTestCourseId] = useState('');
   const [testTitle, setTestTitle] = useState('');
-  const [testSubject, setTestSubject] = useState('Mathematics');
+  const [testSubject, setTestSubject] = useState('');
+  const [testDesc, setTestDesc] = useState('');
   const [testDuration, setTestDuration] = useState(30);
   const [testDate, setTestDate] = useState(new Date().toISOString().slice(0, 10));
   const [qText, setQText] = useState('');
@@ -110,12 +128,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
 
   // Live classes state
   const [liveClasses, setLiveClasses] = useState<LiveClassItem[]>([]);
+  const [lcCourseId, setLcCourseId] = useState('');
   const [lcTitle, setLcTitle] = useState('');
-  const [lcSubject, setLcSubject] = useState('Science');
-  const [lcTeacher, setLcTeacher] = useState('Er. Aarav Sharma');
+  const [lcSubject, setLcSubject] = useState('');
+  const [lcTeacher, setLcTeacher] = useState('');
   const [lcStart, setLcStart] = useState('');
   const [lcEnd, setLcEnd] = useState('');
-  const [lcMeetingUrl, setLcMeetingUrl] = useState('https://meet.jit.si/AbhayBatchClass10Live');
+  const [lcMeetingUrl, setLcMeetingUrl] = useState('');
   const [lcStatus, setLcStatus] = useState<'auto' | 'live' | 'upcoming' | 'completed'>('upcoming');
   const [recordingInput, setRecordingInput] = useState<Record<string, string>>({});
 
@@ -166,25 +185,83 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
     loadAll();
   };
 
+  const resetCourseForm = () => {
+    setEditingCourseId(null);
+    setCourseTitle('');
+    setCourseClass('10th');
+    setCourseSession('');
+    setCourseDesc('');
+    setCourseBannerBase64('');
+    setBannerFileKey((k) => k + 1);
+  };
+
+  const handleBannerUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    if (f.size > 5 * 1024 * 1024) {
+      setError('Banner image must be under 5 MB.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') setCourseBannerBase64(reader.result);
+    };
+    reader.readAsDataURL(f);
+  };
+
   const handleSaveCourse = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setFeedback(null);
     try {
-      await apiRequest(`/api/admin/courses/${course?.id || 'abhay_batch_10'}`, {
-        method: 'PUT',
-        body: JSON.stringify({
-          title: courseTitle,
-          className: courseClass,
-          academicSession: courseSession,
-          description: courseDesc,
-        }),
-      });
-      setFeedback('Course & academic session updated.');
+      const payload = {
+        title: courseTitle,
+        className: courseClass,
+        academicSession: courseSession,
+        description: courseDesc,
+        ...(courseBannerBase64 ? { uploadedBannerBase64: courseBannerBase64 } : {}),
+      };
+      if (editingCourseId) {
+        await apiRequest(`/api/admin/courses/${editingCourseId}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        setFeedback('Course updated successfully.');
+      } else {
+        await apiRequest('/api/admin/courses', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        setFeedback('Course created and published.');
+      }
+      resetCourseForm();
+      await loadAll();
       onDataChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Update failed.');
+      setError(err instanceof Error ? err.message : 'Unable to save course.');
     }
+  };
+
+  const handleEditCourse = (c: Course) => {
+    setEditingCourseId(c.id);
+    setCourseTitle(c.title);
+    setCourseClass(c.class_name);
+    setCourseSession(c.academic_session);
+    setCourseDesc(c.description);
+    setCourseBannerBase64('');
+    setBannerFileKey((k) => k + 1);
+    setError(null);
+    setFeedback(null);
+  };
+
+  const handleDeleteCourse = async (id: string) => {
+    setError(null);
+    setFeedback(null);
+    await apiRequest(`/api/admin/courses/${id}`, { method: 'DELETE' });
+    if (editingCourseId === id) resetCourseForm();
+    setFeedback('Course removed.');
+    await loadAll();
+    onDataChanged();
   };
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -201,32 +278,54 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
     reader.readAsDataURL(f);
   };
 
+  const handleThumbnailUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    if (f.size > 5 * 1024 * 1024) {
+      setError('Thumbnail image must be under 5 MB.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') setUploadedThumbBase64(reader.result);
+    };
+    reader.readAsDataURL(f);
+  };
+
   const handleCreateMaterial = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setFeedback(null);
     try {
+      const durationSeconds =
+        matCategory === 'lectures' && Number(matDurationMins) > 0 ? Math.round(Number(matDurationMins) * 60) : 0;
       await apiRequest('/api/admin/materials', {
         method: 'POST',
         body: JSON.stringify({
+          courseId: matCourseId,
           category: matCategory,
           subject: matSubject,
           title: matTitle,
           description: matDesc,
           teacherName: matTeacher,
+          durationSeconds,
           videoUrl: matVideoUrl,
           fileUrl: matFileUrl,
           contentBody: matContentBody,
           chapterNumber: matChapter,
           uploadedFileBase64: uploadedBase64,
+          uploadedThumbnailBase64: uploadedThumbBase64,
         }),
       });
       setMatTitle('');
       setMatDesc('');
+      setMatDurationMins('');
       setMatVideoUrl('');
       setMatFileUrl('');
       setMatContentBody('');
       setUploadedBase64('');
+      setUploadedThumbBase64('');
+      setContentFileKey((k) => k + 1);
       setFeedback('Study content uploaded and published.');
       await loadAll();
       onDataChanged();
@@ -242,13 +341,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
   };
 
   const addDraftQuestion = () => {
-    if (!qText.trim() || !qOpt1.trim() || !qOpt2.trim()) return;
+    const options = [qOpt1, qOpt2, qOpt3, qOpt4].map((o) => o.trim()).filter(Boolean);
+    if (!qText.trim() || options.length < 2) return;
+    const boundedCorrect = Math.min(qCorrect, options.length - 1);
     setDraftQuestions((prev) => [
       ...prev,
       {
         question: qText.trim(),
-        options: [qOpt1.trim(), qOpt2.trim(), qOpt3.trim() || 'None', qOpt4.trim() || 'All'],
-        correctIndex: qCorrect,
+        options,
+        correctIndex: boundedCorrect,
         marks: qMarks,
         explanation: '',
       },
@@ -258,6 +359,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
     setQOpt2('');
     setQOpt3('');
     setQOpt4('');
+    setQCorrect(0);
   };
 
   const handleCreateTest = async (e: React.FormEvent) => {
@@ -268,16 +370,19 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
       await apiRequest('/api/admin/tests', {
         method: 'POST',
         body: JSON.stringify({
+          courseId: testCourseId,
           title: testTitle,
           subject: testSubject,
+          description: testDesc,
           durationMinutes: testDuration,
           scheduledDate: testDate,
           questions: draftQuestions,
         }),
       });
       setTestTitle('');
+      setTestDesc('');
       setDraftQuestions([]);
-      setFeedback('Test published to ABHAY BATCH Tests.');
+      setFeedback('Test published to Tests.');
       await loadAll();
       onDataChanged();
     } catch (err) {
@@ -295,6 +400,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
       await apiRequest('/api/admin/live-classes', {
         method: 'POST',
         body: JSON.stringify({
+          courseId: lcCourseId,
           title: lcTitle,
           subject: lcSubject,
           teacherName: lcTeacher,
@@ -305,6 +411,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
         }),
       });
       setLcTitle('');
+      setLcTeacher('');
+      setLcMeetingUrl('');
       setFeedback('Live class scheduled.');
       await loadAll();
       onDataChanged();
@@ -346,12 +454,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
   };
 
   const navTabs: Array<{ id: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
-    { id: 'students', label: 'Students', icon: Users },
-    { id: 'course', label: 'Course', icon: BookOpen },
-    { id: 'content', label: 'Content', icon: FileText },
+    { id: 'content', label: 'Add Content', icon: FileText },
+    { id: 'course', label: 'Courses', icon: BookOpen },
     { id: 'tests', label: 'Tests', icon: ClipboardList },
     { id: 'live', label: 'Live Classes', icon: Radio },
     { id: 'notifications', label: 'Notifications', icon: Bell },
+    { id: 'students', label: 'Students', icon: Users },
   ];
 
   return (
@@ -373,7 +481,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
             </div>
           </div>
           <div className="text-xs text-slate-300 tabular-nums hidden sm:block shrink-0">
-            {overview.students} Students · {overview.materials} Materials · {overview.tests} Tests
+            {courses.length} Courses · {overview.materials} Materials · {overview.tests} Tests
           </div>
         </div>
 
@@ -405,12 +513,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
 
       <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5 space-y-5">
         {error && (
-          <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-xs font-medium text-red-700">
+          <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-xs font-medium text-red-700 break-words">
             {error}
           </div>
         )}
         {feedback && (
-          <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-xs font-medium text-emerald-800">
+          <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-xs font-medium text-emerald-800 break-words">
             {feedback}
           </div>
         )}
@@ -474,60 +582,159 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
 
         {/* 2. COURSE MANAGEMENT */}
         {tab === 'course' && (
-          <form onSubmit={handleSaveCourse} className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-4 max-w-2xl">
-            <h2 className="font-display text-base font-bold text-[#0A192F]">Manage Course &amp; Batch Details</h2>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Batch / Course Name</label>
-              <input
-                type="text"
-                required
-                value={courseTitle}
-                onChange={(e) => setCourseTitle(e.target.value)}
-                className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm"
-              />
-            </div>
-            <div className="grid sm:grid-cols-2 gap-4">
+          <div className="grid lg:grid-cols-2 gap-6">
+            <form onSubmit={handleSaveCourse} className="min-w-0 bg-white rounded-2xl border border-slate-200 p-4 sm:p-6 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="font-display text-base font-bold text-[#0A192F]">
+                  {editingCourseId ? 'Edit Course' : 'Add New Course'}
+                </h2>
+                {editingCourseId && (
+                  <button
+                    type="button"
+                    onClick={resetCourseForm}
+                    className="text-xs font-semibold text-slate-500 hover:text-[#0A192F]"
+                  >
+                    Cancel Edit
+                  </button>
+                )}
+              </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Class</label>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Course / Batch Name</label>
                 <input
                   type="text"
                   required
-                  value={courseClass}
-                  onChange={(e) => setCourseClass(e.target.value)}
-                  className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                  value={courseTitle}
+                  onChange={(e) => setCourseTitle(e.target.value)}
+                  placeholder="Enter course title"
+                  className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
                 />
+              </div>
+              <div className="grid sm:grid-cols-2 gap-4">
+                <div className="min-w-0">
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Class</label>
+                  <input
+                    type="text"
+                    required
+                    value={courseClass}
+                    onChange={(e) => setCourseClass(e.target.value)}
+                    placeholder="e.g., 10th"
+                    className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                  />
+                </div>
+                <div className="min-w-0">
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Academic Session</label>
+                  <input
+                    type="text"
+                    value={courseSession}
+                    onChange={(e) => setCourseSession(e.target.value)}
+                    placeholder="e.g., 2026-27 (optional)"
+                    className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                  />
+                </div>
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Academic Session</label>
-                <input
-                  type="text"
-                  required
-                  value={courseSession}
-                  onChange={(e) => setCourseSession(e.target.value)}
-                  className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Course Description</label>
+                <textarea
+                  rows={3}
+                  value={courseDesc}
+                  onChange={(e) => setCourseDesc(e.target.value)}
+                  placeholder="Describe the subjects and materials covered in this course..."
+                  className="w-full min-w-0 p-3.5 rounded-xl border border-slate-200 text-sm"
                 />
               </div>
+              <div className="min-w-0">
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Optional Course Banner Image
+                </label>
+                <input
+                  key={bannerFileKey}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  onChange={handleBannerUpload}
+                  className="w-full max-w-full text-xs text-slate-600 file:mr-2.5 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-[#0A192F] file:text-white file:text-xs file:font-semibold"
+                />
+              </div>
+              <button
+                type="submit"
+                className="w-full h-11 rounded-xl bg-[#0A192F] text-amber-400 text-sm font-semibold flex items-center justify-center gap-2"
+              >
+                <Plus className="w-4 h-4 shrink-0" />
+                <span>{editingCourseId ? 'Save Course Changes' : 'Create Course'}</span>
+              </button>
+            </form>
+
+            <div className="min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[600px]">
+              <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 font-display text-sm font-bold text-[#0A192F]">
+                Courses ({courses.length})
+              </div>
+              <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
+                {courses.length === 0 ? (
+                  <div className="p-8 text-center text-xs text-slate-500">
+                    No courses created yet. Use the form to add your first course.
+                  </div>
+                ) : (
+                  courses.map((c) => (
+                    <div key={c.id} className="p-4 flex items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[11px] font-semibold text-amber-600 truncate">
+                          Class {c.class_name}
+                          {c.academic_session ? ` · Session ${c.academic_session}` : ''}
+                        </div>
+                        <div className="text-sm font-bold text-[#0A192F] break-words mt-0.5">{c.title}</div>
+                        {c.description && (
+                          <p className="text-xs text-slate-500 mt-1 line-clamp-2 break-words">{c.description}</p>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleEditCourse(c)}
+                          aria-label="Edit course"
+                          className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-[#0A192F] hover:bg-slate-100"
+                        >
+                          <Edit3 className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteCourse(c.id)}
+                          aria-label="Delete course"
+                          className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-red-600 hover:bg-red-50"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
             </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Course Description</label>
-              <textarea
-                rows={3}
-                value={courseDesc}
-                onChange={(e) => setCourseDesc(e.target.value)}
-                className="w-full p-4 rounded-xl border border-slate-200 text-sm"
-              />
-            </div>
-            <button type="submit" className="min-h-[44px] px-6 rounded-xl bg-[#0A192F] text-amber-400 text-sm font-semibold">
-              Save Course Changes
-            </button>
-          </form>
+          </div>
         )}
 
         {/* 3. CONTENT MANAGEMENT */}
         {tab === 'content' && (
           <div className="grid lg:grid-cols-2 gap-6">
             <form onSubmit={handleCreateMaterial} className="min-w-0 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3.5">
-              <h2 className="font-display text-base font-bold text-[#0A192F]">Upload Study Content</h2>
+              <h2 className="font-display text-base font-bold text-[#0A192F]">Add Study Content</h2>
+
+              {courses.length > 0 && (
+                <div className="min-w-0">
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Course (Optional)</label>
+                  <select
+                    value={matCourseId}
+                    onChange={(e) => setMatCourseId(e.target.value)}
+                    className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 text-sm bg-white"
+                  >
+                    <option value="">All Courses / General Library</option>
+                    {courses.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.title}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               <div className="grid sm:grid-cols-2 gap-3">
                 <div className="min-w-0">
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Category</label>
@@ -550,7 +757,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                     required
                     value={matSubject}
                     onChange={(e) => setMatSubject(e.target.value)}
-                    placeholder="Science / Mathematics"
+                    placeholder="Enter subject"
                     className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 text-sm"
                   />
                 </div>
@@ -568,7 +775,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                   type="text"
                   value={matTeacher}
                   onChange={(e) => setMatTeacher(e.target.value)}
-                  placeholder="Educator Name"
+                  placeholder="Educator Name (optional)"
                   className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
                 />
                 <input
@@ -581,11 +788,22 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                   className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
                 />
               </div>
+              {matCategory === 'lectures' && (
+                <input
+                  type="number"
+                  min={1}
+                  max={600}
+                  value={matDurationMins}
+                  onChange={(e) => setMatDurationMins(e.target.value)}
+                  placeholder="Duration in minutes (optional)"
+                  className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                />
+              )}
               <textarea
                 rows={2}
                 value={matDesc}
                 onChange={(e) => setMatDesc(e.target.value)}
-                placeholder="Description"
+                placeholder="Description (optional)"
                 className="w-full min-w-0 p-3 rounded-xl border border-slate-200 text-sm"
               />
               {matCategory === 'lectures' ? (
@@ -593,7 +811,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                   type="text"
                   value={matVideoUrl}
                   onChange={(e) => setMatVideoUrl(e.target.value)}
-                  placeholder="Video URL (.mp4/.webm) or leave blank for Smart Board stream"
+                  placeholder="Video URL (.mp4/.webm) or upload video file below"
                   className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
                 />
               ) : (
@@ -610,12 +828,27 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                   Optional File Upload (PDF or MP4/WebM)
                 </label>
                 <input
+                  key={`file-${contentFileKey}`}
                   type="file"
                   accept="application/pdf,video/mp4,video/webm"
                   onChange={handleFileUpload}
                   className="w-full max-w-full text-xs text-slate-600 file:mr-2.5 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-[#0A192F] file:text-white file:text-xs file:font-semibold"
                 />
               </div>
+              {matCategory === 'lectures' && (
+                <div className="min-w-0">
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Optional Thumbnail Image
+                  </label>
+                  <input
+                    key={`thumb-${contentFileKey}`}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    onChange={handleThumbnailUpload}
+                    className="w-full max-w-full text-xs text-slate-600 file:mr-2.5 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-[#0A192F] file:text-white file:text-xs file:font-semibold"
+                  />
+                </div>
+              )}
               <textarea
                 rows={3}
                 value={matContentBody}
@@ -632,28 +865,34 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
               </button>
             </form>
 
-            <div className="min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[640px]">
+            <div className="min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[680px]">
               <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 font-display text-sm font-bold text-[#0A192F]">
-                Existing Library Materials ({materials.length})
+                Library Materials ({materials.length})
               </div>
               <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
-                {materials.map((m) => (
-                  <div key={m.id} className="p-3.5 flex items-center justify-between gap-3">
-                    <div className="min-w-0 flex-1">
-                      <div className="text-[11px] font-semibold text-amber-600 truncate">
-                        {m.category.toUpperCase()} · {m.subject}
-                      </div>
-                      <div className="text-xs font-semibold text-[#0A192F] truncate">{m.title}</div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteMaterial(m.id)}
-                      className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-red-600 hover:bg-red-50 shrink-0"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                {materials.length === 0 ? (
+                  <div className="p-8 text-center text-xs text-slate-500">
+                    No study materials uploaded yet. Use the form to publish lectures, notes, DPPs, or e-books.
                   </div>
-                ))}
+                ) : (
+                  materials.map((m) => (
+                    <div key={m.id} className="p-3.5 flex items-center justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[11px] font-semibold text-amber-600 truncate">
+                          {m.category.replace(/_/g, ' ').toUpperCase()} · {m.subject}
+                        </div>
+                        <div className="text-xs font-semibold text-[#0A192F] truncate">{m.title}</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteMaterial(m.id)}
+                        className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-red-600 hover:bg-red-50 shrink-0"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  ))
+                )}
               </div>
             </div>
           </div>
@@ -665,6 +904,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
             <div className="grid lg:grid-cols-2 gap-6">
               <form onSubmit={handleCreateTest} className="min-w-0 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3.5">
                 <h2 className="font-display text-base font-bold text-[#0A192F]">Create New Test</h2>
+                {courses.length > 0 && (
+                  <select
+                    value={testCourseId}
+                    onChange={(e) => setTestCourseId(e.target.value)}
+                    className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 text-sm bg-white"
+                  >
+                    <option value="">All Courses / General Tests</option>
+                    {courses.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.title}
+                      </option>
+                    ))}
+                  </select>
+                )}
                 <input
                   type="text"
                   required
@@ -676,6 +929,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   <input
                     type="text"
+                    required
                     value={testSubject}
                     onChange={(e) => setTestSubject(e.target.value)}
                     placeholder="Subject"
@@ -696,6 +950,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                     className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 text-sm"
                   />
                 </div>
+                <input
+                  type="text"
+                  value={testDesc}
+                  onChange={(e) => setTestDesc(e.target.value)}
+                  placeholder="Instructions / Description (optional)"
+                  className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                />
 
                 <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
                   <div className="text-xs font-bold text-[#0A192F]">
@@ -727,14 +988,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                       type="text"
                       value={qOpt3}
                       onChange={(e) => setQOpt3(e.target.value)}
-                      placeholder="Option C"
+                      placeholder="Option C (optional)"
                       className="w-full min-w-0 h-9 px-3 rounded-lg border border-slate-200 text-xs bg-white"
                     />
                     <input
                       type="text"
                       value={qOpt4}
                       onChange={(e) => setQOpt4(e.target.value)}
-                      placeholder="Option D"
+                      placeholder="Option D (optional)"
                       className="w-full min-w-0 h-9 px-3 rounded-lg border border-slate-200 text-xs bg-white"
                     />
                   </div>
@@ -779,26 +1040,31 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
               <div className="min-w-0 space-y-4">
                 <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2.5">
                   <h3 className="font-display text-sm font-bold text-[#0A192F]">Published Tests ({tests.length})</h3>
-                  {tests.map((t) => (
-                    <div key={t.id} className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-50">
-                      <div className="min-w-0 flex-1">
-                        <div className="text-xs font-semibold text-[#0A192F] truncate">{t.title}</div>
-                        <div className="text-[11px] text-slate-500 truncate">
-                          {t.subject} · {t.total_marks} Marks
+                  {tests.length === 0 ? (
+                    <p className="text-xs text-slate-500 py-4 text-center">No tests created yet.</p>
+                  ) : (
+                    tests.map((t) => (
+                      <div key={t.id} className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-50">
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-semibold text-[#0A192F] truncate">{t.title}</div>
+                          <div className="text-[11px] text-slate-500 truncate">
+                            {t.subject} · {t.total_marks} Marks
+                          </div>
                         </div>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await apiRequest(`/api/admin/tests/${t.id}`, { method: 'DELETE' });
+                            loadAll();
+                            onDataChanged();
+                          }}
+                          className="text-red-600 p-1.5 shrink-0"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await apiRequest(`/api/admin/tests/${t.id}`, { method: 'DELETE' });
-                          loadAll();
-                        }}
-                        className="text-red-600 p-1.5 shrink-0"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  ))}
+                    ))
+                  )}
                 </div>
 
                 <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2.5">
@@ -831,6 +1097,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
           <div className="grid lg:grid-cols-2 gap-6">
             <form onSubmit={handleCreateLiveClass} className="min-w-0 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3.5">
               <h2 className="font-display text-base font-bold text-[#0A192F]">Create / Schedule Live Class</h2>
+              {courses.length > 0 && (
+                <select
+                  value={lcCourseId}
+                  onChange={(e) => setLcCourseId(e.target.value)}
+                  className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 text-sm bg-white"
+                >
+                  <option value="">All Courses / General Live Classes</option>
+                  {courses.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.title}
+                    </option>
+                  ))}
+                </select>
+              )}
               <input
                 type="text"
                 required
@@ -850,10 +1130,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                 />
                 <input
                   type="text"
-                  required
                   value={lcTeacher}
                   onChange={(e) => setLcTeacher(e.target.value)}
-                  placeholder="Teacher Name"
+                  placeholder="Educator Name (optional)"
                   className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
                 />
               </div>
@@ -883,7 +1162,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                 type="url"
                 value={lcMeetingUrl}
                 onChange={(e) => setLcMeetingUrl(e.target.value)}
-                placeholder="Live Streaming / Meeting Link"
+                placeholder="Live Streaming / Meeting Link (optional)"
                 className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
               />
               <select
@@ -902,75 +1181,82 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
             </form>
 
             <div className="min-w-0 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3">
-              <h3 className="font-display text-sm font-bold text-[#0A192F]">All Scheduled &amp; Live Classes</h3>
-              <div className="space-y-3 max-h-[560px] overflow-y-auto">
-                {liveClasses.map((lc) => (
-                  <div key={lc.id} className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0 flex-1">
-                        <div className="text-[11px] font-bold text-amber-600 truncate">
-                          {lc.effective_status.toUpperCase()} · {lc.subject}
+              <h3 className="font-display text-sm font-bold text-[#0A192F]">
+                Scheduled &amp; Live Classes ({liveClasses.length})
+              </h3>
+              {liveClasses.length === 0 ? (
+                <div className="py-8 text-center text-xs text-slate-500">No live classes scheduled yet.</div>
+              ) : (
+                <div className="space-y-3 max-h-[560px] overflow-y-auto">
+                  {liveClasses.map((lc) => (
+                    <div key={lc.id} className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="text-[11px] font-bold text-amber-600 truncate">
+                            {lc.effective_status.toUpperCase()} · {lc.subject}
+                          </div>
+                          <div className="text-sm font-semibold text-[#0A192F] break-words">{lc.title}</div>
+                          {lc.teacher_name && <div className="text-xs text-slate-500 truncate">{lc.teacher_name}</div>}
                         </div>
-                        <div className="text-sm font-semibold text-[#0A192F] break-words">{lc.title}</div>
-                        <div className="text-xs text-slate-500 truncate">{lc.teacher_name}</div>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await apiRequest(`/api/admin/live-classes/${lc.id}`, { method: 'DELETE' });
+                            loadAll();
+                            onDataChanged();
+                          }}
+                          className="text-red-600 p-1 shrink-0"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await apiRequest(`/api/admin/live-classes/${lc.id}`, { method: 'DELETE' });
-                          loadAll();
-                        }}
-                        className="text-red-600 p-1 shrink-0"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
 
-                    <div className="flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        onClick={() => updateLiveClassStatus(lc.id, 'live')}
-                        className="px-3 py-1.5 rounded-lg bg-red-600 text-white text-xs font-semibold"
-                      >
-                        Go Live Now
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => updateLiveClassStatus(lc.id, 'completed')}
-                        className="px-3 py-1.5 rounded-lg bg-[#0A192F] text-white text-xs font-semibold"
-                      >
-                        Mark Completed
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => updateLiveClassStatus(lc.id, 'auto')}
-                        className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold"
-                      >
-                        Auto Schedule
-                      </button>
-                    </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => updateLiveClassStatus(lc.id, 'live')}
+                          className="px-3 py-1.5 rounded-lg bg-red-600 text-white text-xs font-semibold"
+                        >
+                          Go Live Now
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => updateLiveClassStatus(lc.id, 'completed')}
+                          className="px-3 py-1.5 rounded-lg bg-[#0A192F] text-white text-xs font-semibold"
+                        >
+                          Mark Completed
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => updateLiveClassStatus(lc.id, 'auto')}
+                          className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold"
+                        >
+                          Auto Schedule
+                        </button>
+                      </div>
 
-                    <div className="flex flex-wrap sm:flex-nowrap gap-2">
-                      <input
-                        type="text"
-                        value={recordingInput[lc.id] ?? lc.recording_url}
-                        onChange={(e) => setRecordingInput((p) => ({ ...p, [lc.id]: e.target.value }))}
-                        placeholder="Add Recording URL..."
-                        className="flex-1 min-w-0 h-9 px-3 rounded-lg border border-slate-200 text-xs bg-white"
-                      />
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateLiveClassStatus(lc.id, lc.status_override, recordingInput[lc.id] ?? lc.recording_url)
-                        }
-                        className="px-3 h-9 rounded-lg bg-amber-400 text-[#0A192F] text-xs font-bold shrink-0"
-                      >
-                        Save Rec
-                      </button>
+                      <div className="flex flex-wrap sm:flex-nowrap gap-2">
+                        <input
+                          type="text"
+                          value={recordingInput[lc.id] ?? lc.recording_url}
+                          onChange={(e) => setRecordingInput((p) => ({ ...p, [lc.id]: e.target.value }))}
+                          placeholder="Add Recording URL..."
+                          className="flex-1 min-w-0 h-9 px-3 rounded-lg border border-slate-200 text-xs bg-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateLiveClassStatus(lc.id, lc.status_override, recordingInput[lc.id] ?? lc.recording_url)
+                          }
+                          className="px-3 h-9 rounded-lg bg-amber-400 text-[#0A192F] text-xs font-bold shrink-0"
+                        >
+                          Save Rec
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         )}

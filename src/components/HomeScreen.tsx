@@ -9,9 +9,12 @@ import {
   Megaphone,
   Menu,
   Play,
+  Plus,
+  Video,
 } from 'lucide-react';
 import {
   ActiveScreen,
+  AdminTab,
   Course,
   NotificationItem,
   ProgressSummary,
@@ -36,6 +39,7 @@ interface HomeScreenProps {
   onNavigate: (screen: ActiveScreen) => void;
   onPlayLecture: (lecture: StudyMaterial) => void;
   onOpenMaterial: (material: StudyMaterial) => void;
+  onAddContent?: (tab: AdminTab) => void;
 }
 
 function getTimeGreeting(): string {
@@ -60,9 +64,11 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   onNavigate,
   onPlayLecture,
   onOpenMaterial,
+  onAddContent,
 }) => {
   const firstName = user.fullName.trim().split(/\s+/)[0] || user.fullName;
   const greeting = getTimeGreeting();
+  const isAdmin = user.role === 'admin';
 
   const lecturePct =
     progress && progress.totalLectures > 0
@@ -111,23 +117,42 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       </header>
 
       <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5 space-y-6">
-        {/* Welcome Section */}
+        {/* Welcome / Active Course Hero */}
         <section className="bg-gradient-to-br from-[#0A192F] via-[#112240] to-[#0A192F] text-white rounded-2xl p-4 sm:p-7 border border-[#1B3358] flex flex-col md:flex-row md:items-center justify-between gap-5">
           <div className="max-w-xl min-w-0">
-            <div className="text-xs font-semibold text-amber-400">
-              Class {course?.class_name || '10th'} · Session {course?.academic_session || '2026-27'}
-            </div>
-            <h2 className="font-display text-2xl sm:text-3xl font-bold text-white mt-1.5 [text-wrap:balance] break-words">
-              Welcome to {course?.title || 'ABHAY BATCH'}
-            </h2>
-            <p className="text-xs sm:text-sm text-slate-300 mt-2 leading-relaxed break-words">
-              {course?.description ||
-                'Your complete Class 10th Board companion for daily live classes, HD video lectures, DPPs, and timed tests.'}
-            </p>
+            {course ? (
+              <>
+                <div className="text-xs font-semibold text-amber-400">
+                  Class {course.class_name}
+                  {course.academic_session ? ` · Session ${course.academic_session}` : ''}
+                </div>
+                <h2 className="font-display text-2xl sm:text-3xl font-bold text-white mt-1.5 [text-wrap:balance] break-words">
+                  {course.title}
+                </h2>
+                {course.description && (
+                  <p className="text-xs sm:text-sm text-slate-300 mt-2 leading-relaxed break-words">
+                    {course.description}
+                  </p>
+                )}
+              </>
+            ) : (
+              <>
+                <div className="text-xs font-semibold text-amber-400">ABHAY BATCH</div>
+                <h2 className="font-display text-2xl sm:text-3xl font-bold text-white mt-1.5 [text-wrap:balance] break-words">
+                  No courses available yet
+                </h2>
+                <p className="text-xs sm:text-sm text-slate-300 mt-2 leading-relaxed break-words">
+                  {isAdmin
+                    ? 'Add your first course, lecture, note, or test to start publishing study materials.'
+                    : 'Real courses, lectures, notes, and tests will appear here once added.'}
+                </p>
+              </>
+            )}
+
             <div className="mt-4 flex flex-wrap items-center gap-2.5 sm:gap-3">
               <button
                 type="button"
-                onClick={() => onNavigate({ name: 'course_dashboard' })}
+                onClick={() => onNavigate({ name: 'course_dashboard', courseId: course?.id })}
                 className="min-h-[44px] px-4 sm:px-5 py-2.5 rounded-xl bg-amber-400 text-[#0A192F] font-semibold text-xs sm:text-sm flex items-center gap-2 hover:bg-amber-300 transition"
               >
                 <BookOpen className="w-4 h-4 shrink-0" />
@@ -141,6 +166,16 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               >
                 Live Classes
               </button>
+              {isAdmin && onAddContent && (
+                <button
+                  type="button"
+                  onClick={() => onAddContent('content')}
+                  className="min-h-[44px] px-4 py-2.5 rounded-xl bg-amber-400/15 border border-amber-400/40 text-amber-300 font-semibold text-xs sm:text-sm flex items-center gap-1.5 hover:bg-amber-400/25 transition"
+                >
+                  <Plus className="w-4 h-4 shrink-0" />
+                  <span>Add Content</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -189,8 +224,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             </button>
           </div>
           {continueLearning.length === 0 ? (
-            <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 text-xs sm:text-sm text-slate-600 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <span>Start any Class 10th lecture to resume right where you left off.</span>
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 text-xs sm:text-sm text-slate-500 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <span>No lectures in progress yet.</span>
               <button
                 type="button"
                 onClick={() => onNavigate({ name: 'study_category', category: 'lectures', title: 'Lectures' })}
@@ -213,12 +248,18 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                     className="min-w-0 w-full text-left bg-white rounded-2xl border border-slate-200 overflow-hidden hover:border-[#0A192F] transition group"
                   >
                     <div className="relative aspect-video bg-[#0A192F]">
-                      <img
-                        src={lec.thumbnail_url}
-                        alt={lec.title}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover opacity-85 group-hover:opacity-100 transition"
-                      />
+                      {lec.thumbnail_url ? (
+                        <img
+                          src={lec.thumbnail_url}
+                          alt={lec.title}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover opacity-85 group-hover:opacity-100 transition"
+                        />
+                      ) : (
+                        <div className="w-full h-full bg-gradient-to-br from-[#061021] via-[#0A192F] to-[#112240] flex items-center justify-center">
+                          <Video className="w-8 h-8 text-amber-400/75" />
+                        </div>
+                      )}
                       <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent flex items-end p-3">
                         <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-400">
                           <Play className="w-3.5 h-3.5 fill-current" /> Resume ({pct}%)
@@ -252,8 +293,18 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             </button>
           </div>
           {recentLectures.length === 0 ? (
-            <div className="bg-white rounded-2xl border border-slate-200 p-5 text-xs text-slate-500">
-              No lectures uploaded yet.
+            <div className="bg-white rounded-2xl border border-slate-200 p-5 text-xs text-slate-500 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <span>No lectures available yet.</span>
+              {isAdmin && onAddContent && (
+                <button
+                  type="button"
+                  onClick={() => onAddContent('content')}
+                  className="min-h-[38px] px-3.5 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 self-start sm:self-auto"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Add Lecture</span>
+                </button>
+              )}
             </div>
           ) : (
             <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -265,21 +316,29 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                   className="min-w-0 w-full text-left bg-white rounded-2xl border border-slate-200 overflow-hidden hover:border-[#0A192F] transition flex flex-col"
                 >
                   <div className="relative aspect-video bg-[#0A192F]">
-                    <img
-                      src={lec.thumbnail_url}
-                      alt={lec.title}
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover"
-                    />
+                    {lec.thumbnail_url ? (
+                      <img
+                        src={lec.thumbnail_url}
+                        alt={lec.title}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <div className="w-full h-full bg-gradient-to-br from-[#061021] via-[#0A192F] to-[#112240] flex items-center justify-center">
+                        <Video className="w-9 h-9 text-amber-400/75" />
+                      </div>
+                    )}
                     <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/20 to-transparent flex items-end justify-between gap-2 p-3 text-white">
                       <span className="text-xs font-semibold text-amber-400 truncate">{lec.subject}</span>
-                      <span className="text-xs font-mono tabular-nums shrink-0">{lec.file_size_label}</span>
+                      {lec.file_size_label && (
+                        <span className="text-xs font-mono tabular-nums shrink-0">{lec.file_size_label}</span>
+                      )}
                     </div>
                   </div>
                   <div className="p-4 flex-1 flex flex-col justify-between">
                     <div className="min-w-0">
                       <h4 className="font-display text-sm font-bold text-[#0A192F] line-clamp-2 break-words">{lec.title}</h4>
-                      <p className="text-xs text-slate-500 mt-1 truncate">{lec.teacher_name}</p>
+                      {lec.teacher_name && <p className="text-xs text-slate-500 mt-1 truncate">{lec.teacher_name}</p>}
                     </div>
                     <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center justify-between text-xs font-semibold text-[#0A192F]">
                       <span>Watch Lecture</span>
@@ -310,7 +369,18 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               </button>
             </div>
             {upcomingTests.length === 0 ? (
-              <p className="text-xs text-slate-500">No tests scheduled right now.</p>
+              <div className="flex flex-wrap items-center justify-between gap-2 py-2">
+                <p className="text-xs text-slate-500">No tests available yet.</p>
+                {isAdmin && onAddContent && (
+                  <button
+                    type="button"
+                    onClick={() => onAddContent('tests')}
+                    className="text-xs font-semibold text-[#0A192F] hover:text-amber-600 inline-flex items-center gap-1"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Add Test
+                  </button>
+                )}
+              </div>
             ) : (
               <div className="divide-y divide-slate-100">
                 {upcomingTests.slice(0, 3).map((t) => (
@@ -354,7 +424,18 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               </button>
             </div>
             {dppUpdates.length === 0 ? (
-              <p className="text-xs text-slate-500">No DPP sheets uploaded yet.</p>
+              <div className="flex flex-wrap items-center justify-between gap-2 py-2">
+                <p className="text-xs text-slate-500">No DPPs available yet.</p>
+                {isAdmin && onAddContent && (
+                  <button
+                    type="button"
+                    onClick={() => onAddContent('content')}
+                    className="text-xs font-semibold text-[#0A192F] hover:text-amber-600 inline-flex items-center gap-1"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Add DPP
+                  </button>
+                )}
+              </div>
             ) : (
               <div className="divide-y divide-slate-100">
                 {dppUpdates.slice(0, 3).map((dpp) => (
@@ -366,7 +447,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                   >
                     <div className="min-w-0 flex-1">
                       <div className="text-xs font-semibold text-amber-600 truncate">
-                        {dpp.subject} · {dpp.file_size_label}
+                        {dpp.subject}
+                        {dpp.file_size_label ? ` · ${dpp.file_size_label}` : ''}
                       </div>
                       <div className="text-sm font-semibold text-[#0A192F] truncate mt-0.5">{dpp.title}</div>
                     </div>
@@ -402,7 +484,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             </button>
           </div>
           {announcements.length === 0 ? (
-            <p className="text-xs text-slate-500">No announcements right now.</p>
+            <p className="text-xs text-slate-500">No announcements yet.</p>
           ) : (
             <div className="grid md:grid-cols-2 gap-3">
               {announcements.slice(0, 4).map((ann) => (

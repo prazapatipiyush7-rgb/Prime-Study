@@ -163,7 +163,7 @@ export const EditProfileScreen: React.FC<EditProfileScreenProps> = ({ user, onBa
                 type="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder="student@example.com"
+                placeholder="Enter email address"
                 className="w-full h-11 pl-10 pr-4 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-amber-400"
               />
             </div>

@@ -9,8 +9,7 @@ import {
   Download,
   FileText,
   HelpCircle,
-  Mail,
-  Phone,
+  Plus,
   Receipt,
   ShieldCheck,
   Smartphone,
@@ -223,33 +222,57 @@ export const CertificatesPage: React.FC<{ onBack: () => void }> = ({ onBack }) =
 
 export const StudyMaterialsHubPage: React.FC<{
   materials: StudyMaterial[];
+  isAdmin?: boolean;
   onBack: () => void;
   onOpenPdf: (m: StudyMaterial) => void;
-}> = ({ materials, onBack, onOpenPdf }) => {
+  onAddContent?: () => void;
+}> = ({ materials, isAdmin = false, onBack, onOpenPdf, onAddContent }) => {
   const docs = materials.filter((m) => m.category !== 'lectures');
   return (
     <PageFrame title="Study Materials" onBack={onBack}>
-      <div className="grid md:grid-cols-2 gap-4">
-        {docs.map((m) => (
-          <div key={m.id} className="min-w-0 bg-white rounded-2xl border border-slate-200 p-4 flex flex-col justify-between gap-3">
-            <div className="min-w-0">
-              <div className="text-xs font-semibold text-amber-600 truncate">
-                {m.category.replace(/_/g, ' ').toUpperCase()} · {m.subject}
-              </div>
-              <h3 className="font-display text-sm font-bold text-[#0A192F] mt-1 break-words">{m.title}</h3>
-              <p className="text-xs text-slate-600 mt-1 break-words">{m.description}</p>
-            </div>
+      {docs.length === 0 ? (
+        <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center max-w-xl mx-auto">
+          <FileText className="w-9 h-9 text-slate-400 mx-auto" />
+          <h2 className="font-display text-base font-bold text-[#0A192F] mt-3">
+            No study materials available yet
+          </h2>
+          <p className="text-xs text-slate-500 mt-1">
+            Uploaded notes, DPPs, PYQs, sample papers, and e-books will appear here.
+          </p>
+          {isAdmin && onAddContent && (
             <button
               type="button"
-              onClick={() => onOpenPdf(m)}
-              className="w-full min-h-[40px] rounded-xl bg-[#0A192F] text-white text-xs font-semibold flex items-center justify-center gap-2"
+              onClick={onAddContent}
+              className="mt-4 min-h-[42px] px-5 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold inline-flex items-center gap-1.5"
             >
-              <FileText className="w-4 h-4 text-amber-400 shrink-0" />
-              <span>View / Download PDF</span>
+              <Plus className="w-4 h-4" />
+              <span>Add Content</span>
             </button>
-          </div>
-        ))}
-      </div>
+          )}
+        </div>
+      ) : (
+        <div className="grid md:grid-cols-2 gap-4">
+          {docs.map((m) => (
+            <div key={m.id} className="min-w-0 bg-white rounded-2xl border border-slate-200 p-4 flex flex-col justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-amber-600 truncate">
+                  {m.category.replace(/_/g, ' ').toUpperCase()} · {m.subject}
+                </div>
+                <h3 className="font-display text-sm font-bold text-[#0A192F] mt-1 break-words">{m.title}</h3>
+                {m.description && <p className="text-xs text-slate-600 mt-1 break-words">{m.description}</p>}
+              </div>
+              <button
+                type="button"
+                onClick={() => onOpenPdf(m)}
+                className="w-full min-h-[40px] rounded-xl bg-[#0A192F] text-white text-xs font-semibold flex items-center justify-center gap-2"
+              >
+                <FileText className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>View / Download PDF</span>
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
     </PageFrame>
   );
 };
@@ -342,31 +365,34 @@ export const HelpSupportPage: React.FC<{ onBack: () => void }> = ({ onBack }) =>
   );
 };
 
-export const ContactUsPage: React.FC<{ onBack: () => void }> = ({ onBack }) => (
+export const ContactUsPage: React.FC<{ onBack: () => void; onOpenSupport?: () => void }> = ({
+  onBack,
+  onOpenSupport,
+}) => (
   <PageFrame title="Contact Us" onBack={onBack}>
     <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-6 space-y-5">
       <div className="flex items-center gap-3.5">
         <BrandMark size="md" />
         <div className="min-w-0">
           <h2 className="font-display text-lg font-bold text-[#0A192F] break-words">ABHAY BATCH Academic Desk</h2>
-          <p className="text-xs text-slate-500">Class 10th Student Support &amp; Mentorship</p>
+          <p className="text-xs text-slate-500">Student Support &amp; Mentorship</p>
         </div>
       </div>
-      <div className="grid sm:grid-cols-2 gap-4 text-sm">
-        <div className="min-w-0 p-4 rounded-xl bg-slate-50 border border-slate-200 flex items-center gap-3">
-          <Phone className="w-5 h-5 text-[#0A192F] shrink-0" />
-          <div className="min-w-0">
-            <div className="text-xs text-slate-500">Helpline Hours (9 AM – 8 PM IST)</div>
-            <div className="font-semibold text-[#0A192F] tabular-nums break-all">+91 1800-103-1010</div>
-          </div>
-        </div>
-        <div className="min-w-0 p-4 rounded-xl bg-slate-50 border border-slate-200 flex items-center gap-3">
-          <Mail className="w-5 h-5 text-[#0A192F] shrink-0" />
-          <div className="min-w-0">
-            <div className="text-xs text-slate-500">Academic Support Email</div>
-            <div className="font-semibold text-[#0A192F] break-all">support@abhaybatch.edu</div>
-          </div>
-        </div>
+      <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+        <p className="text-xs sm:text-sm text-slate-600 leading-relaxed break-words">
+          Need assistance with lectures, study notes, tests, or your student account? Submit a support request directly
+          through the in-app Help &amp; Support portal.
+        </p>
+        {onOpenSupport && (
+          <button
+            type="button"
+            onClick={onOpenSupport}
+            className="min-h-[42px] px-5 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold inline-flex items-center gap-2"
+          >
+            <HelpCircle className="w-4 h-4 shrink-0" />
+            <span>Open Help &amp; Support</span>
+          </button>
+        )}
       </div>
     </div>
   </PageFrame>

@@ -1,7 +1,6 @@
 import React, { useState } from 'react';
 
 export const ABHAY_LOGO_PATH = '/src/assets/images/abhay_batch_logo_1795701898777.jpg';
-export const ABHAY_BANNER_PATH = '/src/assets/images/abhay_course_banner_1795701899615.jpg';
 
 export const BrandMark: React.FC<{ size?: 'sm' | 'md' | 'lg'; className?: string }> = ({
   size = 'md',

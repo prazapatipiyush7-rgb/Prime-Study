@@ -78,6 +78,7 @@ interface StoredSupportTicket {
 }
 
 interface LocalDatabase {
+  cleanedDummySeedV2?: boolean;
   users: StoredUser[];
   currentUserId: string | null;
   otps: StoredOtp[];
@@ -139,520 +140,41 @@ function computeEffectiveStatus(row: {
   return 'upcoming';
 }
 
+const LEGACY_DUMMY_COURSE_IDS = new Set(['abhay_batch_10']);
+const LEGACY_DUMMY_MATERIAL_IDS = new Set([
+  'mat_lec_1',
+  'mat_lec_2',
+  'mat_lec_3',
+  'mat_note_1',
+  'mat_note_2',
+  'mat_dpp_1',
+  'mat_dpp_2',
+  'mat_pyq_1',
+  'mat_assign_1',
+  'mat_imp_1',
+  'mat_rev_1',
+  'mat_sam_1',
+  'mat_syl_1',
+  'mat_ebook_1',
+  'mat_ebook_2',
+]);
+const LEGACY_DUMMY_TEST_IDS = new Set(['test_sci_01', 'test_math_01']);
+const LEGACY_DUMMY_LIVE_IDS = new Set(['live_1', 'live_2', 'live_3', 'live_4', 'live_5']);
+const LEGACY_DUMMY_NOTIF_IDS = new Set(['notif_1', 'notif_2', 'notif_3', 'notif_4', 'notif_5']);
+
 function createInitialDb(): LocalDatabase {
-  const now = new Date();
-  const nowIso = now.toISOString();
-  const courseId = 'abhay_batch_10';
-
-  const courses: Course[] = [
-    {
-      id: courseId,
-      title: 'ABHAY BATCH',
-      class_name: '10th',
-      academic_session: '2026-27',
-      description:
-        'Complete Class 10th Board Examination Mastery Batch covering Mathematics, Science, Social Science, English & Hindi with Live Classes, Recorded Lectures, DPPs, PYQs, Tests, and Revision Packs.',
-      banner_url: '/src/assets/images/abhay_course_banner_1795701899615.jpg',
-      logo_url: '/src/assets/images/abhay_batch_logo_1795701898777.jpg',
-      price_label: 'Full Batch Access',
-    },
-  ];
-
-  const rawMats: Array<{
-    id: string;
-    category: MaterialCategory;
-    subject: string;
-    title: string;
-    description: string;
-    teacher_name: string;
-    thumbnail_url: string;
-    duration_seconds: number;
-    file_size_label: string;
-    chapter_number: number;
-    content_body: string;
-  }> = [
-    {
-      id: 'mat_lec_1',
-      category: 'lectures',
-      subject: 'Science',
-      title: 'Light — Reflection & Refraction (Spherical Mirrors & Prism)',
-      description:
-        'Complete Class 10th Physics Chapter 9 lecture covering concave/convex mirror ray diagrams, mirror formula, Snell law, and refractive index numericals.',
-      teacher_name: 'Er. Aarav Sharma',
-      thumbnail_url: '/src/assets/images/lecture_science_thumb_1795701900482.jpg',
-      duration_seconds: 2640,
-      file_size_label: '44 mins HD',
-      chapter_number: 9,
-      content_body:
-        '1. Laws of Reflection: Angle i = Angle r.\n2. Mirror Formula: 1/f = 1/v + 1/u.\n3. Magnification: m = h_i / h_o = -v / u.\n4. Refractive Index: n = c / v = sin(i) / sin(r).',
-    },
-    {
-      id: 'mat_lec_2',
-      category: 'lectures',
-      subject: 'Mathematics',
-      title: 'Introduction to Trigonometry & Trigonometric Identities',
-      description:
-        'Master trigonometric ratios, standard angles (0 to 90 deg), and Board-level identity proofs for Chapter 8 Class 10th Mathematics.',
-      teacher_name: 'Prof. Vikramaditya Verma',
-      thumbnail_url: '/src/assets/images/lecture_math_thumb_1795701900151.jpg',
-      duration_seconds: 2880,
-      file_size_label: '48 mins HD',
-      chapter_number: 8,
-      content_body:
-        '1. sin^2(A) + cos^2(A) = 1\n2. 1 + tan^2(A) = sec^2(A)\n3. 1 + cot^2(A) = cosec^2(A)\n4. Standard Angle Table & Height-Distance Applications.',
-    },
-    {
-      id: 'mat_lec_3',
-      category: 'lectures',
-      subject: 'Mathematics',
-      title: 'Quadratic Equations — Discriminant & Roots Nature',
-      description: 'Solving quadratic equations by factorization and quadratic formula with real-world word problems.',
-      teacher_name: 'Prof. Vikramaditya Verma',
-      thumbnail_url: '/src/assets/images/lecture_math_thumb_1795701900151.jpg',
-      duration_seconds: 2220,
-      file_size_label: '37 mins HD',
-      chapter_number: 4,
-      content_body:
-        'Standard Form: ax^2 + bx + c = 0 (a != 0).\nDiscriminant D = b^2 - 4ac.\nD > 0: Two distinct real roots.\nD = 0: Two equal real roots.',
-    },
-    {
-      id: 'mat_note_1',
-      category: 'notes',
-      subject: 'Science',
-      title: 'Chapter 1: Chemical Reactions & Equations — Detailed Notes',
-      description: 'Color-coded board exam notes with balanced equations, redox rules, corrosion, and rancidity.',
-      teacher_name: 'Dr. Meera Nair',
-      thumbnail_url: '/src/assets/images/lecture_science_thumb_1795701900482.jpg',
-      duration_seconds: 0,
-      file_size_label: '1.8 MB PDF',
-      chapter_number: 1,
-      content_body:
-        'Types of Chemical Reactions:\n- Combination: CaO + H2O -> Ca(OH)2\n- Decomposition: Thermal, Electrolytic, Photolytic\n- Displacement & Double Displacement\n- Oxidation & Reduction (Redox)',
-    },
-    {
-      id: 'mat_note_2',
-      category: 'notes',
-      subject: 'Mathematics',
-      title: 'Chapter 8: Trigonometry Formula Sheet & Solved Proofs',
-      description: 'Concise PDF notes covering every trigonometric ratio, complementary relation, and NCERT proof.',
-      teacher_name: 'Prof. Vikramaditya Verma',
-      thumbnail_url: '/src/assets/images/lecture_math_thumb_1795701900151.jpg',
-      duration_seconds: 0,
-      file_size_label: '1.4 MB PDF',
-      chapter_number: 8,
-      content_body:
-        'Trigonometric Ratios in Right Triangle ABC:\nsin(theta) = Opposite / Hypotenuse\ncos(theta) = Adjacent / Hypotenuse\ntan(theta) = Opposite / Adjacent',
-    },
-    {
-      id: 'mat_dpp_1',
-      category: 'dpps',
-      subject: 'Science',
-      title: 'DPP 01 — Ray Optics Sign Convention & Mirror Numericals',
-      description: '12 curated practice problems based on New Cartesian Sign Convention and power of lens.',
-      teacher_name: 'Er. Aarav Sharma',
-      thumbnail_url: '/src/assets/images/lecture_science_thumb_1795701900482.jpg',
-      duration_seconds: 0,
-      file_size_label: '950 KB PDF',
-      chapter_number: 9,
-      content_body:
-        'Q1. Find focal length of a convex mirror of radius of curvature 32 cm.\nQ2. An object 4 cm high is placed 25 cm in front of a concave mirror of f = 15 cm. Find image position and size.\nQ3. Calculate power of concave lens of focal length 2 m.',
-    },
-    {
-      id: 'mat_dpp_2',
-      category: 'dpps',
-      subject: 'Mathematics',
-      title: 'DPP 02 — Quadratic Equations & Nature of Roots',
-      description: 'Daily Practice Problem set with 15 graded questions from basic to HOTS Board level.',
-      teacher_name: 'Prof. Vikramaditya Verma',
-      thumbnail_url: '/src/assets/images/lecture_math_thumb_1795701900151.jpg',
-      duration_seconds: 0,
-      file_size_label: '1.1 MB PDF',
-      chapter_number: 4,
-      content_body:
-        'Q1. Find value of k for which 2x^2 + kx + 3 = 0 has two equal roots.\nQ2. Solve 6x^2 - x - 2 = 0 by factorization.\nQ3. Train speed word problem: 360 km uniform speed.',
-    },
-    {
-      id: 'mat_pyq_1',
-      category: 'pyqs',
-      subject: 'Science',
-      title: 'CBSE Class 10th Science PYQ Compendium (2019–2025)',
-      description: 'Chapter-wise solved Previous Year Questions with official marking scheme step-marks.',
-      teacher_name: 'Dr. Meera Nair',
-      thumbnail_url: '/src/assets/images/lecture_science_thumb_1795701900482.jpg',
-      duration_seconds: 0,
-      file_size_label: '3.2 MB PDF',
-      chapter_number: 1,
-      content_body:
-        'CBSE 2024 Set 1: State Ohm law and draw V-I graph.\nCBSE 2023 Set 2: Why do ionic compounds have high melting points?\nCBSE 2022: Explain double circulation in human heart.',
-    },
-    {
-      id: 'mat_assign_1',
-      category: 'assignments',
-      subject: 'Social Science',
-      title: 'Assignment 01 — Nationalism in Europe & India Map Work',
-      description: 'Structured 3-mark and 5-mark subjective assignment with map labeling checklist.',
-      teacher_name: 'Ms. Kavya Iyer',
-      thumbnail_url: '/src/assets/images/abhay_course_banner_1795701899615.jpg',
-      duration_seconds: 0,
-      file_size_label: '1.0 MB PDF',
-      chapter_number: 1,
-      content_body:
-        '1. Explain role of Giuseppe Mazzini in unification of Italy.\n2. Discuss Salt March as an effective symbol of resistance.\n3. Locate Chauri Chaura, Dandi, and Amritsar on outline map.',
-    },
-    {
-      id: 'mat_imp_1',
-      category: 'important_questions',
-      subject: 'Mathematics',
-      title: 'Most Expected Board Questions — Triangles & Circles',
-      description: 'High-yield theorems (BPT, Tangent perpendicular to radius) and 5-mark proof bank.',
-      teacher_name: 'Prof. Vikramaditya Verma',
-      thumbnail_url: '/src/assets/images/lecture_math_thumb_1795701900151.jpg',
-      duration_seconds: 0,
-      file_size_label: '1.6 MB PDF',
-      chapter_number: 6,
-      content_body:
-        'Theorem 6.1 (Thales / BPT): Prove that a line drawn parallel to one side of a triangle divides the other two sides in the same ratio.\nTheorem 10.2: Lengths of tangents drawn from an external point to a circle are equal.',
-    },
-    {
-      id: 'mat_rev_1',
-      category: 'revision_materials',
-      subject: 'Science',
-      title: 'One-Shot Mind Map Pack — Acids, Bases, Metals & Carbon',
-      description: 'Quick-recall visual summary sheets for last-week board revision.',
-      teacher_name: 'Dr. Meera Nair',
-      thumbnail_url: '/src/assets/images/lecture_science_thumb_1795701900482.jpg',
-      duration_seconds: 0,
-      file_size_label: '2.1 MB PDF',
-      chapter_number: 2,
-      content_body:
-        'pH Scale: 0-6.9 Acidic, 7 Neutral, 7.1-14 Basic.\nBaking Soda: NaHCO3 | Washing Soda: Na2CO3.10H2O | Plaster of Paris: CaSO4.0.5H2O.\nHomologous series differs by -CH2- (14 u).',
-    },
-    {
-      id: 'mat_sam_1',
-      category: 'sample_papers',
-      subject: 'Mathematics',
-      title: 'ABHAY Board Sample Paper 01 (Standard Maths — 80 Marks)',
-      description: 'Full 80-mark latest pattern paper with Section A-E (MCQs, Case Studies, Long Answers).',
-      teacher_name: 'Prof. Vikramaditya Verma',
-      thumbnail_url: '/src/assets/images/lecture_math_thumb_1795701900151.jpg',
-      duration_seconds: 0,
-      file_size_label: '1.9 MB PDF',
-      chapter_number: 1,
-      content_body:
-        'Section A: 20 MCQs (1 mark each)\nSection B: 5 Very Short Answers (2 marks each)\nSection C: 6 Short Answers (3 marks each)\nSection D: 4 Long Answers (5 marks each)\nSection E: 3 Case Study Questions (4 marks each).',
-    },
-    {
-      id: 'mat_syl_1',
-      category: 'syllabus',
-      subject: 'All Subjects',
-      title: 'Class 10th Complete Annual Syllabus & Unit Weightage (2026-27)',
-      description: 'Official chapter breakdown, deleted topics checklist, and internal assessment rubric.',
-      teacher_name: 'Academic Council',
-      thumbnail_url: '/src/assets/images/abhay_course_banner_1795701899615.jpg',
-      duration_seconds: 0,
-      file_size_label: '820 KB PDF',
-      chapter_number: 1,
-      content_body:
-        'Mathematics (80 Marks): Number Systems (6), Algebra (20), Coordinate Geometry (6), Geometry (15), Trigonometry (12), Mensuration (10), Statistics & Probability (11).\nScience (80 Marks): Chemical Substances (25), World of Living (25), Natural Phenomena (12), Effects of Current (13), Natural Resources (5).',
-    },
-    {
-      id: 'mat_ebook_1',
-      category: 'ebooks',
-      subject: 'Science',
-      title: 'ABHAY Class 10th Science Master Compendium E-Book',
-      description: 'Complete NCERT-aligned digital textbook with solved exemplar numericals and diagrams.',
-      teacher_name: 'ABHAY Editorial Team',
-      thumbnail_url: '/src/assets/images/lecture_science_thumb_1795701900482.jpg',
-      duration_seconds: 0,
-      file_size_label: '4.5 MB E-Book PDF',
-      chapter_number: 1,
-      content_body:
-        'Unit I: Chemical Substances - Nature and Behaviour\nUnit II: World of Living (Life Processes, Control & Coordination, Heredity)\nUnit III: Natural Phenomena (Light & Human Eye)\nUnit IV: Electricity & Magnetic Effects of Electric Current.',
-    },
-    {
-      id: 'mat_ebook_2',
-      category: 'ebooks',
-      subject: 'Mathematics',
-      title: 'ABHAY Class 10th Formula & Theorem Handbook E-Book',
-      description: 'Pocket digital reference containing all 14 Class 10th Maths chapters and theorem proofs.',
-      teacher_name: 'ABHAY Editorial Team',
-      thumbnail_url: '/src/assets/images/lecture_math_thumb_1795701900151.jpg',
-      duration_seconds: 0,
-      file_size_label: '3.1 MB E-Book PDF',
-      chapter_number: 1,
-      content_body:
-        '1. Real Numbers (Fundamental Theorem of Arithmetic)\n2. Polynomials (Sum & Product of Zeroes)\n3. Pair of Linear Equations\n4. Quadratic Equations\n5. Arithmetic Progressions: an = a + (n-1)d, Sn = n/2[2a + (n-1)d].',
-    },
-  ];
-
-  const materials: StudyMaterial[] = rawMats.map((m) => ({
-    ...m,
-    course_id: courseId,
-    file_url: m.category === 'lectures' ? '' : `/api/files/pdf/${m.id}`,
-    video_url: m.category === 'lectures' ? `internal-lesson://${m.id}` : '',
-    created_at: nowIso,
-  }));
-
-  const tests: StoredTest[] = [
-    {
-      id: 'test_sci_01',
-      course_id: courseId,
-      title: 'ABHAY Major Test 01: Light & Chemical Reactions',
-      subject: 'Science',
-      description: 'Chapter-wise Board Objective Test covering Physics Optics & Chemistry Chapter 1.',
-      duration_minutes: 20,
-      total_marks: 20,
-      scheduled_date: new Date(now.getTime() + 2 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
-      is_published: true,
-      created_at: nowIso,
-      questions: [
-        {
-          id: 'q1',
-          question: 'What is the focal length of a plane mirror?',
-          options: ['Zero', 'Infinity', '25 cm', '-10 cm'],
-          correctIndex: 1,
-          marks: 4,
-          explanation: 'A plane mirror has zero curvature, so its radius of curvature and focal length are infinite.',
-        },
-        {
-          id: 'q2',
-          question: 'Which mirror always forms a virtual, erect, and diminished image of an object?',
-          options: ['Concave mirror', 'Plane mirror', 'Convex mirror', 'Parabolic mirror'],
-          correctIndex: 2,
-          marks: 4,
-          explanation: 'A convex mirror diverges light rays and always produces a virtual, erect, and diminished image.',
-        },
-        {
-          id: 'q3',
-          question: 'The SI unit of power of a lens is:',
-          options: ['Watt', 'Dioptre', 'Metre', 'Joule'],
-          correctIndex: 1,
-          marks: 4,
-          explanation: 'Power P = 1/f (in metres), measured in Dioptre (D).',
-        },
-        {
-          id: 'q4',
-          question: 'If refractive index of glass is 1.5 and speed of light in vacuum is 3 x 10^8 m/s, speed in glass is:',
-          options: ['2 x 10^8 m/s', '1.5 x 10^8 m/s', '4.5 x 10^8 m/s', '3 x 10^8 m/s'],
-          correctIndex: 0,
-          marks: 4,
-          explanation: 'v = c / n = (3 x 10^8) / 1.5 = 2 x 10^8 m/s.',
-        },
-        {
-          id: 'q5',
-          question: 'Which chemical reaction represents thermal decomposition of Limestone?',
-          options: [
-            'CaO + H2O -> Ca(OH)2',
-            'CaCO3 -> CaO + CO2',
-            '2H2 + O2 -> 2H2O',
-            'Zn + CuSO4 -> ZnSO4 + Cu',
-          ],
-          correctIndex: 1,
-          marks: 4,
-          explanation: 'Calcium carbonate decomposes on heating into calcium oxide (quick lime) and carbon dioxide.',
-        },
-      ],
-    },
-    {
-      id: 'test_math_01',
-      course_id: courseId,
-      title: 'ABHAY Major Test 02: Trigonometry, AP & Quadratics',
-      subject: 'Mathematics',
-      description: 'Timed speed-accuracy evaluation for Class 10th Standard & Basic Mathematics.',
-      duration_minutes: 20,
-      total_marks: 16,
-      scheduled_date: new Date(now.getTime() + 5 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
-      is_published: true,
-      created_at: nowIso,
-      questions: [
-        {
-          id: 'mq1',
-          question: 'If sin(A) = 1/2 for an acute angle A, what is the value of cos(A)?',
-          options: ['1/2', 'sqrt(3)/2', '1/sqrt(2)', '1'],
-          correctIndex: 1,
-          marks: 4,
-          explanation: 'sin(30 deg) = 1/2, and cos(30 deg) = sqrt(3)/2.',
-        },
-        {
-          id: 'mq2',
-          question: 'The value of (1 + tan^2(45 deg)) is:',
-          options: ['0', '1', '2', '4'],
-          correctIndex: 2,
-          marks: 4,
-          explanation: 'tan(45 deg) = 1, so 1 + 1^2 = 2.',
-        },
-        {
-          id: 'mq3',
-          question: 'What is the discriminant of the quadratic equation 2x^2 - 4x + 3 = 0?',
-          options: ['-8', '8', '40', '0'],
-          correctIndex: 0,
-          marks: 4,
-          explanation: 'D = b^2 - 4ac = (-4)^2 - 4(2)(3) = 16 - 24 = -8.',
-        },
-        {
-          id: 'mq4',
-          question: 'In an AP, if a = 7, d = 3, and n = 8, what is the 8th term?',
-          options: ['25', '28', '31', '21'],
-          correctIndex: 1,
-          marks: 4,
-          explanation: 'a_n = a + (n-1)d = 7 + 7(3) = 28.',
-        },
-      ],
-    },
-  ];
-
-  const liveClasses: LiveClassItem[] = [
-    {
-      id: 'live_1',
-      course_id: courseId,
-      title: 'Electricity & Ohm Law Live Numerical Marathon',
-      subject: 'Science',
-      teacher_name: 'Er. Aarav Sharma',
-      thumbnail_url: '/src/assets/images/live_class_banner_1795701900781.jpg',
-      scheduled_start: new Date(now.getTime() - 20 * 60 * 1000).toISOString(),
-      scheduled_end: new Date(now.getTime() + 40 * 60 * 1000).toISOString(),
-      status_override: 'auto',
-      effective_status: 'live',
-      meeting_url: 'https://meet.jit.si/AbhayBatchClass10ScienceLive',
-      recording_url: '',
-      duration_label: '60 mins',
-      has_reminder: false,
-      created_at: nowIso,
-    },
-    {
-      id: 'live_2',
-      course_id: courseId,
-      title: 'Quadratic Equations & Applications — Live Problem Solving',
-      subject: 'Mathematics',
-      teacher_name: 'Prof. Vikramaditya Verma',
-      thumbnail_url: '/src/assets/images/lecture_math_thumb_1795701900151.jpg',
-      scheduled_start: new Date(now.getTime() + 2 * 60 * 60 * 1000).toISOString(),
-      scheduled_end: new Date(now.getTime() + 3 * 60 * 60 * 1000).toISOString(),
-      status_override: 'auto',
-      effective_status: 'upcoming',
-      meeting_url: 'https://meet.jit.si/AbhayBatchClass10MathsLive',
-      recording_url: '',
-      duration_label: '60 mins',
-      has_reminder: false,
-      created_at: nowIso,
-    },
-    {
-      id: 'live_3',
-      course_id: courseId,
-      title: 'Rise of Nationalism in Europe — Board Answer Writing',
-      subject: 'Social Science',
-      teacher_name: 'Ms. Kavya Iyer',
-      thumbnail_url: '/src/assets/images/abhay_course_banner_1795701899615.jpg',
-      scheduled_start: new Date(now.getTime() + 26 * 60 * 60 * 1000).toISOString(),
-      scheduled_end: new Date(now.getTime() + 27 * 60 * 60 * 1000).toISOString(),
-      status_override: 'auto',
-      effective_status: 'upcoming',
-      meeting_url: 'https://meet.jit.si/AbhayBatchClass10SSTLive',
-      recording_url: '',
-      duration_label: '55 mins',
-      has_reminder: false,
-      created_at: nowIso,
-    },
-    {
-      id: 'live_4',
-      course_id: courseId,
-      title: 'Light Reflection & Ray Diagrams Masterclass',
-      subject: 'Science',
-      teacher_name: 'Er. Aarav Sharma',
-      thumbnail_url: '/src/assets/images/lecture_science_thumb_1795701900482.jpg',
-      scheduled_start: new Date(now.getTime() - 26 * 60 * 60 * 1000).toISOString(),
-      scheduled_end: new Date(now.getTime() - 25 * 60 * 60 * 1000).toISOString(),
-      status_override: 'auto',
-      effective_status: 'completed',
-      meeting_url: 'https://meet.jit.si/AbhayBatchClass10ScienceLive',
-      recording_url: 'internal-lesson://mat_lec_1',
-      duration_label: '58 mins',
-      has_reminder: false,
-      created_at: nowIso,
-    },
-    {
-      id: 'live_5',
-      course_id: courseId,
-      title: 'Orientation & Board Strategy Session',
-      subject: 'General',
-      teacher_name: 'ABHAY Mentors',
-      thumbnail_url: '/src/assets/images/live_class_banner_1795701900781.jpg',
-      scheduled_start: new Date(now.getTime() - 50 * 60 * 60 * 1000).toISOString(),
-      scheduled_end: new Date(now.getTime() - 49 * 60 * 60 * 1000).toISOString(),
-      status_override: 'auto',
-      effective_status: 'completed',
-      meeting_url: '',
-      recording_url: '',
-      duration_label: '45 mins',
-      has_reminder: false,
-      created_at: nowIso,
-    },
-  ];
-
-  const notifications: Omit<NotificationItem, 'is_read'>[] = [
-    {
-      id: 'notif_1',
-      user_id: null,
-      type: 'live_starting',
-      title: 'Live Class Starting Now',
-      message: 'Electricity & Ohm Law Live Numerical Marathon with Er. Aarav Sharma is live now.',
-      target_screen: 'live_classes',
-      target_id: 'live_1',
-      created_at: nowIso,
-    },
-    {
-      id: 'notif_2',
-      user_id: null,
-      type: 'new_lecture',
-      title: 'New Lecture Uploaded',
-      message: 'Introduction to Trigonometry & Identities (48 mins HD) is now available in Course Lectures.',
-      target_screen: 'course_category',
-      target_id: 'lectures',
-      created_at: nowIso,
-    },
-    {
-      id: 'notif_3',
-      user_id: null,
-      type: 'new_dpp',
-      title: 'New DPP Released',
-      message: 'DPP 01 — Ray Optics Sign Convention & Mirror Numericals has been uploaded.',
-      target_screen: 'course_category',
-      target_id: 'dpps',
-      created_at: nowIso,
-    },
-    {
-      id: 'notif_4',
-      user_id: null,
-      type: 'new_test',
-      title: 'Upcoming Test Scheduled',
-      message: 'ABHAY Major Test 01: Light & Chemical Reactions is open for attempt in Tests.',
-      target_screen: 'tests',
-      target_id: 'test_sci_01',
-      created_at: nowIso,
-    },
-    {
-      id: 'notif_5',
-      user_id: null,
-      type: 'announcement',
-      title: 'Important Academic Announcement',
-      message: 'Class 10th Session 2026-27 Complete Syllabus & Sample Papers are updated inside ABHAY BATCH.',
-      target_screen: 'course_dashboard',
-      target_id: 'abhay_batch_10',
-      created_at: nowIso,
-    },
-  ];
-
   return {
+    cleanedDummySeedV2: true,
     users: [],
     currentUserId: null,
     otps: [],
-    courses,
-    materials,
-    tests,
+    courses: [],
+    materials: [],
+    tests: [],
     attempts: [],
-    liveClasses,
+    liveClasses: [],
     reminders: [],
-    notifications,
+    notifications: [],
     notificationReads: [],
     progress: [],
     downloads: [],
@@ -667,12 +189,22 @@ function loadDb(): LocalDatabase {
     const raw = window.localStorage.getItem(DB_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as LocalDatabase;
-      if (parsed && Array.isArray(parsed.courses) && parsed.courses.length > 0) {
+      if (parsed && Array.isArray(parsed.courses) && Array.isArray(parsed.materials)) {
+        if (!parsed.cleanedDummySeedV2) {
+          parsed.courses = parsed.courses.filter((c) => !LEGACY_DUMMY_COURSE_IDS.has(c.id));
+          parsed.materials = parsed.materials.filter((m) => !LEGACY_DUMMY_MATERIAL_IDS.has(m.id));
+          parsed.tests = (parsed.tests || []).filter((t) => !LEGACY_DUMMY_TEST_IDS.has(t.id));
+          parsed.liveClasses = (parsed.liveClasses || []).filter((lc) => !LEGACY_DUMMY_LIVE_IDS.has(lc.id));
+          parsed.notifications = (parsed.notifications || []).filter((n) => !LEGACY_DUMMY_NOTIF_IDS.has(n.id));
+          parsed.purchases = (parsed.purchases || []).filter((p) => !LEGACY_DUMMY_COURSE_IDS.has(p.course_id));
+          parsed.cleanedDummySeedV2 = true;
+          saveDb(parsed);
+        }
         return parsed;
       }
     }
   } catch {
-    // ignore corrupted local storage and re-seed
+    // ignore corrupted local storage and reset cleanly
   }
   const initial = createInitialDb();
   saveDb(initial);
@@ -717,14 +249,14 @@ export function generateLocalPdfBlob(materialId: string): Blob {
   const mat = db.materials.find((m) => m.id === materialId);
   const title = mat?.title || 'ABHAY BATCH Study Document';
   const subject = mat?.subject || 'Class 10th';
-  const teacher = mat?.teacher_name || 'ABHAY Faculty';
+  const teacher = mat?.teacher_name || '';
   const rawBody = `${mat?.description || ''}\n\n${mat?.content_body || ''}`.trim();
 
   const escapePdfText = (s: string) => s.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
   const lines = [
     `ABHAY BATCH - Class 10th (${subject})`,
     title.slice(0, 72),
-    `Instructor: ${teacher}`,
+    ...(teacher ? [`Educator: ${teacher}`] : []),
     '----------------------------------------------------------------',
     ...rawBody.split('\n').map((l) => l.slice(0, 78)),
   ];
@@ -837,27 +369,21 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     };
     db.users.push(newUser);
     db.currentUserId = newUser.id;
-    db.purchases.push({
-      id: genId('pur'),
-      user_id: newUser.id,
-      course_id: 'abhay_batch_10',
-      course_title: 'ABHAY BATCH',
-      class_name: '10th',
-      academic_session: '2026-27',
-      order_code: `ORD-${Math.floor(100000 + Math.random() * 900000)}`,
-      amount_inr: 0,
-      status: 'Active',
-      purchased_at: nowIso,
-    });
-    db.certificates.push({
-      id: genId('cert'),
-      user_id: newUser.id,
-      course_id: 'abhay_batch_10',
-      course_title: 'ABHAY BATCH',
-      title: 'ABHAY BATCH Class 10th Official Enrollment Certificate',
-      certificate_code: `CERT-ABH-${String(db.users.length).padStart(4, '0')}`,
-      issued_at: nowIso,
-    });
+    const firstCourse = db.courses[0];
+    if (firstCourse) {
+      db.purchases.push({
+        id: genId('pur'),
+        user_id: newUser.id,
+        course_id: firstCourse.id,
+        course_title: firstCourse.title,
+        class_name: firstCourse.class_name,
+        academic_session: firstCourse.academic_session,
+        order_code: `ORD-${newUser.studentCode}`,
+        amount_inr: 0,
+        status: 'Active',
+        purchased_at: nowIso,
+      });
+    }
     saveDb(db);
     return { user: sanitizeUser(newUser), token: `local_${newUser.id}` } as T;
   }
@@ -1071,18 +597,23 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     const timeTakenSeconds = Number(body.timeTakenSeconds || 60);
     let score = 0;
     let correctCount = 0;
-    const review = test.questions.map((q) => {
-      const selected = typeof answers[q.id] === 'number' ? answers[q.id] : -1;
-      const isCorrect = selected === q.correctIndex;
-      if (isCorrect) {
-        score += q.marks;
-        correctCount += 1;
+    let wrongCount = 0;
+    const breakdown = test.questions.map((q) => {
+      const chosen = typeof answers[q.id] === 'number' ? answers[q.id] : -1;
+      const isCorrect = chosen === q.correctIndex;
+      if (chosen !== -1) {
+        if (isCorrect) {
+          score += q.marks;
+          correctCount += 1;
+        } else {
+          wrongCount += 1;
+        }
       }
       return {
         questionId: q.id,
         question: q.question,
         options: q.options,
-        selectedIndex: selected,
+        chosenIndex: chosen,
         correctIndex: q.correctIndex ?? 0,
         isCorrect,
         marks: q.marks,
@@ -1090,8 +621,9 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       };
     });
 
+    const attemptId = genId('att');
     db.attempts.push({
-      id: genId('att'),
+      id: attemptId,
       test_id: test.id,
       user_id: user.id,
       score,
@@ -1101,14 +633,39 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       time_taken_seconds: timeTakenSeconds,
       submitted_at: nowIso,
     });
+
+    const pct = test.total_marks > 0 ? (score / test.total_marks) * 100 : 0;
+    let newCertificate: { title: string; certificate_code: string } | null = null;
+    if (pct >= 60) {
+      const certTitle = `Merit Achievement — ${test.title}`;
+      if (!db.certificates.some((c) => c.user_id === user.id && c.title === certTitle)) {
+        const certCode = `ABH-CERT-${Date.now().toString().slice(-6)}`;
+        db.certificates.push({
+          id: genId('cert'),
+          user_id: user.id,
+          course_id: test.course_id,
+          course_title: 'ABHAY BATCH',
+          title: certTitle,
+          certificate_code: certCode,
+          issued_at: nowIso,
+        });
+        newCertificate = { title: certTitle, certificate_code: certCode };
+      }
+    }
+
     saveDb(db);
     return {
-      score,
-      totalMarks: test.total_marks,
-      correctCount,
-      totalQuestions: test.questions.length,
-      timeTakenSeconds,
-      review,
+      attempt: {
+        id: attemptId,
+        score,
+        total_marks: test.total_marks,
+        correct_count: correctCount,
+        wrong_count: wrongCount,
+        time_taken_seconds: timeTakenSeconds,
+        submitted_at: nowIso,
+      },
+      breakdown,
+      newCertificate,
     } as T;
   }
 
@@ -1337,11 +894,11 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
   if (pathname === '/api/admin/overview' && method === 'GET') {
     requireAdminUser(db);
     return {
-      studentCount: db.users.filter((u) => u.role === 'student').length,
-      materialCount: db.materials.length,
-      testCount: db.tests.length,
-      liveClassCount: db.liveClasses.length,
-      attemptCount: db.attempts.length,
+      students: db.users.filter((u) => u.role === 'student').length,
+      materials: db.materials.length,
+      tests: db.tests.length,
+      liveClasses: db.liveClasses.length,
+      attempts: db.attempts.length,
     } as T;
   }
 
@@ -1367,6 +924,8 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         batch_name: u.batchName,
         is_active: u.isActive ? 1 : 0,
         created_at: u.createdAt,
+        completed_lectures: db.progress.filter((p) => p.user_id === u.id && p.completed === 1).length,
+        test_attempts_count: db.attempts.filter((a) => a.user_id === u.id).length,
       }));
     return { students } as T;
   }
@@ -1383,45 +942,113 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     return { success: true } as T;
   }
 
+  if (pathname === '/api/admin/courses' && method === 'POST') {
+    requireAdminUser(db);
+    const title = String(body.title || '').trim();
+    if (title.length < 2) throw new Error('Course title is required.');
+    const course: Course = {
+      id: genId('crs'),
+      title,
+      class_name: String(body.className ?? body.class_name ?? '10th').trim(),
+      academic_session: String(body.academicSession ?? body.academic_session ?? '').trim(),
+      description: String(body.description || '').trim(),
+      banner_url: String(body.uploadedBannerBase64 || body.bannerUrl || body.banner_url || '').trim(),
+      logo_url: '',
+      price_label: '',
+    };
+    db.courses.push(course);
+    saveDb(db);
+    return { success: true, id: course.id, course } as T;
+  }
+
   if (pathname.startsWith('/api/admin/courses/') && method === 'PUT') {
     requireAdminUser(db);
     const id = pathname.split('/').pop()!;
     const c = db.courses.find((x) => x.id === id);
-    if (c) {
-      c.title = String(body.title || c.title);
-      c.class_name = String(body.class_name || c.class_name);
-      c.academic_session = String(body.academic_session || c.academic_session);
-      c.description = String(body.description || c.description);
-      saveDb(db);
+    if (!c) throw new Error('Course not found.');
+    c.title = String(body.title || c.title).trim();
+    c.class_name = String(body.className ?? body.class_name ?? c.class_name).trim();
+    c.academic_session = String(body.academicSession ?? body.academic_session ?? c.academic_session).trim();
+    c.description = String(body.description ?? c.description).trim();
+    if (body.uploadedBannerBase64 || body.bannerUrl !== undefined) {
+      c.banner_url = String(body.uploadedBannerBase64 || body.bannerUrl || '').trim();
     }
-    return { course: c } as T;
+    saveDb(db);
+    return { success: true, course: c } as T;
+  }
+
+  if (pathname.startsWith('/api/admin/courses/') && method === 'DELETE') {
+    requireAdminUser(db);
+    const id = pathname.split('/').pop()!;
+    db.courses = db.courses.filter((x) => x.id !== id);
+    saveDb(db);
+    return { success: true } as T;
   }
 
   if (pathname === '/api/admin/materials' && method === 'POST') {
     requireAdminUser(db);
+    const category = (body.category as MaterialCategory) || 'notes';
+    const title = String(body.title || '').trim();
+    const subject = String(body.subject || '').trim();
+    if (title.length < 3 || subject.length < 2) {
+      throw new Error('Title and subject are required.');
+    }
+    const id = genId('mat');
+    const uploadedFileBase64 = typeof body.uploadedFileBase64 === 'string' ? body.uploadedFileBase64 : '';
+    const uploadedThumbBase64 = typeof body.uploadedThumbnailBase64 === 'string' ? body.uploadedThumbnailBase64 : '';
+    let fileUrl = String(body.fileUrl ?? body.file_url ?? '').trim();
+    let videoUrl = String(body.videoUrl ?? body.video_url ?? '').trim();
+    let fileSizeLabel = String(body.fileSizeLabel ?? body.file_size_label ?? '').trim();
+
+    if (uploadedFileBase64.startsWith('data:application/pdf')) {
+      fileUrl = uploadedFileBase64;
+      if (!fileSizeLabel) fileSizeLabel = 'PDF';
+    } else if (uploadedFileBase64.startsWith('data:video/')) {
+      videoUrl = uploadedFileBase64;
+      if (!fileSizeLabel) fileSizeLabel = 'Video';
+    }
+
+    if (category !== 'lectures' && !fileUrl) {
+      fileUrl = `/api/files/pdf/${id}`;
+      if (!fileSizeLabel) fileSizeLabel = 'PDF';
+    }
+    if (category === 'lectures' && !videoUrl) {
+      videoUrl = `internal-lesson://${id}`;
+      if (!fileSizeLabel) fileSizeLabel = 'Lecture';
+    }
+
     const mat: StudyMaterial = {
-      id: genId('mat'),
-      course_id: 'abhay_batch_10',
-      category: (body.category as MaterialCategory) || 'notes',
-      subject: String(body.subject || 'Science'),
-      title: String(body.title || 'New Study Material'),
-      description: String(body.description || ''),
-      teacher_name: String(body.teacher_name || 'ABHAY Faculty'),
-      file_url: String(body.file_url || ''),
-      video_url: String(body.video_url || ''),
-      thumbnail_url: '/src/assets/images/abhay_course_banner_1795701899615.jpg',
-      duration_seconds: Number(body.duration_seconds || 0),
-      file_size_label: String(body.file_size_label || 'PDF'),
-      chapter_number: Number(body.chapter_number || 1),
-      content_body: String(body.content_body || ''),
+      id,
+      course_id: String(body.courseId ?? body.course_id ?? '').trim(),
+      category,
+      subject,
+      title,
+      description: String(body.description || '').trim(),
+      teacher_name: String(body.teacherName ?? body.teacher_name ?? '').trim(),
+      file_url: fileUrl,
+      video_url: videoUrl,
+      thumbnail_url: String(uploadedThumbBase64 || body.thumbnailUrl || body.thumbnail_url || '').trim(),
+      duration_seconds: Number(body.durationSeconds ?? body.duration_seconds ?? 0),
+      file_size_label: fileSizeLabel,
+      chapter_number: Number(body.chapterNumber ?? body.chapter_number ?? 1),
+      content_body: String(body.contentBody ?? body.content_body ?? '').trim(),
       created_at: nowIso,
     };
-    if (!mat.file_url && mat.category !== 'lectures') {
-      mat.file_url = `/api/files/pdf/${mat.id}`;
-    }
     db.materials.unshift(mat);
+    if (category === 'lectures' || category === 'dpps') {
+      db.notifications.unshift({
+        id: genId('notif'),
+        user_id: null,
+        type: category === 'lectures' ? 'new_lecture' : 'new_dpp',
+        title: category === 'lectures' ? `New Lecture: ${title}` : `New DPP: ${title}`,
+        message: `${subject}${mat.teacher_name ? ` — ${mat.teacher_name}` : ''}`,
+        target_screen: 'course_category',
+        target_id: category,
+        created_at: nowIso,
+      });
+    }
     saveDb(db);
-    return { material: mat } as T;
+    return { success: true, id, material: mat } as T;
   }
 
   if (pathname.startsWith('/api/admin/materials/') && method === 'DELETE') {
@@ -1434,23 +1061,48 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
 
   if (pathname === '/api/admin/tests' && method === 'POST') {
     requireAdminUser(db);
-    const questions = Array.isArray(body.questions) ? (body.questions as TestQuestion[]) : [];
+    const title = String(body.title || '').trim();
+    const subject = String(body.subject || '').trim();
+    const rawQuestions = Array.isArray(body.questions) ? (body.questions as TestQuestion[]) : [];
+    if (title.length < 3 || subject.length < 2 || rawQuestions.length === 0) {
+      throw new Error('Test title, subject, and at least one question are required.');
+    }
+    const questions: TestQuestion[] = rawQuestions.map((q, idx) => ({
+      id: q.id || `q_${idx + 1}_${Date.now().toString(36)}`,
+      question: String(q.question || '').trim(),
+      options: Array.isArray(q.options) ? q.options.map((o) => String(o).trim()).slice(0, 4) : ['A', 'B', 'C', 'D'],
+      correctIndex: Math.max(0, Math.min(3, Number(q.correctIndex || 0))),
+      marks: Math.max(1, Math.min(20, Number(q.marks || 4))),
+      explanation: String(q.explanation || '').trim(),
+    }));
+    const totalMarks = questions.reduce((acc, q) => acc + Number(q.marks || 4), 0);
+    const durationMinutes = Number(body.durationMinutes ?? body.duration_minutes ?? 30);
     const test: StoredTest = {
       id: genId('test'),
-      course_id: 'abhay_batch_10',
-      title: String(body.title || 'New Test'),
-      subject: String(body.subject || 'Science'),
-      description: String(body.description || ''),
-      duration_minutes: Number(body.duration_minutes || 20),
-      total_marks: questions.reduce((acc, q) => acc + Number(q.marks || 4), 0) || 20,
-      scheduled_date: String(body.scheduled_date || nowIso.slice(0, 10)),
+      course_id: String(body.courseId ?? body.course_id ?? '').trim(),
+      title,
+      subject,
+      description: String(body.description || '').trim(),
+      duration_minutes: durationMinutes,
+      total_marks: totalMarks,
+      scheduled_date: String(body.scheduledDate ?? body.scheduled_date ?? nowIso.slice(0, 10)),
       questions,
       is_published: true,
       created_at: nowIso,
     };
     db.tests.unshift(test);
+    db.notifications.unshift({
+      id: genId('notif'),
+      user_id: null,
+      type: 'new_test',
+      title: `New Test Published: ${title}`,
+      message: `${subject} (${totalMarks} Marks · ${durationMinutes} mins) is now available in Tests.`,
+      target_screen: 'tests',
+      target_id: test.id,
+      created_at: nowIso,
+    });
     saveDb(db);
-    return { test } as T;
+    return { success: true, id: test.id, test } as T;
   }
 
   if (pathname.startsWith('/api/admin/tests/') && method === 'DELETE') {
@@ -1463,27 +1115,58 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
 
   if (pathname === '/api/admin/live-classes' && method === 'POST') {
     requireAdminUser(db);
+    const title = String(body.title || '').trim();
+    const subject = String(body.subject || '').trim();
+    const scheduledStart = String(body.scheduledStart ?? body.scheduled_start ?? '');
+    const scheduledEnd = String(body.scheduledEnd ?? body.scheduled_end ?? '');
+    if (title.length < 3 || !subject || !scheduledStart || !scheduledEnd) {
+      throw new Error('Title, subject, start time, and end time are required.');
+    }
+    const teacherName = String(body.teacherName ?? body.teacher_name ?? '').trim();
     const lc: LiveClassItem = {
       id: genId('live'),
-      course_id: 'abhay_batch_10',
-      title: String(body.title || 'Live Class'),
-      subject: String(body.subject || 'Science'),
-      teacher_name: String(body.teacher_name || 'ABHAY Faculty'),
-      thumbnail_url: '/src/assets/images/live_class_banner_1795701900781.jpg',
-      scheduled_start: String(body.scheduled_start || nowIso),
-      scheduled_end: String(body.scheduled_end || nowIso),
-      status_override: String(body.status_override || 'auto'),
+      course_id: String(body.courseId ?? body.course_id ?? '').trim(),
+      title,
+      subject,
+      teacher_name: teacherName,
+      thumbnail_url: String(body.uploadedThumbnailBase64 || body.thumbnailUrl || body.thumbnail_url || '').trim(),
+      scheduled_start: new Date(scheduledStart).toISOString(),
+      scheduled_end: new Date(scheduledEnd).toISOString(),
+      status_override: String(body.statusOverride ?? body.status_override ?? 'auto'),
       effective_status: 'upcoming',
-      meeting_url: String(body.meeting_url || ''),
-      recording_url: String(body.recording_url || ''),
-      duration_label: String(body.duration_label || '60 mins'),
+      meeting_url: String(body.meetingUrl ?? body.meeting_url ?? '').trim(),
+      recording_url: String(body.recordingUrl ?? body.recording_url ?? '').trim(),
+      duration_label: String(body.durationLabel ?? body.duration_label ?? '').trim(),
       has_reminder: false,
       created_at: nowIso,
     };
     lc.effective_status = computeEffectiveStatus(lc);
     db.liveClasses.unshift(lc);
+    db.notifications.unshift({
+      id: genId('notif'),
+      user_id: null,
+      type: lc.effective_status === 'live' ? 'live_starting' : 'live_upcoming',
+      title: lc.effective_status === 'live' ? `Live Now: ${title}` : `Scheduled Live Class: ${title}`,
+      message: `${subject}${teacherName ? ` by ${teacherName}` : ''}. Tap to open Live Classes.`,
+      target_screen: 'live_classes',
+      target_id: lc.id,
+      created_at: nowIso,
+    });
     saveDb(db);
-    return { liveClass: lc } as T;
+    return { success: true, id: lc.id, liveClass: lc } as T;
+  }
+
+  if (pathname.startsWith('/api/admin/live-classes/') && method === 'PATCH') {
+    requireAdminUser(db);
+    const id = pathname.split('/').pop()!;
+    const lc = db.liveClasses.find((x) => x.id === id);
+    if (!lc) throw new Error('Live class not found.');
+    if (body.statusOverride !== undefined) lc.status_override = String(body.statusOverride);
+    if (body.recordingUrl !== undefined) lc.recording_url = String(body.recordingUrl).trim();
+    if (body.meetingUrl !== undefined) lc.meeting_url = String(body.meetingUrl).trim();
+    lc.effective_status = computeEffectiveStatus(lc);
+    saveDb(db);
+    return { success: true } as T;
   }
 
   if (pathname.startsWith('/api/admin/live-classes/') && method === 'DELETE') {
@@ -1500,15 +1183,15 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       id: genId('notif'),
       user_id: null,
       type: String(body.type || 'announcement'),
-      title: String(body.title || 'Announcement'),
-      message: String(body.message || ''),
-      target_screen: String(body.target_screen || 'home'),
-      target_id: String(body.target_id || ''),
+      title: String(body.title || 'Announcement').trim(),
+      message: String(body.message || '').trim(),
+      target_screen: String(body.targetScreen ?? body.target_screen ?? 'home'),
+      target_id: String(body.targetId ?? body.target_id ?? ''),
       created_at: nowIso,
     };
     db.notifications.unshift(notif);
     saveDb(db);
-    return { notification: notif } as T;
+    return { success: true, id: notif.id, notification: notif } as T;
   }
 
   if (pathname === '/api/admin/test-results' && method === 'GET') {
@@ -1526,6 +1209,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         submitted_at: a.submitted_at,
         full_name: u?.fullName || 'Student',
         student_code: u?.studentCode || '',
+        mobile: u?.mobile || '',
         test_title: t?.title || '',
         subject: t?.subject || '',
       };

@@ -30,6 +30,7 @@ import { useOnlineStatus } from './hooks/usePWAInstall';
 import { apiRequest, setAuthToken } from './lib/api';
 import {
   ActiveScreen,
+  AdminTab,
   Course,
   LiveClassItem,
   MainTab,
@@ -39,7 +40,7 @@ import {
   TestSummary,
   User,
 } from './types';
-import { ArrowLeft } from 'lucide-react';
+import { ArrowLeft, Plus } from 'lucide-react';
 
 export default function App() {
   const isOnline = useOnlineStatus();
@@ -50,7 +51,7 @@ export default function App() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
 
-  const [course, setCourse] = useState<Course | null>(null);
+  const [courses, setCourses] = useState<Course[]>([]);
   const [materials, setMaterials] = useState<StudyMaterial[]>([]);
   const [tests, setTests] = useState<TestSummary[]>([]);
   const [liveClasses, setLiveClasses] = useState<LiveClassItem[]>([]);
@@ -72,7 +73,7 @@ export default function App() {
         apiRequest<{ notifications: NotificationItem[]; unreadCount: number }>('/api/notifications'),
         apiRequest<{ summary: ProgressSummary; continueLearning: StudyMaterial[] }>('/api/progress'),
       ]);
-      setCourse(coursesRes.courses[0] || null);
+      setCourses(coursesRes.courses);
       setMaterials(matsRes.materials);
       setTests(testsRes.tests);
       setLiveClasses(liveRes.classes);
@@ -172,6 +173,10 @@ export default function App() {
     }
   };
 
+  const openAdmin = (initialTab: AdminTab = 'content') => {
+    setScreen({ name: 'admin', initialTab });
+  };
+
   if (authChecking) {
     return (
       <div className="min-h-screen bg-[#0A192F] text-white flex flex-col items-center justify-center gap-3">
@@ -186,11 +191,18 @@ export default function App() {
       <AuthScreen
         onSuccess={(authenticatedUser) => {
           setUser(authenticatedUser);
-          setScreen(authenticatedUser.role === 'admin' ? { name: 'admin' } : { name: 'home' });
+          setScreen(authenticatedUser.role === 'admin' ? { name: 'admin', initialTab: 'content' } : { name: 'home' });
         }}
       />
     );
   }
+
+  const isAdmin = user.role === 'admin';
+  const primaryCourse = courses[0] || null;
+  const activeDashboardCourse =
+    screen.name === 'course_dashboard' && screen.courseId
+      ? courses.find((c) => c.id === screen.courseId) || primaryCourse
+      : primaryCourse;
 
   const lectures = materials.filter((m) => m.category === 'lectures');
   const dpps = materials.filter((m) => m.category === 'dpps');
@@ -207,7 +219,7 @@ export default function App() {
       {screen.name === 'home' && (
         <HomeScreen
           user={user}
-          course={course}
+          course={primaryCourse}
           progress={progress}
           continueLearning={continueLearning}
           recentLectures={lectures}
@@ -220,29 +232,34 @@ export default function App() {
           onNavigate={setScreen}
           onPlayLecture={(lec) => setActiveLecture(lec)}
           onOpenMaterial={(mat) => setActivePdf(mat)}
+          onAddContent={isAdmin ? openAdmin : undefined}
         />
       )}
 
       {screen.name === 'my_library' && (
         <MyLibraryScreen
           initialTab={screen.initialTab ?? 0}
-          course={course}
+          courses={courses}
           ebooks={ebooks}
+          isAdmin={isAdmin}
           onBack={() => setScreen({ name: 'home' })}
-          onViewCourse={() => setScreen({ name: 'course_dashboard' })}
+          onViewCourse={(courseId) => setScreen({ name: 'course_dashboard', courseId })}
           onOpenEbook={(book) => setActivePdf(book)}
           onTestCompleted={loadDashboardData}
+          onAddContent={isAdmin ? openAdmin : undefined}
         />
       )}
 
       {screen.name === 'course_dashboard' && (
         <CourseDashboardScreen
-          course={course}
+          course={activeDashboardCourse}
           unreadCount={unreadCount}
+          isAdmin={isAdmin}
           onBack={() => setScreen({ name: 'my_library', initialTab: 0 })}
           onOpenNotifications={() => setNotifOpen(true)}
           onSelectCategory={(category, title) => setScreen({ name: 'study_category', category, title })}
           onSelectTests={() => setScreen({ name: 'tests' })}
+          onAddContent={isAdmin ? () => openAdmin('content') : undefined}
         />
       )}
 
@@ -251,29 +268,48 @@ export default function App() {
           category={screen.category}
           title={screen.title}
           materials={materials}
+          isAdmin={isAdmin}
           onBack={() => setScreen({ name: 'course_dashboard' })}
           onPlayLecture={(lec) => setActiveLecture(lec)}
           onOpenPdf={(mat) => setActivePdf(mat)}
           onRefresh={loadDashboardData}
+          onAddContent={isAdmin ? () => openAdmin('content') : undefined}
         />
       )}
 
       {screen.name === 'tests' && (
         <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-slate-50 pb-24">
           <header className="sticky top-0 z-30 bg-[#0A192F] text-white border-b border-white/10">
-            <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center gap-3">
-              <button
-                type="button"
-                onClick={() => setScreen({ name: 'course_dashboard' })}
-                className="min-h-[44px] min-w-[44px] -ml-2 flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
-              >
-                <ArrowLeft className="w-5 h-5" />
-              </button>
-              <h1 className="font-display text-lg font-bold truncate">Tests</h1>
+            <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => setScreen({ name: 'course_dashboard' })}
+                  className="min-h-[44px] min-w-[44px] -ml-2 flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
+                >
+                  <ArrowLeft className="w-5 h-5" />
+                </button>
+                <h1 className="font-display text-lg font-bold truncate">Tests</h1>
+              </div>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => openAdmin('tests')}
+                  className="min-h-[36px] px-3 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold flex items-center gap-1.5 shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5 shrink-0" />
+                  <span>Add Test</span>
+                </button>
+              )}
             </div>
           </header>
           <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5">
-            <TestsView initialTestId={screen.initialTestId} onTestCompleted={loadDashboardData} />
+            <TestsView
+              initialTestId={screen.initialTestId}
+              isAdmin={isAdmin}
+              onTestCompleted={loadDashboardData}
+              onAddTest={isAdmin ? () => openAdmin('tests') : undefined}
+            />
           </main>
         </div>
       )}
@@ -282,8 +318,10 @@ export default function App() {
         <LiveClassesScreen
           initialTab={screen.initialTab ?? 0}
           classes={liveClasses}
+          isAdmin={isAdmin}
           onRefresh={loadDashboardData}
           onWatchInternalRecording={handleWatchRecordingById}
+          onAddLiveClass={isAdmin ? () => openAdmin('live') : undefined}
         />
       )}
 
@@ -292,7 +330,7 @@ export default function App() {
           user={user}
           progress={progress}
           onEditDetails={() => setScreen({ name: 'edit_profile' })}
-          onOpenAdmin={() => setScreen({ name: 'admin' })}
+          onOpenAdmin={() => openAdmin('content')}
         />
       )}
 
@@ -315,26 +353,34 @@ export default function App() {
       {screen.name === 'study_materials_hub' && (
         <StudyMaterialsHubPage
           materials={materials}
+          isAdmin={isAdmin}
           onBack={() => setScreen({ name: 'home' })}
           onOpenPdf={(mat) => setActivePdf(mat)}
+          onAddContent={isAdmin ? () => openAdmin('content') : undefined}
         />
       )}
       {screen.name === 'help_support' && <HelpSupportPage onBack={() => setScreen({ name: 'home' })} />}
-      {screen.name === 'contact_us' && <ContactUsPage onBack={() => setScreen({ name: 'home' })} />}
+      {screen.name === 'contact_us' && (
+        <ContactUsPage
+          onBack={() => setScreen({ name: 'home' })}
+          onOpenSupport={() => setScreen({ name: 'help_support' })}
+        />
+      )}
       {screen.name === 'about' && <AboutPage onBack={() => setScreen({ name: 'home' })} />}
       {screen.name === 'settings' && (
         <SettingsPage
           user={user}
           onBack={() => setScreen({ name: 'home' })}
-          onOpenAdmin={() => setScreen({ name: 'admin' })}
+          onOpenAdmin={() => openAdmin('content')}
         />
       )}
       {screen.name === 'privacy_policy' && <PrivacyPolicyPage onBack={() => setScreen({ name: 'home' })} />}
       {screen.name === 'terms' && <TermsPage onBack={() => setScreen({ name: 'home' })} />}
 
-      {screen.name === 'admin' && user.role === 'admin' && (
+      {screen.name === 'admin' && isAdmin && (
         <AdminPanel
-          course={course}
+          courses={courses}
+          initialTab={screen.initialTab ?? 'content'}
           onBack={() => setScreen({ name: 'home' })}
           onDataChanged={loadDashboardData}
         />

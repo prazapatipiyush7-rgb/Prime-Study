@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, Award, CheckCircle2, ClipboardList, Clock, Play, XCircle } from 'lucide-react';
+import { ArrowLeft, Award, CheckCircle2, ClipboardList, Clock, Play, Plus, XCircle } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { TestDetail, TestSummary } from '../types';
 
 interface TestsViewProps {
   initialTestId?: string;
+  isAdmin?: boolean;
   onTestCompleted?: () => void;
+  onAddTest?: () => void;
 }
 
 interface SubmissionResult {
@@ -31,7 +33,12 @@ interface SubmissionResult {
   newCertificate: { title: string; certificate_code: string } | null;
 }
 
-export const TestsView: React.FC<TestsViewProps> = ({ initialTestId, onTestCompleted }) => {
+export const TestsView: React.FC<TestsViewProps> = ({
+  initialTestId,
+  isAdmin = false,
+  onTestCompleted,
+  onAddTest,
+}) => {
   const [tests, setTests] = useState<TestSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -290,10 +297,20 @@ export const TestsView: React.FC<TestsViewProps> = ({ initialTestId, onTestCompl
   // Unified Test List
   if (tests.length === 0) {
     return (
-      <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center">
+      <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center max-w-xl mx-auto">
         <ClipboardList className="w-8 h-8 text-slate-400 mx-auto" />
-        <h4 className="font-display text-base font-bold text-[#0A192F] mt-2">No Tests Available Yet</h4>
-        <p className="text-xs text-slate-500 mt-1">New Class 10th Board tests published by faculty will appear here.</p>
+        <h4 className="font-display text-base font-bold text-[#0A192F] mt-2">No tests available yet</h4>
+        <p className="text-xs text-slate-500 mt-1">Published tests will appear here once added.</p>
+        {isAdmin && onAddTest && (
+          <button
+            type="button"
+            onClick={onAddTest}
+            className="mt-4 min-h-[42px] px-5 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold inline-flex items-center gap-1.5"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Add Test</span>
+          </button>
+        )}
       </div>
     );
   }

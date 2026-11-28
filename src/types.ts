@@ -156,10 +156,12 @@ export interface CertificateItem {
 
 export type MainTab = 'home' | 'my_courses' | 'live_classes' | 'profile';
 
+export type AdminTab = 'students' | 'course' | 'content' | 'tests' | 'live' | 'notifications';
+
 export type ActiveScreen =
   | { name: 'home' }
   | { name: 'my_library'; initialTab?: 0 | 1 | 2 }
-  | { name: 'course_dashboard' }
+  | { name: 'course_dashboard'; courseId?: string }
   | { name: 'study_category'; category: MaterialCategory; title: string }
   | { name: 'tests'; initialTestId?: string }
   | { name: 'live_classes'; initialTab?: 0 | 1 | 2 }
@@ -175,4 +177,4 @@ export type ActiveScreen =
   | { name: 'settings' }
   | { name: 'privacy_policy' }
   | { name: 'terms' }
-  | { name: 'admin' };
+  | { name: 'admin'; initialTab?: AdminTab };

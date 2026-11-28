@@ -233,21 +233,25 @@ async function startServer() {
       VALUES (?, ?, ?, ?, ?, ?, 'student', '', '10th', 'ABHAY BATCH', 1, ?, ?)
     `).run(userId, studentCode, fullName, mobile, email, passwordHash, nowIso, nowIso);
 
-    // Enroll student into ABHAY BATCH Class 10th course in purchases
-    db.prepare(`
-      INSERT INTO purchases (id, user_id, course_id, order_code, amount_inr, status, purchased_at)
-      VALUES (?, ?, 'abhay_batch_10', ?, 0, 'Active', ?)
-    `).run(generateId('pur'), userId, `ORD-${studentCode}`, nowIso);
+    const firstCourse = db.prepare('SELECT id FROM courses WHERE is_active = 1 ORDER BY created_at ASC LIMIT 1').get() as
+      | { id: string }
+      | undefined;
+    if (firstCourse) {
+      db.prepare(`
+        INSERT INTO purchases (id, user_id, course_id, order_code, amount_inr, status, purchased_at)
+        VALUES (?, ?, ?, ?, 0, 'Active', ?)
+      `).run(generateId('pur'), userId, firstCourse.id, `ORD-${studentCode}`, nowIso);
+    }
 
     // Welcome notification
     db.prepare(`
       INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
-      VALUES (?, ?, 'announcement', ?, ?, 'course_dashboard', 'abhay_batch_10', ?)
+      VALUES (?, ?, 'announcement', ?, ?, 'home', '', ?)
     `).run(
       generateId('ntf'),
       userId,
-      'Welcome to ABHAY BATCH Class 10th',
-      `Hello ${fullName}! Your Class 10th ABHAY BATCH account (${studentCode}) is active.`,
+      'Welcome to ABHAY BATCH',
+      `Hello ${fullName}! Your student account (${studentCode}) is active.`,
       nowIso
     );
 
@@ -541,9 +545,11 @@ async function startServer() {
     }
 
     const bodyLines = (mat.content_body || mat.description || '').split('\n').filter(Boolean);
+    const subtitleParts = [`Subject: ${mat.subject}`, `Category: ${mat.category.toUpperCase()}`];
+    if (mat.teacher_name) subtitleParts.push(`Educator: ${mat.teacher_name}`);
     const pdfBuf = buildValidPdfBuffer(
       mat.title,
-      `Subject: ${mat.subject} | Category: ${mat.category.toUpperCase()} | Educator: ${mat.teacher_name}`,
+      subtitleParts.join(' | '),
       [mat.description, ...bodyLines]
     );
     const download = req.query.download === '1';
@@ -1259,19 +1265,97 @@ async function startServer() {
     res.json({ success: true });
   });
 
+  app.post('/api/admin/courses', requireAdmin, (req, res) => {
+    const title = String(req.body?.title || '').trim().slice(0, 100);
+    const className = String(req.body?.className || '10th').trim().slice(0, 30);
+    const academicSession = String(req.body?.academicSession || '').trim().slice(0, 30);
+    const description = String(req.body?.description || '').trim().slice(0, 1000);
+    let bannerUrl = String(req.body?.bannerUrl || '').trim();
+
+    if (title.length < 2) {
+      res.status(400).json({ error: 'Course title is required.' });
+      return;
+    }
+
+    const id = generateId('crs');
+    const uploadedBannerBase64 =
+      typeof req.body?.uploadedBannerBase64 === 'string' ? req.body.uploadedBannerBase64 : '';
+    if (uploadedBannerBase64) {
+      const imgMatch = uploadedBannerBase64.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/);
+      if (imgMatch) {
+        const ext = imgMatch[1] === 'jpeg' ? 'jpg' : imgMatch[1];
+        const buf = Buffer.from(imgMatch[2], 'base64');
+        const fname = `${id}_banner.${ext}`;
+        const target = resolveSafeUploadPath(UPLOADS_DIR, fname);
+        if (target) {
+          fs.writeFileSync(target, buf);
+          bannerUrl = `/api/files/upload/${fname}`;
+        }
+      }
+    }
+
+    if (bannerUrl && !isValidHttpOrLocalUrl(bannerUrl)) {
+      res.status(400).json({ error: 'Invalid banner URL.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    db.prepare(`
+      INSERT INTO courses (id, title, class_name, academic_session, description, banner_url, logo_url, price_label, is_active, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, '', '', 1, ?, ?)
+    `).run(id, title, className, academicSession, description, bannerUrl, nowIso, nowIso);
+
+    res.status(201).json({ success: true, id });
+  });
+
   app.put('/api/admin/courses/:id', requireAdmin, (req, res) => {
-    const course = db.prepare('SELECT * FROM courses WHERE id = ?').get(req.params.id);
+    const course = db.prepare('SELECT * FROM courses WHERE id = ?').get(req.params.id) as
+      | { id: string; banner_url: string }
+      | undefined;
     if (!course) {
       res.status(404).json({ error: 'Course not found.' });
       return;
     }
-    const title = String(req.body?.title || 'ABHAY BATCH').trim().slice(0, 100);
+    const title = String(req.body?.title || '').trim().slice(0, 100);
     const className = String(req.body?.className || '10th').trim().slice(0, 30);
-    const academicSession = String(req.body?.academicSession || '2026-27').trim().slice(0, 30);
+    const academicSession = String(req.body?.academicSession || '').trim().slice(0, 30);
     const description = String(req.body?.description || '').trim().slice(0, 1000);
+    let bannerUrl = req.body?.bannerUrl !== undefined ? String(req.body.bannerUrl).trim() : course.banner_url;
+
+    if (title.length < 2) {
+      res.status(400).json({ error: 'Course title is required.' });
+      return;
+    }
+
+    const uploadedBannerBase64 =
+      typeof req.body?.uploadedBannerBase64 === 'string' ? req.body.uploadedBannerBase64 : '';
+    if (uploadedBannerBase64) {
+      const imgMatch = uploadedBannerBase64.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/);
+      if (imgMatch) {
+        const ext = imgMatch[1] === 'jpeg' ? 'jpg' : imgMatch[1];
+        const buf = Buffer.from(imgMatch[2], 'base64');
+        const fname = `${course.id}_banner_${Date.now()}.${ext}`;
+        const target = resolveSafeUploadPath(UPLOADS_DIR, fname);
+        if (target) {
+          fs.writeFileSync(target, buf);
+          bannerUrl = `/api/files/upload/${fname}`;
+        }
+      }
+    }
+
+    if (bannerUrl && !isValidHttpOrLocalUrl(bannerUrl)) {
+      res.status(400).json({ error: 'Invalid banner URL.' });
+      return;
+    }
+
     db.prepare(`
-      UPDATE courses SET title = ?, class_name = ?, academic_session = ?, description = ?, updated_at = ? WHERE id = ?
-    `).run(title, className, academicSession, description, new Date().toISOString(), req.params.id);
+      UPDATE courses SET title = ?, class_name = ?, academic_session = ?, description = ?, banner_url = ?, updated_at = ? WHERE id = ?
+    `).run(title, className, academicSession, description, bannerUrl, new Date().toISOString(), req.params.id);
+    res.json({ success: true });
+  });
+
+  app.delete('/api/admin/courses/:id', requireAdmin, (req, res) => {
+    db.prepare('DELETE FROM courses WHERE id = ?').run(req.params.id);
     res.json({ success: true });
   });
 
@@ -1294,23 +1378,41 @@ async function startServer() {
       return;
     }
 
+    const courseId = String(req.body?.courseId || '').trim().slice(0, 80);
     const title = String(req.body?.title || '').trim().slice(0, 160);
-    const subject = String(req.body?.subject || 'Science').trim().slice(0, 60);
+    const subject = String(req.body?.subject || '').trim().slice(0, 60);
     const description = String(req.body?.description || '').trim().slice(0, 1000);
-    const teacherName = String(req.body?.teacherName || 'ABHAY Faculty').trim().slice(0, 80);
+    const teacherName = String(req.body?.teacherName || '').trim().slice(0, 80);
     const contentBody = String(req.body?.contentBody || '').trim().slice(0, 10000);
     const chapterNumber = Math.max(1, Math.min(30, Number(req.body?.chapterNumber || 1)));
-    const durationSeconds = Math.max(0, Math.min(36000, Number(req.body?.durationSeconds || 1800)));
+    const durationSeconds = Math.max(0, Math.min(36000, Number(req.body?.durationSeconds || 0)));
 
-    if (title.length < 3) {
-      res.status(400).json({ error: 'Title is required.' });
+    if (title.length < 3 || subject.length < 2) {
+      res.status(400).json({ error: 'Title and subject are required.' });
       return;
     }
 
     let fileUrl = String(req.body?.fileUrl || '').trim();
     let videoUrl = String(req.body?.videoUrl || '').trim();
-    let fileSizeLabel = String(req.body?.fileSizeLabel || (category === 'lectures' ? '30 mins HD' : '1.5 MB PDF')).trim();
+    let thumbnailUrl = String(req.body?.thumbnailUrl || '').trim();
+    let fileSizeLabel = String(req.body?.fileSizeLabel || '').trim();
     const id = generateId('mat');
+
+    const uploadedThumbBase64 =
+      typeof req.body?.uploadedThumbnailBase64 === 'string' ? req.body.uploadedThumbnailBase64 : '';
+    if (uploadedThumbBase64) {
+      const imgMatch = uploadedThumbBase64.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/);
+      if (imgMatch) {
+        const ext = imgMatch[1] === 'jpeg' ? 'jpg' : imgMatch[1];
+        const buf = Buffer.from(imgMatch[2], 'base64');
+        const fname = `${id}_thumb.${ext}`;
+        const target = resolveSafeUploadPath(UPLOADS_DIR, fname);
+        if (target) {
+          fs.writeFileSync(target, buf);
+          thumbnailUrl = `/api/files/upload/${fname}`;
+        }
+      }
+    }
 
     // Optional base64 PDF/video file upload from admin
     const uploadedBase64 = typeof req.body?.uploadedFileBase64 === 'string' ? req.body.uploadedFileBase64 : '';
@@ -1333,6 +1435,7 @@ async function startServer() {
         if (target) {
           fs.writeFileSync(target, buf);
           videoUrl = `/api/files/upload/${fname}`;
+          fileSizeLabel = `${Math.max(0.1, Number((buf.length / (1024 * 1024)).toFixed(1)))} MB Video`;
         }
       }
     }
@@ -1345,29 +1448,33 @@ async function startServer() {
       res.status(400).json({ error: 'Invalid video URL.' });
       return;
     }
+    if (thumbnailUrl && !isValidHttpOrLocalUrl(thumbnailUrl)) {
+      res.status(400).json({ error: 'Invalid thumbnail URL.' });
+      return;
+    }
 
     if (category !== 'lectures' && !fileUrl) {
       fileUrl = `/api/files/pdf/${id}`;
+      if (!fileSizeLabel) fileSizeLabel = 'PDF';
     }
     if (category === 'lectures' && !videoUrl) {
       videoUrl = `internal-lesson://${id}`;
+      if (!fileSizeLabel) {
+        fileSizeLabel = durationSeconds > 0 ? `${Math.max(1, Math.round(durationSeconds / 60))} mins` : 'Lecture';
+      }
     }
-
-    const thumbnailUrl =
-      subject.toLowerCase().includes('math')
-        ? '/src/assets/images/lecture_math_thumb_1795701900151.jpg'
-        : '/src/assets/images/lecture_science_thumb_1795701900482.jpg';
 
     const nowIso = new Date().toISOString();
     db.prepare(`
       INSERT INTO study_materials (id, course_id, category, subject, title, description, teacher_name, file_url, video_url, thumbnail_url, duration_seconds, file_size_label, chapter_number, content_body, created_at)
-      VALUES (?, 'abhay_batch_10', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
+      courseId,
       category,
       subject,
       title,
-      description || `${subject} Class 10th study resource`,
+      description,
       teacherName,
       fileUrl,
       videoUrl,
@@ -1387,7 +1494,7 @@ async function startServer() {
         generateId('ntf'),
         category === 'lectures' ? 'new_lecture' : 'new_dpp',
         category === 'lectures' ? `New Lecture: ${title}` : `New DPP: ${title}`,
-        `${subject} — Uploaded by ${teacherName} for Class 10th ABHAY BATCH.`,
+        `${subject}${teacherName ? ` — ${teacherName}` : ''}`,
         category,
         nowIso
       );
@@ -1402,15 +1509,16 @@ async function startServer() {
   });
 
   app.post('/api/admin/tests', requireAdmin, (req, res) => {
+    const courseId = String(req.body?.courseId || '').trim().slice(0, 80);
     const title = String(req.body?.title || '').trim().slice(0, 140);
-    const subject = String(req.body?.subject || 'Mathematics').trim().slice(0, 60);
+    const subject = String(req.body?.subject || '').trim().slice(0, 60);
     const description = String(req.body?.description || '').trim().slice(0, 500);
     const durationMinutes = Math.max(5, Math.min(180, Number(req.body?.durationMinutes || 30)));
     const scheduledDate = String(req.body?.scheduledDate || new Date().toISOString().slice(0, 10));
     const questions = Array.isArray(req.body?.questions) ? req.body.questions : [];
 
-    if (title.length < 3 || questions.length === 0) {
-      res.status(400).json({ error: 'Test title and at least one question are required.' });
+    if (title.length < 3 || subject.length < 2 || questions.length === 0) {
+      res.status(400).json({ error: 'Test title, subject, and at least one question are required.' });
       return;
     }
 
@@ -1429,12 +1537,13 @@ async function startServer() {
 
     db.prepare(`
       INSERT INTO tests (id, course_id, title, subject, description, duration_minutes, total_marks, scheduled_date, questions_json, is_published, created_at)
-      VALUES (?, 'abhay_batch_10', ?, ?, ?, ?, ?, ?, ?, 1, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
     `).run(
       id,
+      courseId,
       title,
       subject,
-      description || `Class 10th ${subject} Assessment`,
+      description,
       durationMinutes,
       totalMarks,
       scheduledDate,
@@ -1448,7 +1557,7 @@ async function startServer() {
     `).run(
       generateId('ntf'),
       `New Test Published: ${title}`,
-      `${subject} (${totalMarks} Marks · ${durationMinutes} mins) is now live in Tests.`,
+      `${subject} (${totalMarks} Marks · ${durationMinutes} mins) is now available in Tests.`,
       id,
       nowIso
     );
@@ -1476,18 +1585,20 @@ async function startServer() {
   });
 
   app.post('/api/admin/live-classes', requireAdmin, (req, res) => {
+    const courseId = String(req.body?.courseId || '').trim().slice(0, 80);
     const title = String(req.body?.title || '').trim().slice(0, 140);
-    const subject = String(req.body?.subject || 'Science').trim().slice(0, 60);
+    const subject = String(req.body?.subject || '').trim().slice(0, 60);
     const teacherName = String(req.body?.teacherName || '').trim().slice(0, 80);
     const scheduledStart = String(req.body?.scheduledStart || '');
     const scheduledEnd = String(req.body?.scheduledEnd || '');
     const meetingUrl = String(req.body?.meetingUrl || '').trim();
     const recordingUrl = String(req.body?.recordingUrl || '').trim();
     const statusOverride = String(req.body?.statusOverride || 'auto');
-    const durationLabel = String(req.body?.durationLabel || '60 mins').trim();
+    const durationLabel = String(req.body?.durationLabel || '').trim();
+    const thumbnailUrl = String(req.body?.thumbnailUrl || '').trim();
 
-    if (title.length < 3 || !teacherName || !scheduledStart || !scheduledEnd) {
-      res.status(400).json({ error: 'Title, teacher name, start time, and end time are required.' });
+    if (title.length < 3 || !subject || !scheduledStart || !scheduledEnd) {
+      res.status(400).json({ error: 'Title, subject, start time, and end time are required.' });
       return;
     }
     if (meetingUrl && !isValidHttpOrLocalUrl(meetingUrl)) {
@@ -1498,16 +1609,20 @@ async function startServer() {
       res.status(400).json({ error: 'Invalid recording URL.' });
       return;
     }
+    if (thumbnailUrl && !isValidHttpOrLocalUrl(thumbnailUrl)) {
+      res.status(400).json({ error: 'Invalid thumbnail URL.' });
+      return;
+    }
 
     const id = generateId('live');
     const nowIso = new Date().toISOString();
-    const thumbnailUrl = '/src/assets/images/live_class_banner_1795701900781.jpg';
 
     db.prepare(`
       INSERT INTO live_classes (id, course_id, title, subject, teacher_name, thumbnail_url, scheduled_start, scheduled_end, status_override, meeting_url, recording_url, duration_label, created_at)
-      VALUES (?, 'abhay_batch_10', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
+      courseId,
       title,
       subject,
       teacherName,
@@ -1534,7 +1649,7 @@ async function startServer() {
       generateId('ntf'),
       effStatus === 'live' ? 'live_starting' : 'live_upcoming',
       effStatus === 'live' ? `Live Now: ${title}` : `Scheduled Live Class: ${title}`,
-      `${subject} by ${teacherName}. Tap to open Live Classes.`,
+      `${subject}${teacherName ? ` by ${teacherName}` : ''}. Tap to open Live Classes.`,
       id,
       nowIso
     );

@@ -1,30 +1,33 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, BookOpen, Download, FileText } from 'lucide-react';
-import { Course, StudyMaterial } from '../types';
+import { ArrowLeft, BookOpen, Download, FileText, Plus } from 'lucide-react';
+import { AdminTab, Course, StudyMaterial } from '../types';
 import { BrandMark } from './BrandMark';
 import { TestsView } from './TestsView';
 
 interface MyLibraryScreenProps {
   initialTab?: 0 | 1 | 2;
-  course: Course | null;
+  courses: Course[];
   ebooks: StudyMaterial[];
+  isAdmin?: boolean;
   onBack: () => void;
-  onViewCourse: () => void;
+  onViewCourse: (courseId: string) => void;
   onOpenEbook: (material: StudyMaterial) => void;
   onTestCompleted: () => void;
+  onAddContent?: (tab: AdminTab) => void;
 }
 
 export const MyLibraryScreen: React.FC<MyLibraryScreenProps> = ({
   initialTab = 0,
-  course,
+  courses,
   ebooks,
+  isAdmin = false,
   onBack,
   onViewCourse,
   onOpenEbook,
   onTestCompleted,
+  onAddContent,
 }) => {
   // Exact 3 tabs in exact order: 1. Courses, 2. Tests, 3. E-Books
-  // Courses (index 0) selected by default whenever My Library opens
   const [activeTab, setActiveTab] = useState<number>(initialTab);
   const pointerStartX = useRef<number | null>(null);
   const pointerStartY = useRef<number | null>(null);
@@ -75,16 +78,28 @@ export const MyLibraryScreen: React.FC<MyLibraryScreenProps> = ({
     <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-slate-50 pb-24 flex flex-col">
       {/* Top Bar */}
       <header className="sticky top-0 z-30 bg-[#0A192F] text-white border-b border-white/10">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center gap-3">
-          <button
-            type="button"
-            onClick={onBack}
-            aria-label="Go back"
-            className="min-h-[44px] min-w-[44px] -ml-2 flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
-          >
-            <ArrowLeft className="w-5 h-5" />
-          </button>
-          <h1 className="font-display text-lg font-bold tracking-tight truncate">My Library</h1>
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={onBack}
+              aria-label="Go back"
+              className="min-h-[44px] min-w-[44px] -ml-2 flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
+            >
+              <ArrowLeft className="w-5 h-5" />
+            </button>
+            <h1 className="font-display text-lg font-bold tracking-tight truncate">My Library</h1>
+          </div>
+          {isAdmin && onAddContent && (
+            <button
+              type="button"
+              onClick={() => onAddContent(activeTab === 0 ? 'course' : activeTab === 1 ? 'tests' : 'content')}
+              className="min-h-[36px] px-3 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold flex items-center gap-1.5 shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5 shrink-0" />
+              <span>Add Content</span>
+            </button>
+          )}
         </div>
 
         {/* Swipeable Tab Labels */}
@@ -123,41 +138,71 @@ export const MyLibraryScreen: React.FC<MyLibraryScreenProps> = ({
           {/* Slide 1: Courses */}
           <div className="w-full min-w-0 shrink-0 px-4 sm:px-6 py-5 sm:py-6">
             <div className="max-w-6xl mx-auto">
-              <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden max-w-2xl">
-                <div className="bg-[#0A192F] text-white p-4 sm:p-6 flex items-center gap-3.5 sm:gap-4">
-                  <BrandMark size="lg" />
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold text-amber-400">Enrolled Batch</div>
-                    <h2 className="font-display text-xl sm:text-2xl font-bold text-white mt-0.5 truncate">
-                      {course?.title || 'ABHAY BATCH'}
-                    </h2>
-                    <div className="text-xs sm:text-sm text-slate-300 mt-1 break-words">
-                      Class: {course?.class_name || '10th'} · Session: {course?.academic_session || '2026-27'}
-                    </div>
-                  </div>
-                </div>
-                <div className="p-4 sm:p-6 space-y-4">
-                  <p className="text-xs sm:text-sm text-slate-600 leading-relaxed break-words">
-                    {course?.description ||
-                      'Complete Class 10th curriculum featuring Lectures, Notes, DPPs, PYQs, Tests, Assignments, Important Questions, Revision Materials, Sample Papers & Syllabus.'}
+              {courses.length === 0 ? (
+                <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center max-w-xl mx-auto">
+                  <BookOpen className="w-9 h-9 text-slate-400 mx-auto" />
+                  <h2 className="font-display text-base sm:text-lg font-bold text-[#0A192F] mt-3">
+                    No courses available yet
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-1">
+                    Courses and batches added to the curriculum will appear here.
                   </p>
-                  <button
-                    type="button"
-                    onClick={onViewCourse}
-                    className="w-full sm:w-auto min-h-[48px] px-6 py-3 rounded-xl bg-[#0A192F] text-amber-400 font-semibold text-sm flex items-center justify-center gap-2 hover:bg-[#112240] transition"
-                  >
-                    <BookOpen className="w-4 h-4 shrink-0" />
-                    <span>View Course</span>
-                  </button>
+                  {isAdmin && onAddContent && (
+                    <button
+                      type="button"
+                      onClick={() => onAddContent('course')}
+                      className="mt-4 min-h-[42px] px-5 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>Add Course</span>
+                    </button>
+                  )}
                 </div>
-              </div>
+              ) : (
+                <div className="grid md:grid-cols-2 gap-4">
+                  {courses.map((c) => (
+                    <div key={c.id} className="min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden flex flex-col justify-between">
+                      <div className="bg-[#0A192F] text-white p-4 sm:p-5 flex items-center gap-3.5">
+                        <BrandMark size="md" />
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-amber-400">Course</div>
+                          <h2 className="font-display text-lg sm:text-xl font-bold text-white mt-0.5 truncate">
+                            {c.title}
+                          </h2>
+                          <div className="text-xs text-slate-300 mt-0.5 break-words">
+                            Class {c.class_name}
+                            {c.academic_session ? ` · Session ${c.academic_session}` : ''}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="p-4 sm:p-5 space-y-4">
+                        {c.description && (
+                          <p className="text-xs sm:text-sm text-slate-600 leading-relaxed break-words">{c.description}</p>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onViewCourse(c.id)}
+                          className="w-full min-h-[44px] px-5 py-2.5 rounded-xl bg-[#0A192F] text-amber-400 font-semibold text-sm flex items-center justify-center gap-2 hover:bg-[#112240] transition"
+                        >
+                          <BookOpen className="w-4 h-4 shrink-0" />
+                          <span>View Course</span>
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
 
-          {/* Slide 2: Tests (Connected directly to existing Tests feature) */}
+          {/* Slide 2: Tests */}
           <div className="w-full min-w-0 shrink-0 px-4 sm:px-6 py-5 sm:py-6">
             <div className="max-w-6xl mx-auto min-w-0">
-              <TestsView onTestCompleted={onTestCompleted} />
+              <TestsView
+                isAdmin={isAdmin}
+                onTestCompleted={onTestCompleted}
+                onAddTest={onAddContent ? () => onAddContent('tests') : undefined}
+              />
             </div>
           </div>
 
@@ -165,10 +210,22 @@ export const MyLibraryScreen: React.FC<MyLibraryScreenProps> = ({
           <div className="w-full min-w-0 shrink-0 px-4 sm:px-6 py-5 sm:py-6">
             <div className="max-w-6xl mx-auto">
               {ebooks.length === 0 ? (
-                <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center">
-                  <FileText className="w-8 h-8 text-slate-400 mx-auto" />
-                  <h3 className="font-display text-base font-bold text-[#0A192F] mt-2">No E-Books Available</h3>
-                  <p className="text-xs text-slate-500 mt-1">New Class 10th E-Books will appear here once uploaded.</p>
+                <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center max-w-xl mx-auto">
+                  <FileText className="w-9 h-9 text-slate-400 mx-auto" />
+                  <h3 className="font-display text-base sm:text-lg font-bold text-[#0A192F] mt-3">
+                    No e-books available yet
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-1">E-Books will appear here once uploaded.</p>
+                  {isAdmin && onAddContent && (
+                    <button
+                      type="button"
+                      onClick={() => onAddContent('content')}
+                      className="mt-4 min-h-[42px] px-5 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>Add E-Book</span>
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="grid md:grid-cols-2 gap-4">
@@ -183,10 +240,13 @@ export const MyLibraryScreen: React.FC<MyLibraryScreenProps> = ({
                         </div>
                         <div className="min-w-0 flex-1">
                           <div className="text-xs font-semibold text-amber-600 truncate">
-                            {book.subject} · {book.file_size_label}
+                            {book.subject}
+                            {book.file_size_label ? ` · ${book.file_size_label}` : ''}
                           </div>
                           <h3 className="font-display text-base font-bold text-[#0A192F] mt-0.5 break-words">{book.title}</h3>
-                          <p className="text-xs text-slate-600 mt-1 leading-relaxed break-words">{book.description}</p>
+                          {book.description && (
+                            <p className="text-xs text-slate-600 mt-1 leading-relaxed break-words">{book.description}</p>
+                          )}
                         </div>
                       </div>
 
