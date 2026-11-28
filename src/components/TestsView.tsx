@@ -142,26 +142,26 @@ export const TestsView: React.FC<TestsViewProps> = ({ initialTestId, onTestCompl
     return (
       <div className="space-y-5">
         <div className="bg-[#0A192F] text-white rounded-2xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
+          <div className="flex items-center gap-3 min-w-0 flex-1">
             <button
               type="button"
               onClick={() => {
                 setActiveTest(null);
                 setResult(null);
               }}
-              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl bg-white/10 hover:bg-white/20"
+              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl bg-white/10 hover:bg-white/20 shrink-0"
             >
               <ArrowLeft className="w-5 h-5" />
             </button>
-            <div className="min-w-0">
-              <div className="text-xs text-amber-400 font-semibold">{activeTest.subject}</div>
+            <div className="min-w-0 flex-1">
+              <div className="text-xs text-amber-400 font-semibold truncate">{activeTest.subject}</div>
               <h3 className="font-display text-base sm:text-lg font-bold truncate">{activeTest.title}</h3>
             </div>
           </div>
 
           {!result && (
-            <div className="flex items-center gap-2 bg-[#112240] border border-amber-400/40 px-3.5 py-2 rounded-xl font-mono text-sm font-bold text-amber-400 tabular-nums">
-              <Clock className="w-4 h-4" />
+            <div className="flex items-center gap-2 bg-[#112240] border border-amber-400/40 px-3.5 py-2 rounded-xl font-mono text-sm font-bold text-amber-400 tabular-nums shrink-0">
+              <Clock className="w-4 h-4 shrink-0" />
               <span>
                 {String(mins).padStart(2, '0')}:{String(secs).padStart(2, '0')}
               </span>
@@ -171,23 +171,23 @@ export const TestsView: React.FC<TestsViewProps> = ({ initialTestId, onTestCompl
 
         {result ? (
           <div className="space-y-5">
-            <div className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6">
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-6">
               <div className="text-xs font-semibold text-amber-600">Test Evaluation Complete</div>
-              <div className="mt-2 flex flex-wrap items-baseline gap-4">
-                <div className="font-display text-3xl font-bold text-[#0A192F] tabular-nums">
+              <div className="mt-2 flex flex-wrap items-baseline gap-3 sm:gap-4">
+                <div className="font-display text-2xl sm:text-3xl font-bold text-[#0A192F] tabular-nums">
                   {result.attempt.score} / {result.attempt.total_marks}
                 </div>
-                <div className="text-sm text-slate-600 tabular-nums">
+                <div className="text-xs sm:text-sm text-slate-600 tabular-nums">
                   Correct: {result.attempt.correct_count} · Wrong: {result.attempt.wrong_count}
                 </div>
               </div>
 
               {result.newCertificate && (
-                <div className="mt-4 rounded-xl bg-amber-50 border border-amber-200 p-4 flex items-center gap-3">
+                <div className="mt-4 rounded-xl bg-amber-50 border border-amber-200 p-3.5 sm:p-4 flex items-center gap-3">
                   <Award className="w-6 h-6 text-amber-600 shrink-0" />
-                  <div>
+                  <div className="min-w-0">
                     <div className="text-sm font-bold text-[#0A192F]">Merit Certificate Unlocked</div>
-                    <div className="text-xs text-slate-600">
+                    <div className="text-xs text-slate-600 break-words">
                       {result.newCertificate.title} ({result.newCertificate.certificate_code}) — View in Certificates.
                     </div>
                   </div>
@@ -199,7 +199,7 @@ export const TestsView: React.FC<TestsViewProps> = ({ initialTestId, onTestCompl
               {result.breakdown.map((item, idx) => (
                 <div key={item.questionId} className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-2.5">
                   <div className="flex items-start justify-between gap-2">
-                    <div className="text-sm font-semibold text-[#0A192F]">
+                    <div className="text-sm font-semibold text-[#0A192F] min-w-0 break-words">
                       Q{idx + 1}. {item.question}
                     </div>
                     {item.isCorrect ? (
@@ -219,7 +219,7 @@ export const TestsView: React.FC<TestsViewProps> = ({ initialTestId, onTestCompl
                       return (
                         <div
                           key={optIdx}
-                          className={`px-3 py-2 rounded-xl border ${
+                          className={`min-w-0 px-3 py-2 rounded-xl border break-words ${
                             isCorrectOpt
                               ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-semibold'
                               : isChosenOpt
@@ -233,7 +233,7 @@ export const TestsView: React.FC<TestsViewProps> = ({ initialTestId, onTestCompl
                     })}
                   </div>
                   {item.explanation && (
-                    <div className="text-xs text-slate-600 bg-slate-50 rounded-xl p-3 border border-slate-100">
+                    <div className="text-xs text-slate-600 bg-slate-50 rounded-xl p-3 border border-slate-100 break-words">
                       <span className="font-semibold text-[#0A192F]">Explanation:</span> {item.explanation}
                     </div>
                   )}
@@ -246,7 +246,7 @@ export const TestsView: React.FC<TestsViewProps> = ({ initialTestId, onTestCompl
             {activeTest.questions.map((q, idx) => (
               <div key={q.id} className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3">
                 <div className="flex items-start justify-between gap-3">
-                  <div className="text-sm font-semibold text-[#0A192F]">
+                  <div className="text-sm font-semibold text-[#0A192F] min-w-0 break-words">
                     Q{idx + 1}. {q.question}
                   </div>
                   <span className="text-xs text-slate-500 font-mono shrink-0 tabular-nums">{q.marks} Marks</span>
@@ -259,7 +259,7 @@ export const TestsView: React.FC<TestsViewProps> = ({ initialTestId, onTestCompl
                         key={optIdx}
                         type="button"
                         onClick={() => setAnswers((prev) => ({ ...prev, [q.id]: optIdx }))}
-                        className={`min-h-[44px] text-left px-3.5 py-2.5 rounded-xl border text-xs sm:text-sm font-medium transition ${
+                        className={`min-w-0 w-full min-h-[44px] text-left px-3.5 py-2.5 rounded-xl border text-xs sm:text-sm font-medium transition break-words ${
                           selected
                             ? 'bg-[#0A192F] text-white border-[#0A192F]'
                             : 'bg-slate-50 text-slate-800 border-slate-200 hover:border-[#0A192F]'
@@ -303,15 +303,15 @@ export const TestsView: React.FC<TestsViewProps> = ({ initialTestId, onTestCompl
       {tests.map((test) => (
         <div
           key={test.id}
-          className="bg-white rounded-2xl border border-slate-200 p-5 flex flex-col justify-between gap-4 hover:border-[#0A192F]/40 transition"
+          className="min-w-0 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 flex flex-col justify-between gap-4 hover:border-[#0A192F]/40 transition"
         >
-          <div>
-            <div className="text-xs text-amber-600 font-semibold">
+          <div className="min-w-0">
+            <div className="text-xs text-amber-600 font-semibold break-words">
               {test.subject} · {test.question_count} Questions · {test.total_marks} Marks
             </div>
-            <h4 className="font-display text-base font-bold text-[#0A192F] mt-1">{test.title}</h4>
-            <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">{test.description}</p>
-            <div className="mt-3 text-xs text-slate-500 tabular-nums">
+            <h4 className="font-display text-base font-bold text-[#0A192F] mt-1 break-words">{test.title}</h4>
+            <p className="text-xs text-slate-600 mt-1.5 leading-relaxed break-words">{test.description}</p>
+            <div className="mt-3 text-xs text-slate-500 tabular-nums break-words">
               Duration: {test.duration_minutes} mins · Scheduled: {test.scheduled_date}
               {test.latest_score !== null && (
                 <span className="text-emerald-700 font-semibold">
@@ -327,7 +327,7 @@ export const TestsView: React.FC<TestsViewProps> = ({ initialTestId, onTestCompl
             onClick={() => startTest(test.id)}
             className="w-full min-h-[44px] rounded-xl bg-[#0A192F] text-white text-xs font-semibold flex items-center justify-center gap-2 hover:bg-[#112240] transition"
           >
-            <Play className="w-4 h-4 text-amber-400" />
+            <Play className="w-4 h-4 text-amber-400 shrink-0" />
             <span>{test.attempt_count > 0 ? 'Re-Attempt Test' : 'Start Test'}</span>
           </button>
         </div>

@@ -170,54 +170,56 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess }) => {
   };
 
   return (
-    <div className="min-h-screen bg-[#0A192F] text-white flex flex-col lg:flex-row">
+    <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-[#0A192F] text-white flex flex-col lg:flex-row">
       {/* Left Hero Column */}
-      <div className="lg:w-5/12 bg-gradient-to-br from-[#061021] via-[#0A192F] to-[#112240] p-6 sm:p-10 lg:p-12 flex flex-col justify-between border-b lg:border-b-0 lg:border-r border-white/10">
-        <div>
-          <div className="flex items-center gap-3.5">
+      <div className="w-full lg:w-5/12 bg-gradient-to-br from-[#061021] via-[#0A192F] to-[#112240] p-5 sm:p-10 lg:p-12 flex flex-col justify-between border-b lg:border-b-0 lg:border-r border-white/10">
+        <div className="min-w-0">
+          <div className="flex items-center gap-3.5 min-w-0">
             <BrandMark size="md" />
-            <div>
-              <h1 className="font-display text-2xl font-bold tracking-tight text-white">ABHAY BATCH</h1>
+            <div className="min-w-0">
+              <h1 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-white truncate">
+                ABHAY BATCH
+              </h1>
               <p className="text-xs text-amber-400 font-medium">Class 10th Board Preparation</p>
             </div>
           </div>
 
-          <div className="mt-8 lg:mt-14 max-w-md">
-            <h2 className="font-display text-3xl sm:text-4xl font-bold leading-tight text-white [text-wrap:balance]">
+          <div className="mt-6 lg:mt-14 max-w-md">
+            <h2 className="font-display text-2xl sm:text-4xl font-bold leading-tight text-white [text-wrap:balance] break-words">
               Built for Class 10th Board Mastery.
             </h2>
-            <p className="mt-4 text-sm sm:text-base text-slate-300 leading-relaxed">
+            <p className="mt-3 sm:mt-4 text-xs sm:text-base text-slate-300 leading-relaxed break-words">
               Live interactive classes, structured video lectures, daily practice problems (DPPs), previous year papers,
               and timed Board tests — synced seamlessly to your student account.
             </p>
           </div>
         </div>
 
-        <div className="mt-8 pt-6 border-t border-white/10 grid grid-cols-3 gap-4 text-left">
-          <div>
-            <div className="font-display text-xl font-bold text-amber-400 tabular-nums">10th</div>
-            <div className="text-xs text-slate-400 mt-0.5">Board Focus</div>
+        <div className="mt-6 sm:mt-8 pt-5 sm:pt-6 border-t border-white/10 grid grid-cols-3 gap-2 sm:gap-4 text-left">
+          <div className="min-w-0">
+            <div className="font-display text-lg sm:text-xl font-bold text-amber-400 tabular-nums">10th</div>
+            <div className="text-[11px] sm:text-xs text-slate-400 mt-0.5 truncate">Board Focus</div>
           </div>
-          <div>
-            <div className="font-display text-xl font-bold text-white tabular-nums">10+</div>
-            <div className="text-xs text-slate-400 mt-0.5">Study Modules</div>
+          <div className="min-w-0">
+            <div className="font-display text-lg sm:text-xl font-bold text-white tabular-nums">10+</div>
+            <div className="text-[11px] sm:text-xs text-slate-400 mt-0.5 truncate">Study Modules</div>
           </div>
-          <div>
-            <div className="font-display text-xl font-bold text-amber-400 tabular-nums">Live</div>
-            <div className="text-xs text-slate-400 mt-0.5">&amp; Recorded</div>
+          <div className="min-w-0">
+            <div className="font-display text-lg sm:text-xl font-bold text-amber-400 tabular-nums">Live</div>
+            <div className="text-[11px] sm:text-xs text-slate-400 mt-0.5 truncate">&amp; Recorded</div>
           </div>
         </div>
       </div>
 
       {/* Right Auth Form Column */}
-      <div className="flex-1 bg-slate-50 text-slate-900 flex items-center justify-center p-5 sm:p-10">
-        <div className="w-full max-w-md bg-white rounded-2xl border border-slate-200 p-6 sm:p-8 shadow-sm">
+      <div className="flex-1 min-w-0 bg-slate-50 text-slate-900 flex items-center justify-center p-4 sm:p-10">
+        <div className="w-full max-w-md bg-white rounded-2xl border border-slate-200 p-4 sm:p-8 shadow-sm min-w-0">
           {/* Mode Tabs */}
-          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl mb-6">
+          <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-xl mb-5 sm:mb-6">
             <button
               type="button"
               onClick={() => switchTab('login')}
-              className={`flex-1 py-2.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+              className={`min-w-0 px-1.5 py-2 text-[11px] sm:text-xs font-semibold rounded-lg transition-colors text-center leading-tight ${
                 tab === 'login' ? 'bg-[#0A192F] text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
@@ -226,7 +228,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess }) => {
             <button
               type="button"
               onClick={() => switchTab('signup')}
-              className={`flex-1 py-2.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+              className={`min-w-0 px-1.5 py-2 text-[11px] sm:text-xs font-semibold rounded-lg transition-colors text-center leading-tight ${
                 tab === 'signup' ? 'bg-[#0A192F] text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
@@ -235,7 +237,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess }) => {
             <button
               type="button"
               onClick={() => switchTab('admin')}
-              className={`flex-1 py-2.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+              className={`min-w-0 px-1.5 py-2 text-[11px] sm:text-xs font-semibold rounded-lg transition-colors text-center leading-tight ${
                 tab === 'admin' ? 'bg-[#0A192F] text-amber-400 shadow-sm' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
@@ -244,23 +246,23 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess }) => {
           </div>
 
           {error && (
-            <div className="mb-4 rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-xs font-medium text-red-700">
+            <div className="mb-4 rounded-xl bg-red-50 border border-red-200 px-3.5 py-3 text-xs font-medium text-red-700 break-words">
               {error}
             </div>
           )}
           {infoMsg && (
-            <div className="mb-4 rounded-xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-xs font-medium text-emerald-800">
-              <div className="flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
-                <span>{infoMsg}</span>
+            <div className="mb-4 rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-3 text-xs font-medium text-emerald-800 break-words">
+              <div className="flex items-start gap-2">
+                <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 mt-0.5" />
+                <span className="min-w-0">{infoMsg}</span>
               </div>
               {previewOtp && (
-                <div className="mt-2 pt-2 border-t border-emerald-200 flex items-center justify-between">
+                <div className="mt-2 pt-2 border-t border-emerald-200 flex flex-wrap items-center justify-between gap-2">
                   <span className="text-emerald-700">Verification OTP Code:</span>
                   <button
                     type="button"
                     onClick={() => setOtp(previewOtp)}
-                    className="font-mono font-bold text-sm text-[#0A192F] bg-amber-300/60 px-2.5 py-1 rounded-md hover:bg-amber-300"
+                    className="font-mono font-bold text-xs sm:text-sm text-[#0A192F] bg-amber-300/60 px-2.5 py-1 rounded-md hover:bg-amber-300"
                   >
                     {previewOtp} (Tap to fill)
                   </button>
@@ -277,7 +279,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess }) => {
                 <p className="text-xs text-slate-500 mt-1">Sign in with your registered Class 10th mobile number.</p>
               </div>
 
-              <div className="flex items-center gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
                 <button
                   type="button"
                   onClick={() => {

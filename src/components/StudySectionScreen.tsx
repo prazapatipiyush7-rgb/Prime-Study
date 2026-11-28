@@ -49,31 +49,31 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 pb-24">
+    <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-slate-50 pb-24">
       <header className="sticky top-0 z-30 bg-[#0A192F] text-white border-b border-white/10">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center gap-3">
           <button
             type="button"
             onClick={onBack}
-            className="min-h-[44px] min-w-[44px] -ml-2 flex items-center justify-center rounded-xl hover:bg-white/10"
+            className="min-h-[44px] min-w-[44px] -ml-2 flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
           >
             <ArrowLeft className="w-5 h-5" />
           </button>
-          <div>
-            <h1 className="font-display text-lg font-bold">{title}</h1>
+          <div className="min-w-0">
+            <h1 className="font-display text-lg font-bold truncate">{title}</h1>
           </div>
         </div>
       </header>
 
       <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5 space-y-5">
         {subjects.length > 1 && (
-          <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
+          <div className="flex flex-wrap items-center gap-2">
             {subjects.map((subj) => (
               <button
                 key={subj}
                 type="button"
                 onClick={() => setSelectedSubject(subj)}
-                className={`min-h-[40px] px-4 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition ${
+                className={`min-h-[40px] px-3.5 sm:px-4 py-1.5 rounded-xl text-xs font-semibold transition ${
                   selectedSubject === subj
                     ? 'bg-[#0A192F] text-amber-400'
                     : 'bg-white border border-slate-200 text-slate-700 hover:border-[#0A192F]'
@@ -86,7 +86,7 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
         )}
 
         {visible.length === 0 ? (
-          <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center">
+          <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center">
             <FileText className="w-9 h-9 text-slate-400 mx-auto" />
             <h2 className="font-display text-base font-bold text-[#0A192F] mt-3">No {title} Available Yet</h2>
             <p className="text-xs text-slate-500 mt-1">Faculty uploads for Class 10th {title} will appear here.</p>
@@ -99,7 +99,7 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
               return (
                 <div
                   key={item.id}
-                  className="bg-white rounded-2xl border border-slate-200 overflow-hidden flex flex-col justify-between"
+                  className="min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden flex flex-col justify-between"
                 >
                   {isLecture && (
                     <div className="relative aspect-video bg-[#0A192F]">
@@ -109,21 +109,21 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
                         referrerPolicy="no-referrer"
                         className="w-full h-full object-cover"
                       />
-                      <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-transparent flex items-end justify-between p-3 text-white text-xs">
-                        <span className="font-semibold text-amber-400">{item.subject}</span>
-                        <span className="font-mono tabular-nums">{item.file_size_label}</span>
+                      <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-transparent flex items-end justify-between gap-2 p-3 text-white text-xs">
+                        <span className="font-semibold text-amber-400 truncate">{item.subject}</span>
+                        <span className="font-mono tabular-nums shrink-0">{item.file_size_label}</span>
                       </div>
                     </div>
                   )}
 
-                  <div className="p-4 sm:p-5 flex-1 flex flex-col justify-between gap-4">
-                    <div>
-                      <div className="text-xs font-semibold text-amber-600">
+                  <div className="p-4 sm:p-5 flex-1 flex flex-col justify-between gap-4 min-w-0">
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-amber-600 break-words">
                         {item.subject} · Chapter {item.chapter_number} · {item.file_size_label}
                       </div>
-                      <h3 className="font-display text-base font-bold text-[#0A192F] mt-1">{item.title}</h3>
-                      <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">{item.description}</p>
-                      <div className="text-[11px] text-slate-500 mt-2">Educator: {item.teacher_name}</div>
+                      <h3 className="font-display text-base font-bold text-[#0A192F] mt-1 break-words">{item.title}</h3>
+                      <p className="text-xs text-slate-600 mt-1.5 leading-relaxed break-words">{item.description}</p>
+                      <div className="text-[11px] text-slate-500 mt-2 truncate">Educator: {item.teacher_name}</div>
                     </div>
 
                     <div className="space-y-2">

@@ -170,12 +170,12 @@ export const VideoLecturePlayer: React.FC<VideoLecturePlayerProps> = ({
     .filter(Boolean);
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-0 sm:p-4 overflow-y-auto">
+    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-0 sm:p-4 overflow-y-auto overflow-x-hidden">
       <div className="w-full max-w-4xl bg-white sm:rounded-2xl overflow-hidden shadow-2xl border border-slate-200 flex flex-col max-h-screen sm:max-h-[92vh]">
         {/* Player Top Header */}
         <div className="bg-[#0A192F] text-white px-4 py-3 flex items-center justify-between gap-3">
-          <div className="min-w-0">
-            <div className="text-[11px] text-amber-400 font-semibold">
+          <div className="min-w-0 flex-1">
+            <div className="text-[11px] text-amber-400 font-semibold truncate">
               {lecture.subject} · Chapter {lecture.chapter_number} · {lecture.teacher_name}
             </div>
             <h3 className="font-display text-sm sm:text-base font-bold truncate">{lecture.title}</h3>
@@ -184,14 +184,14 @@ export const VideoLecturePlayer: React.FC<VideoLecturePlayerProps> = ({
             type="button"
             onClick={handleClose}
             aria-label="Close lecture player"
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-white/10 text-slate-200"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-white/10 text-slate-200 shrink-0"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
         {/* Video Viewport */}
-        <div ref={containerRef} className="relative bg-[#061021] aspect-video w-full flex flex-col justify-between">
+        <div ref={containerRef} className="relative bg-[#061021] w-full flex flex-col justify-between overflow-hidden">
           {!isInternalStream ? (
             <video
               ref={videoRef}
@@ -211,12 +211,12 @@ export const VideoLecturePlayer: React.FC<VideoLecturePlayerProps> = ({
                 saveProgress(duration, duration, true);
               }}
               onClick={togglePlay}
-              className="w-full h-full object-contain cursor-pointer"
+              className="w-full aspect-video object-contain cursor-pointer"
             />
           ) : (
             <div
               onClick={togglePlay}
-              className="relative w-full h-full cursor-pointer flex flex-col justify-between p-5 sm:p-8 bg-gradient-to-br from-[#061021] via-[#0A192F] to-[#112240]"
+              className="relative w-full min-h-[220px] sm:aspect-video cursor-pointer flex flex-col justify-between p-4 sm:p-8 bg-gradient-to-br from-[#061021] via-[#0A192F] to-[#112240]"
             >
               <img
                 src={lecture.thumbnail_url}
@@ -224,18 +224,18 @@ export const VideoLecturePlayer: React.FC<VideoLecturePlayerProps> = ({
                 referrerPolicy="no-referrer"
                 className="absolute inset-0 w-full h-full object-cover opacity-20 pointer-events-none"
               />
-              <div className="relative z-10 flex items-center justify-between text-xs text-slate-300">
-                <span className="font-semibold text-amber-400">ABHAY BATCH Smart Board</span>
-                <span className="tabular-nums">
+              <div className="relative z-10 flex items-center justify-between gap-2 text-xs text-slate-300">
+                <span className="font-semibold text-amber-400 truncate">ABHAY BATCH Smart Board</span>
+                <span className="tabular-nums shrink-0">
                   {startPos > 0 ? `Resumed at ${formatTime(startPos)}` : lecture.file_size_label}
                 </span>
               </div>
 
-              <div className="relative z-10 my-auto max-w-2xl">
-                <h4 className="font-display text-lg sm:text-2xl font-bold text-white leading-snug">
+              <div className="relative z-10 my-3 max-w-2xl min-w-0">
+                <h4 className="font-display text-base sm:text-2xl font-bold text-white leading-snug break-words">
                   {lecture.title}
                 </h4>
-                <div className="mt-3 space-y-1.5 bg-[#061021]/80 border border-white/10 rounded-xl p-3.5 text-xs sm:text-sm text-slate-200 font-mono">
+                <div className="mt-2.5 space-y-1 bg-[#061021]/80 border border-white/10 rounded-xl p-3 text-[11px] sm:text-sm text-slate-200 font-mono break-words">
                   {lessonNotes.slice(0, 4).map((line, i) => (
                     <div key={i}>{line}</div>
                   ))}
@@ -244,8 +244,8 @@ export const VideoLecturePlayer: React.FC<VideoLecturePlayerProps> = ({
 
               <div className="relative z-10 flex items-center justify-center">
                 {!playing && (
-                  <div className="w-14 h-14 rounded-full bg-amber-400 text-[#0A192F] flex items-center justify-center shadow-lg">
-                    <Play className="w-6 h-6 ml-0.5 fill-current" />
+                  <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-amber-400 text-[#0A192F] flex items-center justify-center shadow-lg">
+                    <Play className="w-5 h-5 sm:w-6 sm:h-6 ml-0.5 fill-current" />
                   </div>
                 )}
               </div>
@@ -264,7 +264,7 @@ export const VideoLecturePlayer: React.FC<VideoLecturePlayerProps> = ({
               className="w-full accent-amber-400 h-1.5 cursor-pointer"
             />
             <div className="flex items-center justify-between gap-2 flex-wrap">
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   onClick={togglePlay}
@@ -295,7 +295,7 @@ export const VideoLecturePlayer: React.FC<VideoLecturePlayerProps> = ({
                 </span>
               </div>
 
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1">
                 {[0.75, 1, 1.25, 1.5, 2].map((rate) => (
                   <button
                     key={rate}
@@ -324,23 +324,23 @@ export const VideoLecturePlayer: React.FC<VideoLecturePlayerProps> = ({
         </div>
 
         {/* Lecture Details & Related Study Materials */}
-        <div className="p-4 sm:p-6 overflow-y-auto space-y-5 bg-slate-50">
+        <div className="p-4 sm:p-6 overflow-y-auto overflow-x-hidden space-y-5 bg-slate-50">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white p-4 rounded-xl border border-slate-200">
-            <div>
-              <h4 className="font-display text-base font-bold text-[#0A192F]">{lecture.title}</h4>
-              <p className="text-xs sm:text-sm text-slate-600 mt-1 leading-relaxed">{lecture.description}</p>
+            <div className="min-w-0">
+              <h4 className="font-display text-base font-bold text-[#0A192F] break-words">{lecture.title}</h4>
+              <p className="text-xs sm:text-sm text-slate-600 mt-1 leading-relaxed break-words">{lecture.description}</p>
             </div>
             <button
               type="button"
               onClick={handleMarkCompleted}
               disabled={completed}
-              className={`min-h-[44px] px-4 py-2 rounded-xl text-xs font-semibold flex items-center gap-2 shrink-0 transition ${
+              className={`min-h-[44px] px-4 py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 shrink-0 transition ${
                 completed
                   ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                   : 'bg-[#0A192F] text-white hover:bg-[#112240]'
               }`}
             >
-              <CheckCircle2 className="w-4 h-4" />
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
               <span>{completed ? 'Lecture Completed' : 'Mark Completed'}</span>
             </button>
           </div>
@@ -360,14 +360,14 @@ export const VideoLecturePlayer: React.FC<VideoLecturePlayerProps> = ({
                     key={mat.id}
                     type="button"
                     onClick={() => onOpenMaterial(mat)}
-                    className="text-left bg-white p-3.5 rounded-xl border border-slate-200 hover:border-[#0A192F] transition flex items-center gap-3"
+                    className="min-w-0 w-full text-left bg-white p-3.5 rounded-xl border border-slate-200 hover:border-[#0A192F] transition flex items-center gap-3"
                   >
                     <div className="w-10 h-10 rounded-lg bg-[#0A192F]/5 text-[#0A192F] flex items-center justify-center shrink-0">
                       <FileText className="w-5 h-5" />
                     </div>
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                       <div className="text-xs font-semibold text-[#0A192F] truncate">{mat.title}</div>
-                      <div className="text-[11px] text-slate-500 mt-0.5">
+                      <div className="text-[11px] text-slate-500 mt-0.5 truncate">
                         {mat.category.toUpperCase()} · {mat.file_size_label}
                       </div>
                     </div>

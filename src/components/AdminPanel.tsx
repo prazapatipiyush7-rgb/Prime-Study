@@ -355,28 +355,30 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
   ];
 
   return (
-    <div className="min-h-screen bg-slate-50 pb-24">
+    <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-slate-50 pb-24">
       <header className="sticky top-0 z-30 bg-[#0A192F] text-white border-b border-white/10">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={onBack}
-              className="min-h-[44px] min-w-[44px] -ml-2 flex items-center justify-center rounded-xl hover:bg-white/10"
+              className="min-h-[44px] min-w-[44px] -ml-2 flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
             >
               <ArrowLeft className="w-5 h-5" />
             </button>
-            <div>
-              <h1 className="font-display text-base sm:text-lg font-bold text-amber-400">ABHAY BATCH Admin Panel</h1>
+            <div className="min-w-0">
+              <h1 className="font-display text-base sm:text-lg font-bold text-amber-400 truncate">
+                ABHAY BATCH Admin Panel
+              </h1>
             </div>
           </div>
-          <div className="text-xs text-slate-300 tabular-nums hidden sm:block">
+          <div className="text-xs text-slate-300 tabular-nums hidden sm:block shrink-0">
             {overview.students} Students · {overview.materials} Materials · {overview.tests} Tests
           </div>
         </div>
 
         {/* Admin Section Tabs */}
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 flex items-center gap-1 overflow-x-auto no-scrollbar border-t border-white/10 py-1.5">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 flex flex-wrap items-center gap-1.5 border-t border-white/10 py-2">
           {navTabs.map((t) => {
             const Icon = t.icon;
             const active = tab === t.id;
@@ -389,11 +391,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                   setError(null);
                   setFeedback(null);
                 }}
-                className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold flex items-center gap-2 whitespace-nowrap shrink-0 transition ${
+                className={`min-h-[38px] px-3 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition ${
                   active ? 'bg-amber-400 text-[#0A192F]' : 'text-slate-300 hover:bg-white/10'
                 }`}
               >
-                <Icon className="w-4 h-4" />
+                <Icon className="w-3.5 h-3.5 shrink-0" />
                 <span>{t.label}</span>
               </button>
             );
@@ -417,23 +419,23 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
         {tab === 'students' && (
           <div className="space-y-4">
             <form onSubmit={searchStudents} className="flex gap-2">
-              <div className="relative flex-1">
+              <div className="relative flex-1 min-w-0">
                 <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
                   value={searchQ}
                   onChange={(e) => setSearchQ(e.target.value)}
                   placeholder="Search by student name, mobile, or ID..."
-                  className="w-full h-11 pl-10 pr-4 rounded-xl bg-white border border-slate-200 text-sm"
+                  className="w-full min-w-0 h-11 pl-10 pr-3 rounded-xl bg-white border border-slate-200 text-sm"
                 />
               </div>
-              <button type="submit" className="px-5 rounded-xl bg-[#0A192F] text-white text-xs font-semibold">
+              <button type="submit" className="px-4 sm:px-5 rounded-xl bg-[#0A192F] text-white text-xs font-semibold shrink-0">
                 Search
               </button>
             </form>
 
             <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
-              <div className="px-5 py-3.5 border-b border-slate-100 font-display text-sm font-bold text-[#0A192F]">
+              <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 font-display text-sm font-bold text-[#0A192F]">
                 Registered Students ({students.length})
               </div>
               {students.length === 0 ? (
@@ -442,9 +444,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                 <div className="divide-y divide-slate-100">
                   {students.map((s) => (
                     <div key={s.id} className="p-4 flex flex-wrap items-center justify-between gap-3">
-                      <div>
-                        <div className="font-semibold text-sm text-[#0A192F]">{s.full_name}</div>
-                        <div className="text-xs text-slate-500 tabular-nums">
+                      <div className="min-w-0 flex-1">
+                        <div className="font-semibold text-sm text-[#0A192F] break-words">{s.full_name}</div>
+                        <div className="text-xs text-slate-500 tabular-nums break-all">
                           {s.student_code} · +91 {s.mobile} {s.email ? `· ${s.email}` : ''}
                         </div>
                         <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
@@ -454,7 +456,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                       <button
                         type="button"
                         onClick={() => toggleStudentStatus(s)}
-                        className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold border ${
+                        className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold border shrink-0 ${
                           s.is_active === 1
                             ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
                             : 'bg-red-50 border-red-200 text-red-700'
@@ -524,15 +526,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
         {/* 3. CONTENT MANAGEMENT */}
         {tab === 'content' && (
           <div className="grid lg:grid-cols-2 gap-6">
-            <form onSubmit={handleCreateMaterial} className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3.5">
+            <form onSubmit={handleCreateMaterial} className="min-w-0 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3.5">
               <h2 className="font-display text-base font-bold text-[#0A192F]">Upload Study Content</h2>
               <div className="grid sm:grid-cols-2 gap-3">
-                <div>
+                <div className="min-w-0">
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Category</label>
                   <select
                     value={matCategory}
                     onChange={(e) => setMatCategory(e.target.value as MaterialCategory)}
-                    className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm bg-white"
+                    className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 text-sm bg-white"
                   >
                     {CATEGORIES.map((c) => (
                       <option key={c.value} value={c.value}>
@@ -541,7 +543,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                     ))}
                   </select>
                 </div>
-                <div>
+                <div className="min-w-0">
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Subject</label>
                   <input
                     type="text"
@@ -549,7 +551,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                     value={matSubject}
                     onChange={(e) => setMatSubject(e.target.value)}
                     placeholder="Science / Mathematics"
-                    className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                    className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 text-sm"
                   />
                 </div>
               </div>
@@ -559,7 +561,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                 value={matTitle}
                 onChange={(e) => setMatTitle(e.target.value)}
                 placeholder="Resource Title"
-                className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
               />
               <div className="grid sm:grid-cols-2 gap-3">
                 <input
@@ -567,7 +569,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                   value={matTeacher}
                   onChange={(e) => setMatTeacher(e.target.value)}
                   placeholder="Educator Name"
-                  className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                  className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
                 />
                 <input
                   type="number"
@@ -576,7 +578,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                   value={matChapter}
                   onChange={(e) => setMatChapter(Number(e.target.value))}
                   placeholder="Chapter #"
-                  className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                  className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
                 />
               </div>
               <textarea
@@ -584,7 +586,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                 value={matDesc}
                 onChange={(e) => setMatDesc(e.target.value)}
                 placeholder="Description"
-                className="w-full p-3 rounded-xl border border-slate-200 text-sm"
+                className="w-full min-w-0 p-3 rounded-xl border border-slate-200 text-sm"
               />
               {matCategory === 'lectures' ? (
                 <input
@@ -592,7 +594,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                   value={matVideoUrl}
                   onChange={(e) => setMatVideoUrl(e.target.value)}
                   placeholder="Video URL (.mp4/.webm) or leave blank for Smart Board stream"
-                  className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                  className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
                 />
               ) : (
                 <input
@@ -600,10 +602,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                   value={matFileUrl}
                   onChange={(e) => setMatFileUrl(e.target.value)}
                   placeholder="PDF URL or leave blank to auto-generate PDF from text below"
-                  className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                  className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
                 />
               )}
-              <div>
+              <div className="min-w-0">
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Optional File Upload (PDF or MP4/WebM)
                 </label>
@@ -611,7 +613,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                   type="file"
                   accept="application/pdf,video/mp4,video/webm"
                   onChange={handleFileUpload}
-                  className="text-xs text-slate-600"
+                  className="w-full max-w-full text-xs text-slate-600 file:mr-2.5 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-[#0A192F] file:text-white file:text-xs file:font-semibold"
                 />
               </div>
               <textarea
@@ -619,26 +621,26 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                 value={matContentBody}
                 onChange={(e) => setMatContentBody(e.target.value)}
                 placeholder="Lesson points / PDF study text..."
-                className="w-full p-3 rounded-xl border border-slate-200 text-sm"
+                className="w-full min-w-0 p-3 rounded-xl border border-slate-200 text-sm"
               />
               <button
                 type="submit"
                 className="w-full h-11 rounded-xl bg-[#0A192F] text-amber-400 text-sm font-semibold flex items-center justify-center gap-2"
               >
-                <Plus className="w-4 h-4" />
+                <Plus className="w-4 h-4 shrink-0" />
                 <span>Publish Material</span>
               </button>
             </form>
 
-            <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[640px]">
-              <div className="px-5 py-3.5 border-b border-slate-100 font-display text-sm font-bold text-[#0A192F]">
+            <div className="min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[640px]">
+              <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 font-display text-sm font-bold text-[#0A192F]">
                 Existing Library Materials ({materials.length})
               </div>
               <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
                 {materials.map((m) => (
                   <div key={m.id} className="p-3.5 flex items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="text-[11px] font-semibold text-amber-600">
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[11px] font-semibold text-amber-600 truncate">
                         {m.category.toUpperCase()} · {m.subject}
                       </div>
                       <div className="text-xs font-semibold text-[#0A192F] truncate">{m.title}</div>
@@ -646,7 +648,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                     <button
                       type="button"
                       onClick={() => handleDeleteMaterial(m.id)}
-                      className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-red-600 hover:bg-red-50"
+                      className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-red-600 hover:bg-red-50 shrink-0"
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>
@@ -661,7 +663,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
         {tab === 'tests' && (
           <div className="space-y-6">
             <div className="grid lg:grid-cols-2 gap-6">
-              <form onSubmit={handleCreateTest} className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3.5">
+              <form onSubmit={handleCreateTest} className="min-w-0 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3.5">
                 <h2 className="font-display text-base font-bold text-[#0A192F]">Create New Test</h2>
                 <input
                   type="text"
@@ -669,15 +671,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                   value={testTitle}
                   onChange={(e) => setTestTitle(e.target.value)}
                   placeholder="Test Title"
-                  className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                  className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
                 />
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   <input
                     type="text"
                     value={testSubject}
                     onChange={(e) => setTestSubject(e.target.value)}
                     placeholder="Subject"
-                    className="h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                    className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 text-sm"
                   />
                   <input
                     type="number"
@@ -685,13 +687,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                     value={testDuration}
                     onChange={(e) => setTestDuration(Number(e.target.value))}
                     placeholder="Mins"
-                    className="h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                    className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 text-sm"
                   />
                   <input
                     type="date"
                     value={testDate}
                     onChange={(e) => setTestDate(e.target.value)}
-                    className="h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                    className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 text-sm"
                   />
                 </div>
 
@@ -704,43 +706,43 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                     value={qText}
                     onChange={(e) => setQText(e.target.value)}
                     placeholder="Question prompt"
-                    className="w-full h-10 px-3 rounded-lg border border-slate-200 text-xs bg-white"
+                    className="w-full min-w-0 h-10 px-3 rounded-lg border border-slate-200 text-xs bg-white"
                   />
-                  <div className="grid grid-cols-2 gap-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <input
                       type="text"
                       value={qOpt1}
                       onChange={(e) => setQOpt1(e.target.value)}
                       placeholder="Option A"
-                      className="h-9 px-3 rounded-lg border border-slate-200 text-xs bg-white"
+                      className="w-full min-w-0 h-9 px-3 rounded-lg border border-slate-200 text-xs bg-white"
                     />
                     <input
                       type="text"
                       value={qOpt2}
                       onChange={(e) => setQOpt2(e.target.value)}
                       placeholder="Option B"
-                      className="h-9 px-3 rounded-lg border border-slate-200 text-xs bg-white"
+                      className="w-full min-w-0 h-9 px-3 rounded-lg border border-slate-200 text-xs bg-white"
                     />
                     <input
                       type="text"
                       value={qOpt3}
                       onChange={(e) => setQOpt3(e.target.value)}
                       placeholder="Option C"
-                      className="h-9 px-3 rounded-lg border border-slate-200 text-xs bg-white"
+                      className="w-full min-w-0 h-9 px-3 rounded-lg border border-slate-200 text-xs bg-white"
                     />
                     <input
                       type="text"
                       value={qOpt4}
                       onChange={(e) => setQOpt4(e.target.value)}
                       placeholder="Option D"
-                      className="h-9 px-3 rounded-lg border border-slate-200 text-xs bg-white"
+                      className="w-full min-w-0 h-9 px-3 rounded-lg border border-slate-200 text-xs bg-white"
                     />
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <select
                       value={qCorrect}
                       onChange={(e) => setQCorrect(Number(e.target.value))}
-                      className="h-9 px-2 rounded-lg border border-slate-200 text-xs bg-white"
+                      className="min-w-0 flex-1 h-9 px-2 rounded-lg border border-slate-200 text-xs bg-white"
                     >
                       <option value={0}>Correct: Option A</option>
                       <option value={1}>Correct: Option B</option>
@@ -753,12 +755,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                       max={10}
                       value={qMarks}
                       onChange={(e) => setQMarks(Number(e.target.value))}
-                      className="w-20 h-9 px-2 rounded-lg border border-slate-200 text-xs bg-white"
+                      className="w-16 sm:w-20 h-9 px-2 rounded-lg border border-slate-200 text-xs bg-white shrink-0"
                     />
                     <button
                       type="button"
                       onClick={addDraftQuestion}
-                      className="px-3 h-9 rounded-lg bg-[#0A192F] text-white text-xs font-semibold"
+                      className="px-3 h-9 rounded-lg bg-[#0A192F] text-white text-xs font-semibold shrink-0"
                     >
                       Add Q
                     </button>
@@ -774,14 +776,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                 </button>
               </form>
 
-              <div className="space-y-4">
+              <div className="min-w-0 space-y-4">
                 <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2.5">
                   <h3 className="font-display text-sm font-bold text-[#0A192F]">Published Tests ({tests.length})</h3>
                   {tests.map((t) => (
-                    <div key={t.id} className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50">
-                      <div>
-                        <div className="text-xs font-semibold text-[#0A192F]">{t.title}</div>
-                        <div className="text-[11px] text-slate-500">
+                    <div key={t.id} className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-50">
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-semibold text-[#0A192F] truncate">{t.title}</div>
+                        <div className="text-[11px] text-slate-500 truncate">
                           {t.subject} · {t.total_marks} Marks
                         </div>
                       </div>
@@ -791,7 +793,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                           await apiRequest(`/api/admin/tests/${t.id}`, { method: 'DELETE' });
                           loadAll();
                         }}
-                        className="text-red-600 p-1.5"
+                        className="text-red-600 p-1.5 shrink-0"
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
@@ -806,12 +808,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                   ) : (
                     <div className="space-y-2 max-h-64 overflow-y-auto">
                       {testResults.map((r) => (
-                        <div key={r.id} className="p-2.5 rounded-xl bg-slate-50 flex items-center justify-between text-xs">
-                          <div>
-                            <div className="font-semibold text-[#0A192F]">{r.full_name}</div>
-                            <div className="text-slate-500">{r.test_title}</div>
+                        <div key={r.id} className="p-2.5 rounded-xl bg-slate-50 flex items-center justify-between gap-2 text-xs">
+                          <div className="min-w-0 flex-1">
+                            <div className="font-semibold text-[#0A192F] truncate">{r.full_name}</div>
+                            <div className="text-slate-500 truncate">{r.test_title}</div>
                           </div>
-                          <div className="font-mono font-bold text-[#0A192F] tabular-nums">
+                          <div className="font-mono font-bold text-[#0A192F] tabular-nums shrink-0">
                             {r.score}/{r.total_marks}
                           </div>
                         </div>
@@ -827,7 +829,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
         {/* 5. LIVE CLASS MANAGEMENT */}
         {tab === 'live' && (
           <div className="grid lg:grid-cols-2 gap-6">
-            <form onSubmit={handleCreateLiveClass} className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3.5">
+            <form onSubmit={handleCreateLiveClass} className="min-w-0 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3.5">
               <h2 className="font-display text-base font-bold text-[#0A192F]">Create / Schedule Live Class</h2>
               <input
                 type="text"
@@ -835,7 +837,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                 value={lcTitle}
                 onChange={(e) => setLcTitle(e.target.value)}
                 placeholder="Live Class Title"
-                className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
               />
               <div className="grid sm:grid-cols-2 gap-3">
                 <input
@@ -844,7 +846,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                   value={lcSubject}
                   onChange={(e) => setLcSubject(e.target.value)}
                   placeholder="Subject"
-                  className="h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                  className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
                 />
                 <input
                   type="text"
@@ -852,28 +854,28 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                   value={lcTeacher}
                   onChange={(e) => setLcTeacher(e.target.value)}
                   placeholder="Teacher Name"
-                  className="h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                  className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
                 />
               </div>
               <div className="grid sm:grid-cols-2 gap-3">
-                <div>
+                <div className="min-w-0">
                   <label className="block text-[11px] font-semibold text-slate-600 mb-1">Start Date &amp; Time</label>
                   <input
                     type="datetime-local"
                     required
                     value={lcStart}
                     onChange={(e) => setLcStart(e.target.value)}
-                    className="w-full h-11 px-3 rounded-xl border border-slate-200 text-xs"
+                    className="w-full min-w-0 max-w-full h-11 px-3 rounded-xl border border-slate-200 text-xs"
                   />
                 </div>
-                <div>
+                <div className="min-w-0">
                   <label className="block text-[11px] font-semibold text-slate-600 mb-1">End Date &amp; Time</label>
                   <input
                     type="datetime-local"
                     required
                     value={lcEnd}
                     onChange={(e) => setLcEnd(e.target.value)}
-                    className="w-full h-11 px-3 rounded-xl border border-slate-200 text-xs"
+                    className="w-full min-w-0 max-w-full h-11 px-3 rounded-xl border border-slate-200 text-xs"
                   />
                 </div>
               </div>
@@ -882,12 +884,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                 value={lcMeetingUrl}
                 onChange={(e) => setLcMeetingUrl(e.target.value)}
                 placeholder="Live Streaming / Meeting Link"
-                className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
               />
               <select
                 value={lcStatus}
                 onChange={(e) => setLcStatus(e.target.value as typeof lcStatus)}
-                className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm bg-white"
+                className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 text-sm bg-white"
               >
                 <option value="auto">Auto Status by Schedule</option>
                 <option value="live">Start Immediately (Live)</option>
@@ -899,18 +901,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
               </button>
             </form>
 
-            <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+            <div className="min-w-0 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3">
               <h3 className="font-display text-sm font-bold text-[#0A192F]">All Scheduled &amp; Live Classes</h3>
               <div className="space-y-3 max-h-[560px] overflow-y-auto">
                 {liveClasses.map((lc) => (
                   <div key={lc.id} className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
                     <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <div className="text-[11px] font-bold text-amber-600">
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[11px] font-bold text-amber-600 truncate">
                           {lc.effective_status.toUpperCase()} · {lc.subject}
                         </div>
-                        <div className="text-sm font-semibold text-[#0A192F]">{lc.title}</div>
-                        <div className="text-xs text-slate-500">{lc.teacher_name}</div>
+                        <div className="text-sm font-semibold text-[#0A192F] break-words">{lc.title}</div>
+                        <div className="text-xs text-slate-500 truncate">{lc.teacher_name}</div>
                       </div>
                       <button
                         type="button"
@@ -918,7 +920,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                           await apiRequest(`/api/admin/live-classes/${lc.id}`, { method: 'DELETE' });
                           loadAll();
                         }}
-                        className="text-red-600 p-1"
+                        className="text-red-600 p-1 shrink-0"
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
@@ -948,20 +950,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ course, onBack, onDataCh
                       </button>
                     </div>
 
-                    <div className="flex gap-2">
+                    <div className="flex flex-wrap sm:flex-nowrap gap-2">
                       <input
                         type="text"
                         value={recordingInput[lc.id] ?? lc.recording_url}
                         onChange={(e) => setRecordingInput((p) => ({ ...p, [lc.id]: e.target.value }))}
                         placeholder="Add Recording URL..."
-                        className="flex-1 h-9 px-3 rounded-lg border border-slate-200 text-xs bg-white"
+                        className="flex-1 min-w-0 h-9 px-3 rounded-lg border border-slate-200 text-xs bg-white"
                       />
                       <button
                         type="button"
                         onClick={() =>
                           updateLiveClassStatus(lc.id, lc.status_override, recordingInput[lc.id] ?? lc.recording_url)
                         }
-                        className="px-3 h-9 rounded-lg bg-amber-400 text-[#0A192F] text-xs font-bold"
+                        className="px-3 h-9 rounded-lg bg-amber-400 text-[#0A192F] text-xs font-bold shrink-0"
                       >
                         Save Rec
                       </button>

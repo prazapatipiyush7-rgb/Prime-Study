@@ -20,9 +20,9 @@ export const BottomNav: React.FC<BottomNavProps> = ({ activeTab, onSelect }) => 
   return (
     <nav
       aria-label="Primary Bottom Navigation"
-      className="fixed bottom-0 left-0 right-0 z-40 bg-[#0A192F]/95 backdrop-blur-md border-t border-white/10 pb-safe"
+      className="fixed bottom-0 left-0 right-0 w-full max-w-[100vw] z-40 bg-[#0A192F]/95 backdrop-blur-md border-t border-white/10 pb-safe overflow-hidden"
     >
-      <div className="max-w-5xl mx-auto grid grid-cols-4 h-16">
+      <div className="max-w-5xl mx-auto grid grid-cols-4 h-16 w-full">
         {items.map((item) => {
           const Icon = item.icon;
           const isActive = activeTab === item.id;
@@ -31,13 +31,15 @@ export const BottomNav: React.FC<BottomNavProps> = ({ activeTab, onSelect }) => 
               key={item.id}
               type="button"
               onClick={() => onSelect(item.id)}
-              className={`min-h-[44px] flex flex-col items-center justify-center gap-1 transition-colors relative whitespace-nowrap shrink-0 ${
+              className={`min-h-[44px] min-w-0 px-1 flex flex-col items-center justify-center gap-1 transition-colors relative ${
                 isActive ? 'text-amber-400' : 'text-slate-400 hover:text-white'
               }`}
             >
               {isActive && <span className="absolute top-0 w-10 h-0.5 bg-amber-400 rounded-full" />}
-              <Icon className="w-5 h-5" />
-              <span className="text-[11px] font-semibold tracking-tight">{item.label}</span>
+              <Icon className="w-5 h-5 shrink-0" />
+              <span className="text-[10px] sm:text-[11px] font-semibold tracking-tight truncate max-w-full">
+                {item.label}
+              </span>
             </button>
           );
         })}

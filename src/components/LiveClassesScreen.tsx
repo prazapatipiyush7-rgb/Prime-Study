@@ -122,14 +122,16 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
   const tabs = ['Live', 'Upcoming', 'Completed'];
 
   return (
-    <div className="min-h-screen bg-slate-50 pb-24 flex flex-col">
+    <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-slate-50 pb-24 flex flex-col">
       <header className="sticky top-0 z-30 bg-[#0A192F] text-white border-b border-white/10">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <Radio className="w-5 h-5 text-amber-400" />
-            <h1 className="font-display text-lg font-bold">Live Classes</h1>
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <Radio className="w-5 h-5 text-amber-400 shrink-0" />
+            <h1 className="font-display text-base sm:text-lg font-bold truncate">Live Classes</h1>
           </div>
-          <span className="text-xs text-slate-300 font-medium">ABHAY BATCH · Class 10th</span>
+          <span className="text-[11px] sm:text-xs text-slate-300 font-medium truncate max-w-[48%] text-right">
+            ABHAY BATCH · Class 10th
+          </span>
         </div>
 
         {/* Exact 3 Swipeable Slide Tabs: Live, Upcoming, Completed */}
@@ -141,7 +143,7 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
                 key={label}
                 type="button"
                 onClick={() => setActiveTab(idx)}
-                className={`relative min-h-[44px] py-3 text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap ${
+                className={`relative min-h-[44px] min-w-0 py-3 px-1 text-xs sm:text-sm font-semibold transition-colors truncate ${
                   isActive ? 'text-amber-400' : 'text-slate-300 hover:text-white'
                 }`}
               >
@@ -155,21 +157,21 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
 
       {/* Horizontally Swipeable Viewport */}
       <div
-        className="flex-1 overflow-hidden select-none sm:select-auto"
+        className="flex-1 w-full max-w-full min-w-0 overflow-hidden select-none sm:select-auto"
         onTouchStart={handleTouchStart}
         onTouchEnd={handleTouchEnd}
         onPointerDown={handlePointerDown}
         onPointerUp={handlePointerUp}
       >
         <div
-          className="flex transition-transform duration-300 ease-out h-full"
+          className="flex w-full transition-transform duration-300 ease-out h-full"
           style={{ transform: `translateX(-${activeTab * 100}%)` }}
         >
           {/* Slide 1: Live */}
-          <div className="w-full shrink-0 px-4 sm:px-6 py-6">
+          <div className="w-full min-w-0 shrink-0 px-4 sm:px-6 py-5 sm:py-6">
             <div className="max-w-6xl mx-auto">
               {liveList.length === 0 ? (
-                <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center">
+                <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center">
                   <Radio className="w-9 h-9 text-slate-400 mx-auto" />
                   <h2 className="font-display text-lg font-bold text-[#0A192F] mt-3">No Live Classes Right Now</h2>
                   <p className="text-xs text-slate-500 mt-1">
@@ -181,7 +183,7 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
                   {liveList.map((lc) => (
                     <div
                       key={lc.id}
-                      className="bg-white rounded-2xl border border-slate-200 overflow-hidden flex flex-col"
+                      className="min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden flex flex-col"
                     >
                       <div className="relative aspect-video bg-[#0A192F]">
                         <img
@@ -195,20 +197,20 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
                             <span className="w-2 h-2 rounded-full bg-white animate-pulse" />
                             <span>LIVE NOW</span>
                           </div>
-                          <div className="text-xs text-amber-400 font-semibold">{lc.subject}</div>
+                          <div className="text-xs text-amber-400 font-semibold truncate">{lc.subject}</div>
                         </div>
                       </div>
-                      <div className="p-5 flex-1 flex flex-col justify-between gap-4">
-                        <div>
-                          <h3 className="font-display text-base font-bold text-[#0A192F]">{lc.title}</h3>
-                          <p className="text-xs text-slate-600 mt-1">Educator: {lc.teacher_name}</p>
+                      <div className="p-4 sm:p-5 flex-1 flex flex-col justify-between gap-4 min-w-0">
+                        <div className="min-w-0">
+                          <h3 className="font-display text-base font-bold text-[#0A192F] break-words">{lc.title}</h3>
+                          <p className="text-xs text-slate-600 mt-1 truncate">Educator: {lc.teacher_name}</p>
                         </div>
                         <button
                           type="button"
                           onClick={() => handleJoinLive(lc)}
                           className="w-full min-h-[46px] rounded-xl bg-amber-400 text-[#0A192F] font-bold text-sm flex items-center justify-center gap-2 hover:bg-amber-300 transition"
                         >
-                          <Video className="w-4 h-4" />
+                          <Video className="w-4 h-4 shrink-0" />
                           <span>Join Live Class</span>
                         </button>
                       </div>
@@ -220,10 +222,10 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
           </div>
 
           {/* Slide 2: Upcoming */}
-          <div className="w-full shrink-0 px-4 sm:px-6 py-6">
+          <div className="w-full min-w-0 shrink-0 px-4 sm:px-6 py-5 sm:py-6">
             <div className="max-w-6xl mx-auto">
               {upcomingList.length === 0 ? (
-                <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center">
+                <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center">
                   <Calendar className="w-9 h-9 text-slate-400 mx-auto" />
                   <h2 className="font-display text-lg font-bold text-[#0A192F] mt-3">No Upcoming Live Classes</h2>
                   <p className="text-xs text-slate-500 mt-1">Check back soon for new scheduled Class 10th sessions.</p>
@@ -235,23 +237,23 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
                     return (
                       <div
                         key={lc.id}
-                        className="bg-white rounded-2xl border border-slate-200 p-5 flex flex-col justify-between gap-4"
+                        className="min-w-0 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 flex flex-col justify-between gap-4"
                       >
-                        <div>
-                          <div className="flex items-center justify-between gap-2 text-xs">
-                            <span className="font-semibold text-amber-600">{lc.subject}</span>
-                            <span className="font-mono font-semibold text-[#0A192F] tabular-nums">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <span className="font-semibold text-amber-600 truncate">{lc.subject}</span>
+                            <span className="font-mono font-semibold text-[#0A192F] tabular-nums shrink-0">
                               Starts in {formatCountdown(lc.scheduled_start, nowMs)}
                             </span>
                           </div>
-                          <h3 className="font-display text-base font-bold text-[#0A192F] mt-1.5">{lc.title}</h3>
-                          <p className="text-xs text-slate-600 mt-1">Educator: {lc.teacher_name}</p>
+                          <h3 className="font-display text-base font-bold text-[#0A192F] mt-1.5 break-words">{lc.title}</h3>
+                          <p className="text-xs text-slate-600 mt-1 truncate">Educator: {lc.teacher_name}</p>
                           <div className="mt-3 flex flex-wrap items-center gap-3 text-xs text-slate-500 tabular-nums">
                             <span className="inline-flex items-center gap-1">
-                              <Calendar className="w-3.5 h-3.5" /> {startDt.toLocaleDateString()}
+                              <Calendar className="w-3.5 h-3.5 shrink-0" /> {startDt.toLocaleDateString()}
                             </span>
                             <span className="inline-flex items-center gap-1">
-                              <Clock className="w-3.5 h-3.5" />{' '}
+                              <Clock className="w-3.5 h-3.5 shrink-0" />{' '}
                               {startDt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                             </span>
                           </div>
@@ -266,7 +268,7 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
                               : 'bg-[#0A192F] text-white hover:bg-[#112240]'
                           }`}
                         >
-                          {lc.has_reminder ? <BellRing className="w-4 h-4" /> : <Bell className="w-4 h-4 text-amber-400" />}
+                          {lc.has_reminder ? <BellRing className="w-4 h-4 shrink-0" /> : <Bell className="w-4 h-4 text-amber-400 shrink-0" />}
                           <span>{lc.has_reminder ? 'Reminder Set' : 'Set Reminder'}</span>
                         </button>
                       </div>
@@ -278,10 +280,10 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
           </div>
 
           {/* Slide 3: Completed */}
-          <div className="w-full shrink-0 px-4 sm:px-6 py-6">
+          <div className="w-full min-w-0 shrink-0 px-4 sm:px-6 py-5 sm:py-6">
             <div className="max-w-6xl mx-auto">
               {completedList.length === 0 ? (
-                <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center">
+                <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center">
                   <Video className="w-9 h-9 text-slate-400 mx-auto" />
                   <h2 className="font-display text-lg font-bold text-[#0A192F] mt-3">No Completed Classes Yet</h2>
                 </div>
@@ -293,14 +295,14 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
                     return (
                       <div
                         key={lc.id}
-                        className="bg-white rounded-2xl border border-slate-200 p-5 flex flex-col justify-between gap-4"
+                        className="min-w-0 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 flex flex-col justify-between gap-4"
                       >
-                        <div>
-                          <div className="text-xs font-semibold text-amber-600">
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-amber-600 truncate">
                             {lc.subject} · {lc.duration_label}
                           </div>
-                          <h3 className="font-display text-base font-bold text-[#0A192F] mt-1">{lc.title}</h3>
-                          <p className="text-xs text-slate-600 mt-1">Educator: {lc.teacher_name}</p>
+                          <h3 className="font-display text-base font-bold text-[#0A192F] mt-1 break-words">{lc.title}</h3>
+                          <p className="text-xs text-slate-600 mt-1 truncate">Educator: {lc.teacher_name}</p>
                           <div className="text-xs text-slate-500 mt-2 tabular-nums">
                             Completed on {endDt.toLocaleDateString()}
                           </div>
@@ -312,7 +314,7 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
                             onClick={() => handleWatchRecording(lc)}
                             className="w-full min-h-[44px] rounded-xl bg-[#0A192F] text-white text-xs font-semibold flex items-center justify-center gap-2 hover:bg-[#112240] transition"
                           >
-                            <Play className="w-4 h-4 text-amber-400" />
+                            <Play className="w-4 h-4 text-amber-400 shrink-0" />
                             <span>Watch Recording</span>
                           </button>
                         ) : (

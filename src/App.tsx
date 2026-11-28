@@ -197,7 +197,7 @@ export default function App() {
   const ebooks = materials.filter((m) => m.category === 'ebooks');
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900">
+    <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-slate-50 text-slate-900">
       {!isOnline && (
         <div className="fixed top-14 left-4 right-4 z-50 max-w-md mx-auto rounded-xl bg-amber-500 text-[#0A192F] px-3.5 py-2 text-xs font-bold shadow-lg text-center">
           Offline Mode — Downloaded materials remain accessible in My Downloads.
@@ -259,17 +259,17 @@ export default function App() {
       )}
 
       {screen.name === 'tests' && (
-        <div className="min-h-screen bg-slate-50 pb-24">
+        <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-slate-50 pb-24">
           <header className="sticky top-0 z-30 bg-[#0A192F] text-white border-b border-white/10">
             <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center gap-3">
               <button
                 type="button"
                 onClick={() => setScreen({ name: 'course_dashboard' })}
-                className="min-h-[44px] min-w-[44px] -ml-2 flex items-center justify-center rounded-xl hover:bg-white/10"
+                className="min-h-[44px] min-w-[44px] -ml-2 flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
               >
                 <ArrowLeft className="w-5 h-5" />
               </button>
-              <h1 className="font-display text-lg font-bold">Tests</h1>
+              <h1 className="font-display text-lg font-bold truncate">Tests</h1>
             </div>
           </header>
           <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5">

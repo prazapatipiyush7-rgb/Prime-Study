@@ -29,17 +29,17 @@ interface DrawerSubpageProps {
 }
 
 const PageFrame: React.FC<DrawerSubpageProps> = ({ title, onBack, children }) => (
-  <div className="min-h-screen bg-slate-50 pb-24">
+  <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-slate-50 pb-24">
     <header className="sticky top-0 z-30 bg-[#0A192F] text-white border-b border-white/10">
       <div className="max-w-4xl mx-auto px-4 sm:px-6 h-14 flex items-center gap-3">
         <button
           type="button"
           onClick={onBack}
-          className="min-h-[44px] min-w-[44px] -ml-2 flex items-center justify-center rounded-xl hover:bg-white/10"
+          className="min-h-[44px] min-w-[44px] -ml-2 flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
         >
           <ArrowLeft className="w-5 h-5" />
         </button>
-        <h1 className="font-display text-lg font-bold">{title}</h1>
+        <h1 className="font-display text-lg font-bold truncate">{title}</h1>
       </div>
     </header>
     <main className="max-w-4xl mx-auto px-4 sm:px-6 pt-5">{children}</main>
@@ -88,10 +88,10 @@ export const DownloadsPage: React.FC<{
           {downloads.map((d) => (
             <div
               key={d.id}
-              className="bg-white rounded-2xl border border-slate-200 p-4 flex items-center justify-between gap-3"
+              className="bg-white rounded-2xl border border-slate-200 p-4 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3"
             >
               <button type="button" onClick={() => onOpenPdf(d)} className="text-left min-w-0 flex-1">
-                <div className="text-xs font-semibold text-amber-600">
+                <div className="text-xs font-semibold text-amber-600 truncate">
                   {d.subject} · {d.file_size_label}
                 </div>
                 <div className="font-semibold text-sm text-[#0A192F] truncate mt-0.5">{d.title}</div>
@@ -145,16 +145,16 @@ export const PurchaseHistoryPage: React.FC<{ onBack: () => void }> = ({ onBack }
       ) : (
         <div className="space-y-3">
           {purchases.map((p) => (
-            <div key={p.id} className="bg-white rounded-2xl border border-slate-200 p-5 flex items-center justify-between gap-4">
-              <div className="flex items-center gap-3.5">
+            <div key={p.id} className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 sm:gap-4">
+              <div className="flex items-center gap-3.5 min-w-0 flex-1">
                 <div className="w-11 h-11 rounded-xl bg-[#0A192F] text-amber-400 flex items-center justify-center shrink-0">
                   <Receipt className="w-5 h-5" />
                 </div>
-                <div>
-                  <div className="font-display text-base font-bold text-[#0A192F]">
+                <div className="min-w-0">
+                  <div className="font-display text-base font-bold text-[#0A192F] break-words">
                     {p.course_title || 'ABHAY BATCH'} (Class {p.class_name || '10th'})
                   </div>
-                  <div className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                  <div className="text-xs text-slate-500 mt-0.5 tabular-nums break-words">
                     Order: {p.order_code} · Session {p.academic_session} · {new Date(p.purchased_at).toLocaleDateString()}
                   </div>
                 </div>
@@ -200,15 +200,15 @@ export const CertificatesPage: React.FC<{ onBack: () => void }> = ({ onBack }) =
           {certs.map((c) => (
             <div
               key={c.id}
-              className="bg-gradient-to-br from-[#0A192F] to-[#112240] text-white rounded-2xl p-6 border border-amber-400/40 space-y-3"
+              className="min-w-0 bg-gradient-to-br from-[#0A192F] to-[#112240] text-white rounded-2xl p-5 sm:p-6 border border-amber-400/40 space-y-3"
             >
-              <div className="flex items-center justify-between">
-                <Award className="w-7 h-7 text-amber-400" />
-                <span className="font-mono text-xs text-amber-400">{c.certificate_code}</span>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <Award className="w-7 h-7 text-amber-400 shrink-0" />
+                <span className="font-mono text-xs text-amber-400 break-all">{c.certificate_code}</span>
               </div>
-              <div>
+              <div className="min-w-0">
                 <div className="text-xs text-slate-300">ABHAY BATCH · Class 10th</div>
-                <h3 className="font-display text-lg font-bold text-white mt-0.5">{c.title}</h3>
+                <h3 className="font-display text-lg font-bold text-white mt-0.5 break-words">{c.title}</h3>
               </div>
               <div className="text-xs text-slate-400 tabular-nums">
                 Issued on {new Date(c.issued_at).toLocaleDateString()}
@@ -231,20 +231,20 @@ export const StudyMaterialsHubPage: React.FC<{
     <PageFrame title="Study Materials" onBack={onBack}>
       <div className="grid md:grid-cols-2 gap-4">
         {docs.map((m) => (
-          <div key={m.id} className="bg-white rounded-2xl border border-slate-200 p-4 flex flex-col justify-between gap-3">
-            <div>
-              <div className="text-xs font-semibold text-amber-600">
+          <div key={m.id} className="min-w-0 bg-white rounded-2xl border border-slate-200 p-4 flex flex-col justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-amber-600 truncate">
                 {m.category.replace(/_/g, ' ').toUpperCase()} · {m.subject}
               </div>
-              <h3 className="font-display text-sm font-bold text-[#0A192F] mt-1">{m.title}</h3>
-              <p className="text-xs text-slate-600 mt-1">{m.description}</p>
+              <h3 className="font-display text-sm font-bold text-[#0A192F] mt-1 break-words">{m.title}</h3>
+              <p className="text-xs text-slate-600 mt-1 break-words">{m.description}</p>
             </div>
             <button
               type="button"
               onClick={() => onOpenPdf(m)}
               className="w-full min-h-[40px] rounded-xl bg-[#0A192F] text-white text-xs font-semibold flex items-center justify-center gap-2"
             >
-              <FileText className="w-4 h-4 text-amber-400" />
+              <FileText className="w-4 h-4 text-amber-400 shrink-0" />
               <span>View / Download PDF</span>
             </button>
           </div>
@@ -344,27 +344,27 @@ export const HelpSupportPage: React.FC<{ onBack: () => void }> = ({ onBack }) =>
 
 export const ContactUsPage: React.FC<{ onBack: () => void }> = ({ onBack }) => (
   <PageFrame title="Contact Us" onBack={onBack}>
-    <div className="bg-white rounded-2xl border border-slate-200 p-6 space-y-5">
+    <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-6 space-y-5">
       <div className="flex items-center gap-3.5">
         <BrandMark size="md" />
-        <div>
-          <h2 className="font-display text-lg font-bold text-[#0A192F]">ABHAY BATCH Academic Desk</h2>
+        <div className="min-w-0">
+          <h2 className="font-display text-lg font-bold text-[#0A192F] break-words">ABHAY BATCH Academic Desk</h2>
           <p className="text-xs text-slate-500">Class 10th Student Support &amp; Mentorship</p>
         </div>
       </div>
       <div className="grid sm:grid-cols-2 gap-4 text-sm">
-        <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 flex items-center gap-3">
-          <Phone className="w-5 h-5 text-[#0A192F]" />
-          <div>
+        <div className="min-w-0 p-4 rounded-xl bg-slate-50 border border-slate-200 flex items-center gap-3">
+          <Phone className="w-5 h-5 text-[#0A192F] shrink-0" />
+          <div className="min-w-0">
             <div className="text-xs text-slate-500">Helpline Hours (9 AM – 8 PM IST)</div>
-            <div className="font-semibold text-[#0A192F] tabular-nums">+91 1800-103-1010</div>
+            <div className="font-semibold text-[#0A192F] tabular-nums break-all">+91 1800-103-1010</div>
           </div>
         </div>
-        <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 flex items-center gap-3">
-          <Mail className="w-5 h-5 text-[#0A192F]" />
-          <div>
+        <div className="min-w-0 p-4 rounded-xl bg-slate-50 border border-slate-200 flex items-center gap-3">
+          <Mail className="w-5 h-5 text-[#0A192F] shrink-0" />
+          <div className="min-w-0">
             <div className="text-xs text-slate-500">Academic Support Email</div>
-            <div className="font-semibold text-[#0A192F]">support@abhaybatch.edu</div>
+            <div className="font-semibold text-[#0A192F] break-all">support@abhaybatch.edu</div>
           </div>
         </div>
       </div>
@@ -464,34 +464,34 @@ export const SettingsPage: React.FC<{
     <PageFrame title="Settings" onBack={onBack}>
       <div className="space-y-4">
         {/* Branded Download App Section */}
-        <section aria-labelledby="download-app-heading" className="bg-[#0A192F] text-white rounded-2xl border border-[#1B3358] p-5 sm:p-6 space-y-4">
+        <section aria-labelledby="download-app-heading" className="bg-[#0A192F] text-white rounded-2xl border border-[#1B3358] p-4 sm:p-6 space-y-4">
           <div className="flex items-start gap-3.5">
             <BrandMark size="md" />
-            <div>
+            <div className="min-w-0">
               <div className="text-[11px] font-semibold text-amber-400 tracking-wide">ABHAY BATCH · Class 10th</div>
               <h2 id="download-app-heading" className="font-display text-lg font-bold text-white">
                 Download App
               </h2>
-              <p className="text-xs text-slate-300 mt-1 leading-relaxed">
+              <p className="text-xs text-slate-300 mt-1 leading-relaxed break-words">
                 Download the Android APK builder package for ABHAY BATCH or install the app directly on your mobile device.
               </p>
             </div>
           </div>
 
           {zipError && (
-            <div className="rounded-xl bg-red-500/20 border border-red-400/40 px-3.5 py-2.5 text-xs text-red-200">
+            <div className="rounded-xl bg-red-500/20 border border-red-400/40 px-3.5 py-2.5 text-xs text-red-200 break-words">
               {zipError}
             </div>
           )}
 
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2.5">
             <button
               type="button"
               disabled={downloadingZip}
               onClick={handleDownloadApkPackage}
-              className="min-h-[46px] px-5 rounded-xl bg-amber-400 text-[#0A192F] text-xs sm:text-sm font-extrabold flex items-center gap-2.5 shadow-md hover:bg-amber-300 active:scale-[0.98] transition disabled:opacity-50"
+              className="min-h-[46px] px-4 sm:px-5 rounded-xl bg-amber-400 text-[#0A192F] text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2.5 shadow-md hover:bg-amber-300 active:scale-[0.98] transition disabled:opacity-50"
             >
-              <Download className="w-4 h-4 stroke-[2.5]" />
+              <Download className="w-4 h-4 stroke-[2.5] shrink-0" />
               <span>{downloadingZip ? 'Preparing Download...' : 'Download ABHAY BATCH APK'}</span>
             </button>
 
@@ -499,9 +499,9 @@ export const SettingsPage: React.FC<{
               <button
                 type="button"
                 onClick={handleInstallClick}
-                className="min-h-[46px] px-4 rounded-xl bg-[#112240] border border-white/15 text-white text-xs sm:text-sm font-semibold flex items-center gap-2 hover:bg-[#1B3358] transition"
+                className="min-h-[46px] px-4 rounded-xl bg-[#112240] border border-white/15 text-white text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 hover:bg-[#1B3358] transition"
               >
-                <Smartphone className="w-4 h-4 text-amber-400" />
+                <Smartphone className="w-4 h-4 text-amber-400 shrink-0" />
                 <span>Install App on Phone</span>
               </button>
             )}
@@ -522,10 +522,10 @@ export const SettingsPage: React.FC<{
 
           {showApkGuide && (
             <div className="rounded-xl bg-[#112240] border border-amber-400/30 p-4 text-xs text-slate-200 space-y-2.5">
-              <div className="font-semibold text-amber-400">
+              <div className="font-semibold text-amber-400 break-words">
                 Downloaded abhay-batch-android-apk-builder.zip — How to get your .apk:
               </div>
-              <p className="leading-relaxed">
+              <p className="leading-relaxed break-words">
                 This web server cannot compile native Gradle binaries directly. For a 1-minute signed{' '}
                 <span className="font-mono text-white">.apk</span> without Android Studio, open PWABuilder with your
                 app URL, or upload the downloaded ZIP to GitHub and run the included{' '}
@@ -554,10 +554,10 @@ export const SettingsPage: React.FC<{
         </section>
 
         {/* Notifications Permission */}
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <Bell className="w-5 h-5 text-[#0A192F]" />
-            <div>
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <Bell className="w-5 h-5 text-[#0A192F] shrink-0" />
+            <div className="min-w-0">
               <div className="font-semibold text-sm text-[#0A192F]">Live Class &amp; Batch Notifications</div>
               <div className="text-xs text-slate-500">
                 Status: {notifPerm === 'granted' ? 'Enabled' : notifPerm === 'denied' ? 'Blocked in browser' : 'Not enabled'}
@@ -567,7 +567,7 @@ export const SettingsPage: React.FC<{
           <button
             type="button"
             onClick={handleEnableNotifications}
-            className="min-h-[40px] px-4 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold shrink-0"
+            className="min-h-[40px] px-4 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold shrink-0 self-start sm:self-auto"
           >
             {notifPerm === 'granted' ? 'Enabled' : 'Enable Alerts'}
           </button>
@@ -575,18 +575,20 @@ export const SettingsPage: React.FC<{
 
         {/* Admin Panel Entry */}
         {user.role === 'admin' && (
-          <div className="bg-[#0A192F] text-white rounded-2xl p-5 flex items-center justify-between gap-4">
-            <div className="flex items-center gap-3">
-              <ShieldCheck className="w-5 h-5 text-amber-400" />
-              <div>
+          <div className="bg-[#0A192F] text-white rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4">
+            <div className="flex items-center gap-3 min-w-0">
+              <ShieldCheck className="w-5 h-5 text-amber-400 shrink-0" />
+              <div className="min-w-0">
                 <div className="font-semibold text-sm">ABHAY BATCH Admin Panel</div>
-                <div className="text-xs text-slate-300">Manage students, lectures, PDFs, tests, live classes &amp; alerts</div>
+                <div className="text-xs text-slate-300 break-words">
+                  Manage students, lectures, PDFs, tests, live classes &amp; alerts
+                </div>
               </div>
             </div>
             <button
               type="button"
               onClick={onOpenAdmin}
-              className="min-h-[40px] px-4 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold"
+              className="min-h-[40px] px-4 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold shrink-0 self-start sm:self-auto"
             >
               Open Admin
             </button>

@@ -89,29 +89,29 @@ export const EditProfileScreen: React.FC<EditProfileScreenProps> = ({ user, onBa
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 pb-24">
+    <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-slate-50 pb-24">
       <header className="sticky top-0 z-30 bg-[#0A192F] text-white border-b border-white/10">
         <div className="max-w-3xl mx-auto px-4 sm:px-6 h-14 flex items-center gap-3">
           <button
             type="button"
             onClick={onBack}
-            className="min-h-[44px] min-w-[44px] -ml-2 flex items-center justify-center rounded-xl hover:bg-white/10"
+            className="min-h-[44px] min-w-[44px] -ml-2 flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
           >
             <ArrowLeft className="w-5 h-5" />
           </button>
-          <h1 className="font-display text-lg font-bold">Edit Profile</h1>
+          <h1 className="font-display text-lg font-bold truncate">Edit Profile</h1>
         </div>
       </header>
 
       <main className="max-w-3xl mx-auto px-4 sm:px-6 pt-6">
-        <form onSubmit={handleSave} className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-7 space-y-5">
+        <form onSubmit={handleSave} className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-7 space-y-5">
           {error && (
-            <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-xs font-medium text-red-700">
+            <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-xs font-medium text-red-700 break-words">
               {error}
             </div>
           )}
           {info && (
-            <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-xs font-medium text-emerald-800 space-y-2">
+            <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-xs font-medium text-emerald-800 space-y-2 break-words">
               <div className="flex items-center gap-2">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                 <span>{info}</span>
@@ -129,11 +129,11 @@ export const EditProfileScreen: React.FC<EditProfileScreenProps> = ({ user, onBa
           )}
 
           {/* Avatar Picker */}
-          <div className="flex items-center gap-4">
+          <div className="flex flex-wrap sm:flex-nowrap items-center gap-3.5 sm:gap-4">
             <StudentAvatar fullName={fullName || user.fullName} avatarUrl={avatarUrl} size="lg" />
-            <div>
+            <div className="min-w-0">
               <label className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 rounded-xl bg-[#0A192F] text-white text-xs font-semibold cursor-pointer hover:bg-[#112240]">
-                <Camera className="w-4 h-4 text-amber-400" />
+                <Camera className="w-4 h-4 text-amber-400 shrink-0" />
                 <span>Change Profile Picture</span>
                 <input type="file" accept="image/png,image/jpeg,image/webp" onChange={handleFileChange} className="hidden" />
               </label>
