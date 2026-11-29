@@ -110,18 +110,18 @@ async function startServer() {
   app.use('/api', verifyCsrfIfCookieAuth);
 
   // ==================== AUTH ROUTES ====================
-  async function callTwoFactorApi(endpointPath: string): Promise<{ ok: boolean; status: string; details: string }> {
-    const apiKey = process.env.TWO_FACTOR_API_KEY?.trim();
-    if (!apiKey) {
-      throw new Error('SMS OTP service is not configured. Please set TWO_FACTOR_API_KEY in server secrets.');
-    }
-    const url = `https://2factor.in/API/V1/${encodeURIComponent(apiKey)}${endpointPath}`;
+  async function callSupabaseOtpEdge(payload: Record<string, string>): Promise<{ ok: boolean; status: string; details: string }> {
+    const edgeUrl =
+      process.env.SUPABASE_OTP_FUNCTION_URL?.trim() ||
+      process.env.VITE_SUPABASE_OTP_FUNCTION_URL?.trim() ||
+      'https://hpcjpczhqjsmyjuexzq.supabase.co/functions/v1/bright-endpoint';
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 12000);
     try {
-      const response = await fetch(url, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
+      const response = await fetch(edgeUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
         signal: controller.signal,
       });
       const rawText = await response.text();
@@ -129,7 +129,11 @@ async function startServer() {
       try {
         parsed = JSON.parse(rawText);
       } catch {
-        // ignore non-JSON parse failure
+        return {
+          ok: false,
+          status: 'Error',
+          details: `OTP service returned an invalid response (HTTP ${response.status}). Check your Supabase Edge Function URL.`,
+        };
       }
       const status = typeof parsed.Status === 'string' ? parsed.Status : '';
       const details = typeof parsed.Details === 'string' ? parsed.Details.trim() : '';
@@ -160,7 +164,7 @@ async function startServer() {
       res.status(409).json({ error: 'This mobile number is already registered. Please log in.' });
       return;
     }
-    if ((purpose === 'login' || purpose === 'reset') && !existingUser) {
+    if (purpose === 'reset' && !existingUser) {
       res.status(404).json({ error: 'No student account found with this mobile number.' });
       return;
     }
@@ -169,23 +173,19 @@ async function startServer() {
       return;
     }
 
-    if (!process.env.TWO_FACTOR_API_KEY?.trim()) {
-      res.status(503).json({
-        error: 'SMS OTP service is not configured. Please add TWO_FACTOR_API_KEY in Settings -> Secrets.',
-      });
-      return;
-    }
-
     try {
-      const twoFactorRes = await callTwoFactorApi(`/SMS/+91${mobile}/AUTOGEN`);
-      if (!twoFactorRes.ok || !twoFactorRes.details) {
+      const edgeRes = await callSupabaseOtpEdge({
+        action: 'send',
+        phone: mobile,
+      });
+      if (!edgeRes.ok || !edgeRes.details) {
         res.status(502).json({
-          error: twoFactorRes.details || 'Failed to send SMS OTP via 2Factor. Please try again.',
+          error: edgeRes.details || 'Failed to send OTP via SMS.',
         });
         return;
       }
 
-      const sessionId = twoFactorRes.details;
+      const sessionId = edgeRes.details;
       const expiresAt = Date.now() + 10 * 60 * 1000;
       const nowIso = new Date().toISOString();
 
@@ -198,12 +198,12 @@ async function startServer() {
       res.json({
         success: true,
         sessionId,
-        message: `OTP sent via SMS to +91 ${mobile}. Valid for 10 minutes.`,
+        message: 'OTP sent via SMS',
       });
     } catch (err) {
       const msg = err instanceof Error && err.name === 'AbortError'
-        ? 'SMS gateway timed out. Please try again.'
-        : 'Unable to reach SMS OTP service. Please try again.';
+        ? 'OTP gateway timed out. Please try again.'
+        : 'Unable to reach OTP service. Please try again.';
       res.status(502).json({ error: msg });
     }
   });
@@ -244,22 +244,17 @@ async function startServer() {
       }
     }
 
-    if (!process.env.TWO_FACTOR_API_KEY?.trim()) {
-      return { ok: false, error: 'SMS OTP service is not configured.' };
-    }
-
     try {
-      const verifyRes = await callTwoFactorApi(
-        `/SMS/VERIFY/${encodeURIComponent(row.code_hash)}/${encodeURIComponent(code)}`
-      );
+      const verifyRes = await callSupabaseOtpEdge({
+        action: 'verify',
+        sessionId: row.code_hash,
+        otp: code,
+      });
       if (!verifyRes.ok) {
         db.prepare('UPDATE otp_codes SET attempts = attempts + 1 WHERE id = ?').run(row.id);
         return {
           ok: false,
-          error:
-            verifyRes.details === 'OTP Mismatch'
-              ? 'Incorrect OTP code.'
-              : verifyRes.details || 'Invalid or expired OTP.',
+          error: verifyRes.details || 'Invalid or expired OTP.',
         };
       }
       db.prepare('UPDATE otp_codes SET used = 1 WHERE id = ?').run(row.id);
@@ -355,18 +350,9 @@ async function startServer() {
       res.status(400).json({ error: 'Please enter a valid 10-digit mobile number.' });
       return;
     }
-    const user = db.prepare('SELECT * FROM users WHERE mobile = ?').get(mobile) as
+    let user = db.prepare('SELECT * FROM users WHERE mobile = ?').get(mobile) as
       | (AuthenticatedRequest['authUser'] & { password_hash: string })
       | undefined;
-
-    if (!user) {
-      res.status(401).json({ error: 'No account found for this mobile number.' });
-      return;
-    }
-    if (user.is_active !== 1) {
-      res.status(403).json({ error: 'Your account has been suspended by an administrator.' });
-      return;
-    }
 
     if (mode === 'otp') {
       const otpCheck = await verifyAndConsumeOtp(mobile, 'login', otp, sessionId);
@@ -374,7 +360,44 @@ async function startServer() {
         res.status(401).json({ error: otpCheck.error });
         return;
       }
+      if (!user) {
+        const userId = generateId('stu');
+        const studentCode = nextStudentCode();
+        const nowIso = new Date().toISOString();
+        const fullName = `Student ${mobile.slice(-4)}`;
+        const passwordHash = hashPassword(crypto.randomBytes(16).toString('hex'));
+
+        db.prepare(`
+          INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, created_at, updated_at)
+          VALUES (?, ?, ?, ?, '', ?, 'student', '', '10th', 'ABHAY BATCH', 1, ?, ?)
+        `).run(userId, studentCode, fullName, mobile, passwordHash, nowIso, nowIso);
+
+        const firstCourse = db.prepare('SELECT id FROM courses WHERE is_active = 1 ORDER BY created_at ASC LIMIT 1').get() as
+          | { id: string }
+          | undefined;
+        if (firstCourse) {
+          db.prepare(`
+            INSERT INTO purchases (id, user_id, course_id, order_code, amount_inr, status, purchased_at)
+            VALUES (?, ?, ?, ?, 0, 'Active', ?)
+          `).run(generateId('pur'), userId, firstCourse.id, `ORD-${studentCode}`, nowIso);
+        }
+
+        user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as AuthenticatedRequest['authUser'] & {
+          password_hash: string;
+        };
+      } else if (user.is_active !== 1) {
+        res.status(403).json({ error: 'Your account has been suspended by an administrator.' });
+        return;
+      }
     } else {
+      if (!user) {
+        res.status(401).json({ error: 'No account found for this mobile number.' });
+        return;
+      }
+      if (user.is_active !== 1) {
+        res.status(403).json({ error: 'Your account has been suspended by an administrator.' });
+        return;
+      }
       if (!password || !verifyPassword(password, user.password_hash)) {
         res.status(401).json({ error: 'Invalid mobile number or password.' });
         return;

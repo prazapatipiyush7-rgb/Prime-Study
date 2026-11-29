@@ -13,6 +13,7 @@ import {
   User,
 } from '../types';
 import { deleteLocalVideo, saveLocalVideoDataUrl } from './idbVideoStore';
+import { sendOtpViaSupabase, verifyOtpViaSupabase } from './supabaseOtp';
 
 const DB_KEY = 'abhay_batch_native_db_v1';
 
@@ -307,11 +308,62 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
   }
 
   if (pathname === '/api/auth/request-otp' && method === 'POST') {
-    throw new Error('Live SMS OTP requires internet connectivity to the ABHAY BATCH server.');
+    const mobile = normalizeMobile(String(body.mobile || ''));
+    const purpose = String(body.purpose || 'login');
+    if (!/^\d{10}$/.test(mobile)) {
+      throw new Error('Enter a valid 10-digit mobile number.');
+    }
+    if (purpose === 'signup' && db.users.some((u) => u.mobile === mobile)) {
+      throw new Error('This mobile number is already registered. Please sign in.');
+    }
+    if (purpose === 'reset' && !db.users.some((u) => u.mobile === mobile)) {
+      throw new Error('No account found with this mobile number.');
+    }
+    if (purpose === 'change_mobile' && db.users.some((u) => u.mobile === mobile)) {
+      throw new Error('This mobile number is already linked to another account.');
+    }
+
+    const { sessionId } = await sendOtpViaSupabase(mobile);
+    db.otps = db.otps.filter((o) => !(o.mobile === mobile && o.purpose === purpose));
+    db.otps.push({ mobile, purpose, code: sessionId, expiresAt: Date.now() + 10 * 60 * 1000 });
+    saveDb(db);
+
+    return {
+      success: true,
+      sessionId,
+      message: 'OTP sent via SMS',
+    } as T;
   }
 
-  const verifyAndConsumeOtp = (_mobile: string, _purpose: string, _code: string) => {
-    throw new Error('Live SMS OTP verification requires internet connectivity to the ABHAY BATCH server.');
+  const verifyAndConsumeOtp = async (
+    mobile: string,
+    purpose: string,
+    code: string,
+    clientSessionId?: string
+  ) => {
+    const trimmedCode = String(code || '').trim();
+    if (!/^\d{4,6}$/.test(trimmedCode)) {
+      throw new Error('Please enter the numeric OTP sent via SMS.');
+    }
+    const idx = db.otps.findIndex(
+      (o) => o.mobile === mobile && o.purpose === purpose && o.expiresAt > Date.now()
+    );
+    const storedSession = idx !== -1 ? db.otps[idx].code : '';
+    const submittedSession = typeof clientSessionId === 'string' ? clientSessionId.trim() : '';
+    if (storedSession && submittedSession && storedSession !== submittedSession) {
+      throw new Error('OTP session expired or mismatched. Please request a new OTP.');
+    }
+    const activeSessionId = submittedSession || storedSession;
+    if (!activeSessionId) {
+      throw new Error('No active OTP session found. Please request a new OTP.');
+    }
+
+    await verifyOtpViaSupabase(activeSessionId, trimmedCode);
+
+    if (idx !== -1) {
+      db.otps.splice(idx, 1);
+      saveDb(db);
+    }
   };
 
   if (pathname === '/api/auth/signup' && method === 'POST') {
@@ -320,13 +372,14 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     const email = String(body.email || '').trim();
     const password = String(body.password || '');
     const otp = String(body.otp || '').trim();
+    const sessionId = typeof body.sessionId === 'string' ? body.sessionId : '';
 
     if (fullName.length < 2) throw new Error('Enter your full name.');
     if (!/^\d{10}$/.test(mobile)) throw new Error('Enter a valid 10-digit mobile number.');
     if (password.length < 6) throw new Error('Password must be at least 6 characters.');
     if (db.users.some((u) => u.mobile === mobile)) throw new Error('Mobile number already registered.');
 
-    verifyAndConsumeOtp(mobile, 'signup', otp);
+    await verifyAndConsumeOtp(mobile, 'signup', otp, sessionId);
 
     const newUser: StoredUser = {
       id: genId('usr'),
@@ -367,13 +420,50 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
   if (pathname === '/api/auth/login' && method === 'POST') {
     const mobile = normalizeMobile(String(body.mobile || ''));
     const mode = String(body.mode || 'password');
-    const user = db.users.find((u) => u.mobile === mobile);
-    if (!user) throw new Error('No account found with this mobile number.');
-    if (!user.isActive) throw new Error('Account is inactive.');
+    let user = db.users.find((u) => u.mobile === mobile);
 
     if (mode === 'otp') {
-      verifyAndConsumeOtp(mobile, 'login', String(body.otp || ''));
+      const sessionId = typeof body.sessionId === 'string' ? body.sessionId : '';
+      await verifyAndConsumeOtp(mobile, 'login', String(body.otp || ''), sessionId);
+
+      if (!user) {
+        user = {
+          id: genId('usr'),
+          studentCode: `ABH-10-${String(db.users.length + 1).padStart(4, '0')}`,
+          fullName: `Student ${mobile.slice(-4)}`,
+          mobile,
+          email: '',
+          password: '',
+          role: 'student',
+          avatarUrl: '',
+          className: '10th',
+          batchName: 'ABHAY BATCH',
+          isActive: true,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        db.users.push(user);
+        const firstCourse = db.courses[0];
+        if (firstCourse) {
+          db.purchases.push({
+            id: genId('pur'),
+            user_id: user.id,
+            course_id: firstCourse.id,
+            course_title: firstCourse.title,
+            class_name: firstCourse.class_name,
+            academic_session: firstCourse.academic_session,
+            order_code: `ORD-${user.studentCode}`,
+            amount_inr: 0,
+            status: 'Active',
+            purchased_at: nowIso,
+          });
+        }
+      } else if (!user.isActive) {
+        throw new Error('Account is inactive.');
+      }
     } else {
+      if (!user) throw new Error('No account found with this mobile number.');
+      if (!user.isActive) throw new Error('Account is inactive.');
       if (user.password !== String(body.password || '')) {
         throw new Error('Incorrect password.');
       }
@@ -386,11 +476,12 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
   if (pathname === '/api/auth/reset-password' && method === 'POST') {
     const mobile = normalizeMobile(String(body.mobile || ''));
     const otp = String(body.otp || '').trim();
+    const sessionId = typeof body.sessionId === 'string' ? body.sessionId : '';
     const newPassword = String(body.newPassword || '');
     if (newPassword.length < 6) throw new Error('Password must be at least 6 characters.');
     const user = db.users.find((u) => u.mobile === mobile);
     if (!user) throw new Error('Account not found.');
-    verifyAndConsumeOtp(mobile, 'reset', otp);
+    await verifyAndConsumeOtp(mobile, 'reset', otp, sessionId);
     user.password = newPassword;
     user.updatedAt = nowIso;
     saveDb(db);
@@ -471,7 +562,8 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       if (db.users.some((u) => u.mobile === nextMob && u.id !== user.id)) {
         throw new Error('Mobile number already in use.');
       }
-      verifyAndConsumeOtp(nextMob, 'change_mobile', String(body.otp || ''));
+      const sessionId = typeof body.sessionId === 'string' ? body.sessionId : '';
+      await verifyAndConsumeOtp(nextMob, 'change_mobile', String(body.otp || ''), sessionId);
       user.mobile = nextMob;
     }
     user.fullName = fullName;
