@@ -1,22 +1,66 @@
 export interface SupabaseOtpResponse {
   Status?: string;
   Details?: string;
+  message?: string;
+  error?: string;
+  msg?: string;
+  code?: string;
 }
 
-export const SUPABASE_OTP_EDGE_URL =
-  (typeof import.meta !== 'undefined' &&
+const DEFAULT_SUPABASE_OTP_EDGE_URL =
+  'https://hpcjpczhqjsmygjuexzq.supabase.co/functions/v1/hyper-function';
+
+export const SUPABASE_OTP_EDGE_URL = (() => {
+  const raw =
+    typeof import.meta !== 'undefined' &&
     import.meta.env &&
-    typeof import.meta.env.VITE_SUPABASE_OTP_FUNCTION_URL === 'string' &&
-    import.meta.env.VITE_SUPABASE_OTP_FUNCTION_URL.trim()) ||
-  'https://hpcjpczhqjsmyjuexzq.supabase.co/functions/v1/bright-endpoint';
+    typeof import.meta.env.VITE_SUPABASE_OTP_FUNCTION_URL === 'string'
+      ? import.meta.env.VITE_SUPABASE_OTP_FUNCTION_URL.trim().replace(/^["']|["']$/g, '')
+      : '';
+  if (raw) {
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol === 'https:' && parsed.pathname.includes('/functions/v1/')) {
+        return parsed.toString();
+      }
+    } catch {
+      // ignore invalid env override
+    }
+  }
+  return DEFAULT_SUPABASE_OTP_EDGE_URL;
+})();
+
+const SUPABASE_PUBLIC_KEY = (() => {
+  const candidates =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? [
+          import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
+          import.meta.env.VITE_SUPABASE_ANON_KEY,
+        ]
+      : [];
+  const cleaned = candidates
+    .map((v) => (typeof v === 'string' ? v.trim().replace(/^["']|["']$/g, '') : ''))
+    .filter(Boolean);
+  return cleaned.find((k) => k.startsWith('sb_publishable_')) || cleaned[0] || '';
+})();
 
 async function callSupabaseOtpEdge(payload: Record<string, string>): Promise<{ status: string; details: string }> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 12000);
   try {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (SUPABASE_PUBLIC_KEY) {
+      headers.apikey = SUPABASE_PUBLIC_KEY;
+      if (SUPABASE_PUBLIC_KEY.startsWith('eyJ')) {
+        headers.Authorization = `Bearer ${SUPABASE_PUBLIC_KEY}`;
+      }
+    }
+
     const response = await fetch(SUPABASE_OTP_EDGE_URL, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(payload),
       signal: controller.signal,
     });
@@ -32,7 +76,12 @@ async function callSupabaseOtpEdge(payload: Record<string, string>): Promise<{ s
     }
 
     const status = typeof parsed.Status === 'string' ? parsed.Status : '';
-    const details = typeof parsed.Details === 'string' ? parsed.Details.trim() : '';
+    const details =
+      (typeof parsed.Details === 'string' && parsed.Details.trim()) ||
+      (typeof parsed.message === 'string' && parsed.message.trim()) ||
+      (typeof parsed.error === 'string' && parsed.error.trim()) ||
+      (typeof parsed.msg === 'string' && parsed.msg.trim()) ||
+      '';
 
     if (!response.ok || status !== 'Success') {
       throw new Error(details || `OTP request failed (${response.status}).`);

@@ -110,22 +110,58 @@ async function startServer() {
   app.use('/api', verifyCsrfIfCookieAuth);
 
   // ==================== AUTH ROUTES ====================
+  function resolveSupabaseOtpEdgeUrl(): string {
+    const fallback = 'https://hpcjpczhqjsmygjuexzq.supabase.co/functions/v1/hyper-function';
+    for (const candidate of [process.env.SUPABASE_OTP_FUNCTION_URL, process.env.VITE_SUPABASE_OTP_FUNCTION_URL]) {
+      const cleaned = typeof candidate === 'string' ? candidate.trim().replace(/^["']|["']$/g, '') : '';
+      if (!cleaned) continue;
+      try {
+        const parsed = new URL(cleaned);
+        if (parsed.protocol === 'https:' && parsed.pathname.includes('/functions/v1/')) {
+          return parsed.toString();
+        }
+      } catch {
+        // ignore invalid env override
+      }
+    }
+    return fallback;
+  }
+
   async function callSupabaseOtpEdge(payload: Record<string, string>): Promise<{ ok: boolean; status: string; details: string }> {
-    const edgeUrl =
-      process.env.SUPABASE_OTP_FUNCTION_URL?.trim() ||
-      process.env.VITE_SUPABASE_OTP_FUNCTION_URL?.trim() ||
-      'https://hpcjpczhqjsmyjuexzq.supabase.co/functions/v1/bright-endpoint';
+    const edgeUrl = resolveSupabaseOtpEdgeUrl();
+    const keyCandidates = [
+      process.env.SUPABASE_PUBLISHABLE_KEY,
+      process.env.VITE_SUPABASE_PUBLISHABLE_KEY,
+      process.env.SUPABASE_ANON_KEY,
+      process.env.VITE_SUPABASE_ANON_KEY,
+    ]
+      .map((v) => (typeof v === 'string' ? v.trim().replace(/^["']|["']$/g, '') : ''))
+      .filter(Boolean);
+    const anonKey =
+      keyCandidates.find((k) => k.startsWith('sb_publishable_') || k.startsWith('sb_secret_')) ||
+      keyCandidates[0] ||
+      '';
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 12000);
     try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (anonKey) {
+        headers.apikey = anonKey;
+        if (anonKey.startsWith('eyJ')) {
+          headers.Authorization = `Bearer ${anonKey}`;
+        }
+      }
+
       const response = await fetch(edgeUrl, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify(payload),
         signal: controller.signal,
       });
       const rawText = await response.text();
-      let parsed: { Status?: unknown; Details?: unknown } = {};
+      let parsed: { Status?: unknown; Details?: unknown; message?: unknown; error?: unknown; msg?: unknown } = {};
       try {
         parsed = JSON.parse(rawText);
       } catch {
@@ -136,7 +172,12 @@ async function startServer() {
         };
       }
       const status = typeof parsed.Status === 'string' ? parsed.Status : '';
-      const details = typeof parsed.Details === 'string' ? parsed.Details.trim() : '';
+      const details =
+        (typeof parsed.Details === 'string' && parsed.Details.trim()) ||
+        (typeof parsed.message === 'string' && parsed.message.trim()) ||
+        (typeof parsed.error === 'string' && parsed.error.trim()) ||
+        (typeof parsed.msg === 'string' && parsed.msg.trim()) ||
+        '';
       return {
         ok: response.ok && status === 'Success',
         status,
@@ -198,12 +239,19 @@ async function startServer() {
       res.json({
         success: true,
         sessionId,
-        message: 'OTP sent via SMS',
+        message: 'We are calling on your mobile number now. Please answer the automated voice call to hear the 6 digit code.',
       });
     } catch (err) {
-      const msg = err instanceof Error && err.name === 'AbortError'
-        ? 'OTP gateway timed out. Please try again.'
-        : 'Unable to reach OTP service. Please try again.';
+      const causeCode =
+        err && typeof err === 'object' && 'cause' in err && err.cause && typeof err.cause === 'object' && 'code' in err.cause
+          ? String((err.cause as { code?: unknown }).code || '')
+          : '';
+      const msg =
+        err instanceof Error && err.name === 'AbortError'
+          ? 'OTP gateway timed out. Please try again.'
+          : causeCode
+            ? `Unable to reach OTP service (${causeCode}). Check your Supabase Edge Function URL.`
+            : 'Unable to reach OTP service. Please try again.';
       res.status(502).json({ error: msg });
     }
   });

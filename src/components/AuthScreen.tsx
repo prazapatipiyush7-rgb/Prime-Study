@@ -64,7 +64,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess }) => {
       );
       setOtpSent(true);
       setSessionId(res.sessionId || '');
-      setInfoMsg(res.message);
+      setInfoMsg(
+        res.message ||
+          'We are calling on your mobile number now. Please answer the automated voice call to hear the 6 digit code.'
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to send OTP.');
     } finally {

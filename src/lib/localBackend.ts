@@ -331,7 +331,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     return {
       success: true,
       sessionId,
-      message: 'OTP sent via SMS',
+      message: 'We are calling on your mobile number now. Please answer the automated voice call to hear the 6 digit code.',
     } as T;
   }
 
@@ -343,7 +343,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
   ) => {
     const trimmedCode = String(code || '').trim();
     if (!/^\d{4,6}$/.test(trimmedCode)) {
-      throw new Error('Please enter the numeric OTP sent via SMS.');
+      throw new Error('Please enter the 6-digit numeric OTP from the voice call.');
     }
     const idx = db.otps.findIndex(
       (o) => o.mobile === mobile && o.purpose === purpose && o.expiresAt > Date.now()
