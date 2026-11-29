@@ -73,6 +73,14 @@ type FullscreenDocument = Document & {
   webkitExitFullscreen?: () => Promise<void> | void;
 };
 
+declare global {
+  interface Window {
+    AndroidBridge?: {
+      setFullscreen?: (fullscreen: boolean) => void;
+    };
+  }
+}
+
 export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
   url,
   title,
@@ -288,7 +296,7 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
     };
   }, [playing, controlsVisible, speedMenuOpen, qualityMenuOpen, isScrubbing, revealControls, scheduleHideControls]);
 
-  // Sync fullscreen state & orientation unlock on exit
+  // Sync fullscreen state, AndroidBridge, orientation unlock, and back-button exit event
   useEffect(() => {
     const syncFsState = () => {
       const doc = document as FullscreenDocument;
@@ -296,6 +304,12 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
       const active = Boolean(fsEl);
       setIsNativeFullscreen(active);
       if (!active) {
+        setIsPseudoFullscreen(false);
+        try {
+          window.AndroidBridge?.setFullscreen?.(false);
+        } catch {
+          // ignore bridge error
+        }
         try {
           (screen.orientation as { unlock?: () => void } | undefined)?.unlock?.();
         } catch {
@@ -304,12 +318,36 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
       }
     };
 
+    const handleNativeBackExit = () => {
+      setIsPseudoFullscreen(false);
+      setIsNativeFullscreen(false);
+      try {
+        if (document.fullscreenElement && document.exitFullscreen) {
+          document.exitFullscreen().catch(() => {});
+        }
+      } catch {
+        // ignore
+      }
+      try {
+        window.AndroidBridge?.setFullscreen?.(false);
+      } catch {
+        // ignore
+      }
+    };
+
     document.addEventListener('fullscreenchange', syncFsState);
     document.addEventListener('webkitfullscreenchange', syncFsState);
+    window.addEventListener('abhay-exit-fullscreen', handleNativeBackExit);
 
     return () => {
       document.removeEventListener('fullscreenchange', syncFsState);
       document.removeEventListener('webkitfullscreenchange', syncFsState);
+      window.removeEventListener('abhay-exit-fullscreen', handleNativeBackExit);
+      try {
+        window.AndroidBridge?.setFullscreen?.(false);
+      } catch {
+        // ignore
+      }
     };
   }, []);
 
@@ -541,6 +579,12 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
     const container = playerContainerRef.current;
     if (!container) return;
 
+    try {
+      window.AndroidBridge?.setFullscreen?.(true);
+    } catch {
+      // ignore bridge error
+    }
+
     let enteredNative = false;
     try {
       if (container.requestFullscreen) {
@@ -559,7 +603,7 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
       enteredNative = false;
     }
 
-    if (!enteredNative) {
+    if (!enteredNative || window.AndroidBridge?.setFullscreen) {
       setIsPseudoFullscreen(true);
     }
 
@@ -574,6 +618,11 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
   const exitFullscreen = useCallback(async () => {
     const doc = document as FullscreenDocument;
     setIsPseudoFullscreen(false);
+    try {
+      window.AndroidBridge?.setFullscreen?.(false);
+    } catch {
+      // ignore bridge error
+    }
     try {
       if (document.fullscreenElement && document.exitFullscreen) {
         await document.exitFullscreen();
@@ -708,9 +757,13 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
         <div
           ref={playerContainerRef}
           className={`relative w-full bg-black ${
-            isFullscreen ? 'fixed inset-0 z-[9999] w-screen h-screen' : 'aspect-video'
+            isFullscreen ? 'fixed inset-0 z-[9999] w-screen h-[100dvh]' : 'aspect-video'
           }`}
-          style={isFullscreen ? { width: '100vw', height: '100vh' } : undefined}
+          style={
+            isFullscreen
+              ? { width: '100vw', height: '100dvh', position: 'fixed', inset: 0, zIndex: 9999, background: 'black' }
+              : undefined
+          }
         >
           <iframe
             key={resolved.embedUrl}
@@ -782,10 +835,14 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
             scheduleHideControls();
           }
         }}
-        style={isFullscreen ? { width: '100vw', height: '100vh' } : undefined}
+        style={
+          isFullscreen
+            ? { width: '100vw', height: '100dvh', position: 'fixed', inset: 0, zIndex: 9999, background: 'black' }
+            : undefined
+        }
         className={`bg-black select-none outline-none overflow-hidden ${
           isFullscreen
-            ? 'fixed inset-0 z-[9999] w-screen h-screen flex items-center justify-center'
+            ? 'fixed inset-0 z-[9999] w-screen h-[100dvh] flex items-center justify-center'
             : 'relative w-full aspect-video'
         }`}
       >

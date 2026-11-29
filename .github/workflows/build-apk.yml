@@ -97,6 +97,49 @@ jobs:
               --splashBackgroundColor '#0A192F' || true
           fi
 
+      - name: Apply native fullscreen & black status bar Android overrides
+        run: |
+          APP_MAIN="/tmp/cap-android/android/app/src/main"
+          PKG_DIR="$APP_MAIN/java/edu/abhaybatch/class10"
+          mkdir -p "$PKG_DIR"
+          cp android-overrides/MainActivity.java "$PKG_DIR/MainActivity.java"
+
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const appMain = process.argv[1];
+
+            // 1. Patch AndroidManifest.xml for seamless orientation/screenSize handling & hardware acceleration
+            const manifestPath = path.join(appMain, "AndroidManifest.xml");
+            if (fs.existsSync(manifestPath)) {
+              let manifest = fs.readFileSync(manifestPath, "utf8");
+              if (!manifest.includes("android:hardwareAccelerated")) {
+                manifest = manifest.replace("<application", "<application android:hardwareAccelerated=\"true\"");
+              }
+              manifest = manifest.replace(
+                /android:configChanges="[^"]*"/,
+                "android:configChanges=\"orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode\""
+              );
+              fs.writeFileSync(manifestPath, manifest);
+            }
+
+            // 2. Patch styles.xml so statusBarColor and navigationBarColor are #000000 (never bright white)
+            for (const rel of ["res/values/styles.xml", "res/values-night/styles.xml"]) {
+              const stylesPath = path.join(appMain, rel);
+              if (!fs.existsSync(stylesPath)) continue;
+              let xml = fs.readFileSync(stylesPath, "utf8");
+              const blackItems = [
+                "        <item name=\"android:statusBarColor\">#000000</item>",
+                "        <item name=\"android:navigationBarColor\">#000000</item>",
+                "        <item name=\"android:windowLightStatusBar\">false</item>"
+              ].join("\n");
+              if (!xml.includes("android:statusBarColor")) {
+                xml = xml.replace(/(<style[^>]*>)/g, "$1\n" + blackItems);
+                fs.writeFileSync(stylesPath, xml);
+              }
+            }
+          ' "$APP_MAIN"
+
       - name: Create temporary debug keystore
         run: |
           KEYSTORE_PATH="/tmp/cap-android/debug.keystore"
