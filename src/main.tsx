@@ -1,6 +1,7 @@
 import { createRoot } from 'react-dom/client';
 import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
+import { SecurityShield } from './components/SecurityShield.tsx';
 import './index.css';
 import { isNativeStandalone } from './lib/localBackend';
 
@@ -25,4 +26,9 @@ if ('serviceWorker' in navigator && !isNativeStandalone()) {
   });
 }
 
-createRoot(document.getElementById('root')!).render(<App />);
+createRoot(document.getElementById('root')!).render(
+  <SecurityShield>
+    <App />
+  </SecurityShield>
+);
+

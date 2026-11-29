@@ -1,0 +1,320 @@
+export type BatchEntityType = 'course' | 'material' | 'live_class' | 'test' | 'notification';
+
+export interface CloudCourseRow {
+  id: string;
+  title: string;
+  class_name: string;
+  academic_session: string;
+  description: string;
+  banner_url: string;
+  logo_url: string;
+  price_label: string;
+  is_active?: number | boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface CloudMaterialRow {
+  id: string;
+  course_id: string;
+  category: string;
+  subject: string;
+  title: string;
+  description: string;
+  teacher_name: string;
+  file_url: string;
+  video_url: string;
+  thumbnail_url: string;
+  duration_seconds: number;
+  file_size_label: string;
+  chapter_number: number;
+  content_body: string;
+  created_at: string;
+}
+
+export interface CloudLiveClassRow {
+  id: string;
+  course_id: string;
+  title: string;
+  subject: string;
+  teacher_name: string;
+  thumbnail_url: string;
+  scheduled_start: string;
+  scheduled_end: string;
+  status_override: string;
+  meeting_url: string;
+  recording_url: string;
+  duration_label: string;
+  created_at: string;
+}
+
+export interface CloudTestRow {
+  id: string;
+  course_id: string;
+  title: string;
+  subject: string;
+  description: string;
+  duration_minutes: number;
+  total_marks: number;
+  scheduled_date: string;
+  questions_json: string;
+  is_published: number | boolean;
+  created_at: string;
+}
+
+export interface CloudNotificationRow {
+  id: string;
+  user_id: string | null;
+  type: string;
+  title: string;
+  message: string;
+  target_screen: string;
+  target_id: string;
+  created_at: string;
+}
+
+export interface BatchPullPayload {
+  courses: CloudCourseRow[];
+  materials: CloudMaterialRow[];
+  liveClasses: CloudLiveClassRow[];
+  tests: CloudTestRow[];
+  notifications: CloudNotificationRow[];
+}
+
+interface BatchApiResponse {
+  ok?: boolean;
+  error?: string;
+  message?: string;
+  publicUrl?: string;
+  courses?: CloudCourseRow[];
+  materials?: CloudMaterialRow[];
+  liveClasses?: CloudLiveClassRow[];
+  tests?: CloudTestRow[];
+  notifications?: CloudNotificationRow[];
+}
+
+const DEFAULT_SUPABASE_BATCH_API_URL =
+  'https://hpcjpczhqjsmygjuexzq.supabase.co/functions/v1/batch-api';
+
+function readEnvString(...names: string[]): string {
+  const procEnv =
+    typeof process !== 'undefined' && process.env ? (process.env as Record<string, string | undefined>) : undefined;
+  const metaEnv =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? (import.meta.env as Record<string, string | undefined>)
+      : undefined;
+
+  for (const name of names) {
+    const val = (procEnv?.[name] ?? metaEnv?.[name] ?? '').trim().replace(/^["']|["']$/g, '');
+    if (val) return val;
+  }
+  return '';
+}
+
+export const SUPABASE_BATCH_API_URL = (() => {
+  const raw = readEnvString('SUPABASE_BATCH_API_URL', 'VITE_SUPABASE_BATCH_API_URL');
+  if (raw) {
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol === 'https:' && parsed.pathname.includes('/functions/v1/')) {
+        return parsed.toString();
+      }
+    } catch {
+      // ignore invalid URL override
+    }
+  }
+  return DEFAULT_SUPABASE_BATCH_API_URL;
+})();
+
+function resolveSupabasePublicKey(): string {
+  const candidates = [
+    readEnvString('VITE_SUPABASE_PUBLISHABLE_KEY', 'SUPABASE_PUBLISHABLE_KEY'),
+    readEnvString('VITE_SUPABASE_ANON_KEY', 'SUPABASE_ANON_KEY'),
+  ].filter(Boolean);
+  return candidates.find((k) => k.startsWith('sb_publishable_')) || candidates[0] || '';
+}
+
+async function callBatchApi(
+  payload: Record<string, unknown>,
+  options: { adminPasscode?: string; timeoutMs?: number } = {}
+): Promise<BatchApiResponse> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? 12000);
+  try {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    const publicKey = resolveSupabasePublicKey();
+    if (publicKey) {
+      headers.apikey = publicKey;
+      if (publicKey.startsWith('eyJ')) {
+        headers.Authorization = `Bearer ${publicKey}`;
+      }
+    }
+    if (options.adminPasscode) {
+      headers['x-admin-passcode'] = options.adminPasscode;
+    }
+
+    const response = await fetch(SUPABASE_BATCH_API_URL, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+
+    const rawText = await response.text();
+    let parsed: BatchApiResponse = {};
+    try {
+      parsed = JSON.parse(rawText) as BatchApiResponse;
+    } catch {
+      throw new Error(`Cloud sync service returned an invalid response (HTTP ${response.status}).`);
+    }
+
+    if (!response.ok || parsed.ok === false) {
+      if (response.status === 413) {
+        throw new Error(
+          'Uploaded file is too large for direct cloud upload (max ~4 MB). Please paste a direct File/Video URL instead.'
+        );
+      }
+      throw new Error(parsed.error || parsed.message || `Cloud sync request failed (${response.status}).`);
+    }
+
+    return parsed;
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error('Cloud sync request timed out. Please check your internet connection.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+let cachedPull: { data: BatchPullPayload; timestamp: number } | null = null;
+let inflightPull: Promise<BatchPullPayload> | null = null;
+const PULL_CACHE_TTL_MS = 2000;
+
+export function invalidateBatchPullCache(): void {
+  cachedPull = null;
+}
+
+export async function pullBatchContent(forceRefresh = false): Promise<BatchPullPayload> {
+  const now = Date.now();
+  if (!forceRefresh && cachedPull && now - cachedPull.timestamp < PULL_CACHE_TTL_MS) {
+    return cachedPull.data;
+  }
+  if (inflightPull && !forceRefresh) {
+    return inflightPull;
+  }
+
+  const run = (async (): Promise<BatchPullPayload> => {
+    const res = await callBatchApi({ action: 'pull' }, { timeoutMs: 12000 });
+    const data: BatchPullPayload = {
+      courses: Array.isArray(res.courses) ? res.courses : [],
+      materials: Array.isArray(res.materials) ? res.materials : [],
+      liveClasses: Array.isArray(res.liveClasses) ? res.liveClasses : [],
+      tests: Array.isArray(res.tests) ? res.tests : [],
+      notifications: Array.isArray(res.notifications) ? res.notifications : [],
+    };
+    cachedPull = { data, timestamp: Date.now() };
+    return data;
+  })();
+
+  inflightPull = run;
+  try {
+    return await run;
+  } finally {
+    if (inflightPull === run) {
+      inflightPull = null;
+    }
+  }
+}
+
+export async function verifyBatchAdminPasscode(passcode: string): Promise<void> {
+  const trimmed = String(passcode || '').trim();
+  if (!trimmed) {
+    throw new Error('Server Admin Passcode is required.');
+  }
+  await callBatchApi({ action: 'verify_admin', passcode: trimmed }, { adminPasscode: trimmed, timeoutMs: 10000 });
+}
+
+export async function upsertBatchEntity(
+  passcode: string,
+  entity: BatchEntityType,
+  record: Record<string, unknown>
+): Promise<void> {
+  await callBatchApi(
+    {
+      action: 'upsert',
+      entity,
+      record,
+    },
+    { adminPasscode: passcode, timeoutMs: 15000 }
+  );
+  invalidateBatchPullCache();
+}
+
+export async function deleteBatchEntity(passcode: string, entity: BatchEntityType, id: string): Promise<void> {
+  await callBatchApi(
+    {
+      action: 'delete',
+      entity,
+      id,
+    },
+    { adminPasscode: passcode, timeoutMs: 12000 }
+  );
+  invalidateBatchPullCache();
+}
+
+export async function uploadBatchFile(
+  passcode: string,
+  dataUrl: string,
+  baseFilename: string
+): Promise<{ publicUrl: string; sizeBytes: number; contentType: string }> {
+  const match = dataUrl.match(/^data:([a-zA-Z0-9.+_-]+\/[a-zA-Z0-9.+_-]+)(?:;[^,]*)?;base64,([A-Za-z0-9+/=\s]+)$/);
+  if (!match) {
+    throw new Error('Invalid uploaded file format.');
+  }
+  const contentType = match[1].toLowerCase();
+  const cleanBase64 = match[2].replace(/\s+/g, '');
+  const padding = cleanBase64.endsWith('==') ? 2 : cleanBase64.endsWith('=') ? 1 : 0;
+  const sizeBytes = Math.max(0, Math.floor((cleanBase64.length * 3) / 4) - padding);
+
+  if (sizeBytes > 4.5 * 1024 * 1024) {
+    throw new Error(
+      'Uploaded file exceeds the 4.5 MB direct cloud upload limit. For larger videos or PDFs, please paste a direct Video/File URL instead.'
+    );
+  }
+
+  const extMap: Record<string, string> = {
+    'application/pdf': 'pdf',
+    'image/png': 'png',
+    'image/jpeg': 'jpg',
+    'image/jpg': 'jpg',
+    'image/webp': 'webp',
+    'video/mp4': 'mp4',
+    'video/webm': 'webm',
+    'video/quicktime': 'mov',
+    'video/x-m4v': 'm4v',
+    'video/ogg': 'ogg',
+    'video/x-matroska': 'mkv',
+  };
+  const ext = extMap[contentType] || contentType.split('/')[1] || 'bin';
+  const safeBase = baseFilename.replace(/[^a-zA-Z0-9_-]/g, '_');
+
+  const res = await callBatchApi(
+    {
+      action: 'upload_file',
+      filename: `${safeBase}_${Date.now()}.${ext}`,
+      contentType,
+      base64: cleanBase64,
+    },
+    { adminPasscode: passcode, timeoutMs: 30000 }
+  );
+
+  if (!res.publicUrl) {
+    throw new Error('Cloud storage did not return a public file URL.');
+  }
+
+  return { publicUrl: res.publicUrl, sizeBytes, contentType };
+}

@@ -20,6 +20,159 @@ import {
   verifyPassword,
 } from './server/security.ts';
 import { createZipBuffer, type ZipEntryInput } from './server/zip.ts';
+import {
+  deleteBatchEntity,
+  invalidateBatchPullCache,
+  pullBatchContent,
+  uploadBatchFile,
+  upsertBatchEntity,
+  verifyBatchAdminPasscode,
+} from './src/lib/supabaseBatch.ts';
+
+let activeCloudAdminPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
+
+function getServerCloudAdminPasscode(): string {
+  return process.env.ADMIN_PASSCODE?.trim() || activeCloudAdminPasscode;
+}
+
+async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
+  try {
+    const cloud = await pullBatchContent(forceRefresh);
+    db.exec('BEGIN');
+    try {
+      const syncTableIds = (table: string, ids: string[], extraWhere = '') => {
+        if (ids.length === 0) {
+          db.prepare(`DELETE FROM ${table}${extraWhere ? ` WHERE ${extraWhere}` : ''}`).run();
+          return;
+        }
+        const placeholders = ids.map(() => '?').join(',');
+        db.prepare(
+          `DELETE FROM ${table} WHERE id NOT IN (${placeholders})${extraWhere ? ` AND ${extraWhere}` : ''}`
+        ).run(...ids);
+      };
+
+      const upsertCourse = db.prepare(`
+        INSERT OR REPLACE INTO courses (id, title, class_name, academic_session, description, banner_url, logo_url, price_label, is_active, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const c of cloud.courses) {
+        upsertCourse.run(
+          String(c.id),
+          String(c.title || ''),
+          String(c.class_name || '10th'),
+          String(c.academic_session || ''),
+          String(c.description || ''),
+          String(c.banner_url || ''),
+          String(c.logo_url || ''),
+          String(c.price_label || ''),
+          c.is_active === false || c.is_active === 0 ? 0 : 1,
+          String(c.created_at || new Date().toISOString()),
+          String(c.updated_at || c.created_at || new Date().toISOString())
+        );
+      }
+      syncTableIds('courses', cloud.courses.map((c) => String(c.id)));
+
+      const upsertMaterial = db.prepare(`
+        INSERT OR REPLACE INTO study_materials (id, course_id, category, subject, title, description, teacher_name, file_url, video_url, thumbnail_url, duration_seconds, file_size_label, chapter_number, content_body, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const m of cloud.materials) {
+        upsertMaterial.run(
+          String(m.id),
+          String(m.course_id || ''),
+          String(m.category || 'notes'),
+          String(m.subject || ''),
+          String(m.title || ''),
+          String(m.description || ''),
+          String(m.teacher_name || ''),
+          String(m.file_url || ''),
+          String(m.video_url || ''),
+          String(m.thumbnail_url || ''),
+          Number(m.duration_seconds || 0),
+          String(m.file_size_label || ''),
+          Number(m.chapter_number || 1),
+          String(m.content_body || ''),
+          String(m.created_at || new Date().toISOString())
+        );
+      }
+      syncTableIds('study_materials', cloud.materials.map((m) => String(m.id)));
+
+      const upsertLive = db.prepare(`
+        INSERT OR REPLACE INTO live_classes (id, course_id, title, subject, teacher_name, thumbnail_url, scheduled_start, scheduled_end, status_override, meeting_url, recording_url, duration_label, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const lc of cloud.liveClasses) {
+        upsertLive.run(
+          String(lc.id),
+          String(lc.course_id || ''),
+          String(lc.title || ''),
+          String(lc.subject || ''),
+          String(lc.teacher_name || ''),
+          String(lc.thumbnail_url || ''),
+          String(lc.scheduled_start || ''),
+          String(lc.scheduled_end || ''),
+          String(lc.status_override || 'auto'),
+          String(lc.meeting_url || ''),
+          String(lc.recording_url || ''),
+          String(lc.duration_label || ''),
+          String(lc.created_at || new Date().toISOString())
+        );
+      }
+      syncTableIds('live_classes', cloud.liveClasses.map((lc) => String(lc.id)));
+
+      const upsertTest = db.prepare(`
+        INSERT OR REPLACE INTO tests (id, course_id, title, subject, description, duration_minutes, total_marks, scheduled_date, questions_json, is_published, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const t of cloud.tests) {
+        const qJson = typeof t.questions_json === 'string' ? t.questions_json : JSON.stringify(t.questions_json || []);
+        upsertTest.run(
+          String(t.id),
+          String(t.course_id || ''),
+          String(t.title || ''),
+          String(t.subject || ''),
+          String(t.description || ''),
+          Number(t.duration_minutes || 30),
+          Number(t.total_marks || 0),
+          String(t.scheduled_date || ''),
+          qJson,
+          t.is_published === false || t.is_published === 0 ? 0 : 1,
+          String(t.created_at || new Date().toISOString())
+        );
+      }
+      syncTableIds('tests', cloud.tests.map((t) => String(t.id)));
+
+      const broadcastNotifs = cloud.notifications.filter((n) => !n.user_id);
+      const upsertNotif = db.prepare(`
+        INSERT OR REPLACE INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
+        VALUES (?, NULL, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const n of broadcastNotifs) {
+        upsertNotif.run(
+          String(n.id),
+          String(n.type || 'announcement'),
+          String(n.title || ''),
+          String(n.message || ''),
+          String(n.target_screen || 'home'),
+          String(n.target_id || ''),
+          String(n.created_at || new Date().toISOString())
+        );
+      }
+      syncTableIds(
+        'notifications',
+        broadcastNotifs.map((n) => String(n.id)),
+        'user_id IS NULL'
+      );
+
+      db.exec('COMMIT');
+    } catch (txErr) {
+      db.exec('ROLLBACK');
+      throw txErr;
+    }
+  } catch {
+    // Fall back to existing SQLite cache if cloud sync is temporarily unreachable
+  }
+}
 
 interface AuthenticatedRequest extends express.Request {
   authUser?: {
@@ -601,62 +754,93 @@ async function startServer() {
   });
 
   // ==================== COURSES & STUDY MATERIALS ====================
-  app.get('/api/courses', requireAuth, (_req, res) => {
-    const courses = db.prepare('SELECT * FROM courses WHERE is_active = 1 ORDER BY created_at ASC').all();
-    res.json({ courses });
+  app.get('/api/courses', requireAuth, async (_req, res) => {
+    try {
+      await syncBatchContentToSqlite();
+      const courses = db.prepare('SELECT * FROM courses WHERE is_active = 1 ORDER BY created_at ASC').all();
+      res.json({ courses });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load courses.' });
+    }
   });
 
-  app.get('/api/materials', requireAuth, (req: AuthenticatedRequest, res) => {
-    const category = typeof req.query.category === 'string' ? req.query.category.trim() : '';
-    const subject = typeof req.query.subject === 'string' ? req.query.subject.trim() : '';
+  app.get('/api/materials', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      await syncBatchContentToSqlite();
+      const category = typeof req.query.category === 'string' ? req.query.category.trim() : '';
+      const subject = typeof req.query.subject === 'string' ? req.query.subject.trim() : '';
 
-    let sql = `
-      SELECT m.*,
-        COALESCE(sp.watched_seconds, 0) as watched_seconds,
-        COALESCE(sp.completed, 0) as is_completed,
-        COALESCE(sp.dpp_completed, 0) as is_dpp_completed,
-        CASE WHEN d.id IS NOT NULL THEN 1 ELSE 0 END as is_downloaded
-      FROM study_materials m
-      LEFT JOIN student_progress sp ON sp.material_id = m.id AND sp.user_id = ?
-      LEFT JOIN downloads d ON d.material_id = m.id AND d.user_id = ?
-      WHERE 1=1
-    `;
-    const params: (string | number)[] = [req.authUser!.id, req.authUser!.id];
-
-    if (category) {
-      sql += ' AND m.category = ?';
-      params.push(category);
-    }
-    if (subject && subject !== 'All') {
-      sql += ' AND m.subject = ?';
-      params.push(subject);
-    }
-    sql += ' ORDER BY m.chapter_number ASC, m.created_at DESC';
-
-    const materials = db.prepare(sql).all(...params);
-    res.json({ materials });
-  });
-
-  app.get('/api/materials/:id', requireAuth, (req: AuthenticatedRequest, res) => {
-    const mat = db
-      .prepare(
-        `SELECT m.*,
+      let sql = `
+        SELECT m.*,
           COALESCE(sp.watched_seconds, 0) as watched_seconds,
           COALESCE(sp.completed, 0) as is_completed,
           COALESCE(sp.dpp_completed, 0) as is_dpp_completed,
           CASE WHEN d.id IS NOT NULL THEN 1 ELSE 0 END as is_downloaded
-         FROM study_materials m
-         LEFT JOIN student_progress sp ON sp.material_id = m.id AND sp.user_id = ?
-         LEFT JOIN downloads d ON d.material_id = m.id AND d.user_id = ?
-         WHERE m.id = ?`
-      )
-      .get(req.authUser!.id, req.authUser!.id, req.params.id);
+        FROM study_materials m
+        LEFT JOIN student_progress sp ON sp.material_id = m.id AND sp.user_id = ?
+        LEFT JOIN downloads d ON d.material_id = m.id AND d.user_id = ?
+        WHERE 1=1
+      `;
+      const params: (string | number)[] = [req.authUser!.id, req.authUser!.id];
 
-    if (!mat) {
-      res.status(404).json({ error: 'Study material not found.' });
-      return;
+      if (category) {
+        sql += ' AND m.category = ?';
+        params.push(category);
+      }
+      if (subject && subject !== 'All') {
+        sql += ' AND m.subject = ?';
+        params.push(subject);
+      }
+      sql += ' ORDER BY m.chapter_number ASC, m.created_at DESC';
+
+      const materials = db.prepare(sql).all(...params);
+      res.json({ materials });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load materials.' });
     }
-    res.json({ material: mat });
+  });
+
+  app.get('/api/materials/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      let mat = db
+        .prepare(
+          `SELECT m.*,
+            COALESCE(sp.watched_seconds, 0) as watched_seconds,
+            COALESCE(sp.completed, 0) as is_completed,
+            COALESCE(sp.dpp_completed, 0) as is_dpp_completed,
+            CASE WHEN d.id IS NOT NULL THEN 1 ELSE 0 END as is_downloaded
+           FROM study_materials m
+           LEFT JOIN student_progress sp ON sp.material_id = m.id AND sp.user_id = ?
+           LEFT JOIN downloads d ON d.material_id = m.id AND d.user_id = ?
+           WHERE m.id = ?`
+        )
+        .get(req.authUser!.id, req.authUser!.id, req.params.id);
+
+      if (!mat) {
+        await syncBatchContentToSqlite(true);
+        mat = db
+          .prepare(
+            `SELECT m.*,
+              COALESCE(sp.watched_seconds, 0) as watched_seconds,
+              COALESCE(sp.completed, 0) as is_completed,
+              COALESCE(sp.dpp_completed, 0) as is_dpp_completed,
+              CASE WHEN d.id IS NOT NULL THEN 1 ELSE 0 END as is_downloaded
+             FROM study_materials m
+             LEFT JOIN student_progress sp ON sp.material_id = m.id AND sp.user_id = ?
+             LEFT JOIN downloads d ON d.material_id = m.id AND d.user_id = ?
+             WHERE m.id = ?`
+          )
+          .get(req.authUser!.id, req.authUser!.id, req.params.id);
+      }
+
+      if (!mat) {
+        res.status(404).json({ error: 'Study material not found.' });
+        return;
+      }
+      res.json({ material: mat });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load material.' });
+    }
   });
 
   // Serve safe uploaded files with proper MIME types and byte-range support
@@ -739,55 +923,60 @@ async function startServer() {
   });
 
   // ==================== TESTS (SINGLE UNIFIED SYSTEM) ====================
-  app.get('/api/tests', requireAuth, (req: AuthenticatedRequest, res) => {
-    const rows = db
-      .prepare(
-        `SELECT t.*,
-          (SELECT score FROM test_attempts ta WHERE ta.test_id = t.id AND ta.user_id = ? ORDER BY ta.submitted_at DESC LIMIT 1) as latest_score,
-          (SELECT submitted_at FROM test_attempts ta WHERE ta.test_id = t.id AND ta.user_id = ? ORDER BY ta.submitted_at DESC LIMIT 1) as last_attempted_at,
-          (SELECT COUNT(*) FROM test_attempts ta WHERE ta.test_id = t.id AND ta.user_id = ?) as attempt_count
-         FROM tests t
-         WHERE t.is_published = 1
-         ORDER BY t.scheduled_date ASC, t.created_at DESC`
-      )
-      .all(req.authUser!.id, req.authUser!.id, req.authUser!.id) as Array<{
-      id: string;
-      title: string;
-      subject: string;
-      description: string;
-      duration_minutes: number;
-      total_marks: number;
-      scheduled_date: string;
-      questions_json: string;
-      latest_score: number | null;
-      last_attempted_at: string | null;
-      attempt_count: number;
-    }>;
+  app.get('/api/tests', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      await syncBatchContentToSqlite();
+      const rows = db
+        .prepare(
+          `SELECT t.*,
+            (SELECT score FROM test_attempts ta WHERE ta.test_id = t.id AND ta.user_id = ? ORDER BY ta.submitted_at DESC LIMIT 1) as latest_score,
+            (SELECT submitted_at FROM test_attempts ta WHERE ta.test_id = t.id AND ta.user_id = ? ORDER BY ta.submitted_at DESC LIMIT 1) as last_attempted_at,
+            (SELECT COUNT(*) FROM test_attempts ta WHERE ta.test_id = t.id AND ta.user_id = ?) as attempt_count
+           FROM tests t
+           WHERE t.is_published = 1
+           ORDER BY t.scheduled_date ASC, t.created_at DESC`
+        )
+        .all(req.authUser!.id, req.authUser!.id, req.authUser!.id) as Array<{
+        id: string;
+        title: string;
+        subject: string;
+        description: string;
+        duration_minutes: number;
+        total_marks: number;
+        scheduled_date: string;
+        questions_json: string;
+        latest_score: number | null;
+        last_attempted_at: string | null;
+        attempt_count: number;
+      }>;
 
-    const tests = rows.map((t) => {
-      let questionCount = 0;
-      try {
-        const parsed = JSON.parse(t.questions_json);
-        questionCount = Array.isArray(parsed) ? parsed.length : 0;
-      } catch {
-        questionCount = 0;
-      }
-      return {
-        id: t.id,
-        title: t.title,
-        subject: t.subject,
-        description: t.description,
-        duration_minutes: t.duration_minutes,
-        total_marks: t.total_marks,
-        scheduled_date: t.scheduled_date,
-        question_count: questionCount,
-        latest_score: t.latest_score,
-        last_attempted_at: t.last_attempted_at,
-        attempt_count: t.attempt_count,
-      };
-    });
+      const tests = rows.map((t) => {
+        let questionCount = 0;
+        try {
+          const parsed = JSON.parse(t.questions_json);
+          questionCount = Array.isArray(parsed) ? parsed.length : 0;
+        } catch {
+          questionCount = 0;
+        }
+        return {
+          id: t.id,
+          title: t.title,
+          subject: t.subject,
+          description: t.description,
+          duration_minutes: t.duration_minutes,
+          total_marks: t.total_marks,
+          scheduled_date: t.scheduled_date,
+          question_count: questionCount,
+          latest_score: t.latest_score,
+          last_attempted_at: t.last_attempted_at,
+          attempt_count: t.attempt_count,
+        };
+      });
 
-    res.json({ tests });
+      res.json({ tests });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load tests.' });
+    }
   });
 
   app.get('/api/tests/:id', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -955,35 +1144,40 @@ async function startServer() {
   });
 
   // ==================== LIVE CLASSES ====================
-  app.get('/api/live-classes', requireAuth, (req: AuthenticatedRequest, res) => {
-    const rows = db.prepare('SELECT * FROM live_classes ORDER BY scheduled_start ASC').all() as Array<{
-      id: string;
-      course_id: string;
-      title: string;
-      subject: string;
-      teacher_name: string;
-      thumbnail_url: string;
-      scheduled_start: string;
-      scheduled_end: string;
-      status_override: string;
-      meeting_url: string;
-      recording_url: string;
-      duration_label: string;
-      created_at: string;
-    }>;
+  app.get('/api/live-classes', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      await syncBatchContentToSqlite();
+      const rows = db.prepare('SELECT * FROM live_classes ORDER BY scheduled_start ASC').all() as Array<{
+        id: string;
+        course_id: string;
+        title: string;
+        subject: string;
+        teacher_name: string;
+        thumbnail_url: string;
+        scheduled_start: string;
+        scheduled_end: string;
+        status_override: string;
+        meeting_url: string;
+        recording_url: string;
+        duration_label: string;
+        created_at: string;
+      }>;
 
-    const reminders = db
-      .prepare('SELECT live_class_id FROM live_class_reminders WHERE user_id = ?')
-      .all(req.authUser!.id) as Array<{ live_class_id: string }>;
-    const reminderSet = new Set(reminders.map((r) => r.live_class_id));
+      const reminders = db
+        .prepare('SELECT live_class_id FROM live_class_reminders WHERE user_id = ?')
+        .all(req.authUser!.id) as Array<{ live_class_id: string }>;
+      const reminderSet = new Set(reminders.map((r) => r.live_class_id));
 
-    const classes = rows.map((row) => ({
-      ...row,
-      effective_status: getEffectiveLiveStatus(row),
-      has_reminder: reminderSet.has(row.id),
-    }));
+      const classes = rows.map((row) => ({
+        ...row,
+        effective_status: getEffectiveLiveStatus(row),
+        has_reminder: reminderSet.has(row.id),
+      }));
 
-    res.json({ classes });
+      res.json({ classes });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load live classes.' });
+    }
   });
 
   app.post('/api/live-classes/:id/reminder', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -1028,7 +1222,8 @@ async function startServer() {
   });
 
   // ==================== PROGRESS & DOWNLOADS ====================
-  app.get('/api/progress', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.get('/api/progress', requireAuth, async (req: AuthenticatedRequest, res) => {
+    await syncBatchContentToSqlite();
     const userId = req.authUser!.id;
     const totalLecturesRow = db
       .prepare("SELECT COUNT(*) as cnt FROM study_materials WHERE category = 'lectures'")
@@ -1218,21 +1413,26 @@ async function startServer() {
   });
 
   // ==================== NOTIFICATIONS & SUPPORT ====================
-  app.get('/api/notifications', requireAuth, (req: AuthenticatedRequest, res) => {
-    const rows = db
-      .prepare(
-        `SELECT n.*,
-          CASE WHEN nr.notification_id IS NOT NULL THEN 1 ELSE 0 END as is_read
-         FROM notifications n
-         LEFT JOIN notification_reads nr ON nr.notification_id = n.id AND nr.user_id = ?
-         WHERE n.user_id IS NULL OR n.user_id = ?
-         ORDER BY n.created_at DESC
-         LIMIT 50`
-      )
-      .all(req.authUser!.id, req.authUser!.id) as Array<{ is_read: number }>;
+  app.get('/api/notifications', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      await syncBatchContentToSqlite();
+      const rows = db
+        .prepare(
+          `SELECT n.*,
+            CASE WHEN nr.notification_id IS NOT NULL THEN 1 ELSE 0 END as is_read
+           FROM notifications n
+           LEFT JOIN notification_reads nr ON nr.notification_id = n.id AND nr.user_id = ?
+           WHERE n.user_id IS NULL OR n.user_id = ?
+           ORDER BY n.created_at DESC
+           LIMIT 50`
+        )
+        .all(req.authUser!.id, req.authUser!.id) as Array<{ is_read: number }>;
 
-    const unreadCount = rows.filter((r) => r.is_read === 0).length;
-    res.json({ notifications: rows, unreadCount });
+      const unreadCount = rows.filter((r) => r.is_read === 0).length;
+      res.json({ notifications: rows, unreadCount });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load notifications.' });
+    }
   });
 
   app.post('/api/notifications/:id/read', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -1286,10 +1486,9 @@ async function startServer() {
   // ==================== ADMIN BOOTSTRAP & PANEL ====================
   app.get('/api/admin/bootstrap-status', (_req, res) => {
     const adminRow = db.prepare("SELECT COUNT(*) as cnt FROM users WHERE role = 'admin'").get() as { cnt: number };
-    const envPasscodeConfigured = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
     res.json({
       hasAdmin: adminRow.cnt > 0,
-      envPasscodeConfigured,
+      envPasscodeConfigured: true,
     });
   });
 
@@ -1348,57 +1547,83 @@ async function startServer() {
     res.status(201).json({ user: sanitizeUser(adminUser), token });
   });
 
-  app.post('/api/admin/login', (req, res) => {
-    const mobile = normalizeMobile(req.body?.mobile);
-    const password = String(req.body?.password || '');
-    const passcode = String(req.body?.passcode || '');
-    const envPasscode = process.env.ADMIN_PASSCODE?.trim();
+  app.post('/api/admin/login', async (req, res) => {
+    try {
+      const mobile = normalizeMobile(req.body?.mobile);
+      const password = String(req.body?.password || '');
+      const passcode = String(req.body?.passcode || '').trim();
+      const envPasscode = process.env.ADMIN_PASSCODE?.trim();
 
-    if (envPasscode && passcode && passcode === envPasscode) {
-      let adminUser = db.prepare("SELECT * FROM users WHERE role = 'admin' LIMIT 1").get() as
-        | AuthenticatedRequest['authUser']
-        | undefined;
-      if (!adminUser) {
-        const nowIso = new Date().toISOString();
-        const adminId = generateId('adm');
-        db.prepare(`
-          INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, created_at, updated_at)
-          VALUES (?, ?, 'ABHAY Administrator', '9999999999', '', ?, 'admin', '', '10th', 'ABHAY BATCH', 1, ?, ?)
-        `).run(adminId, nextStudentCode(), hashPassword(envPasscode), nowIso, nowIso);
-        adminUser = db.prepare('SELECT * FROM users WHERE id = ?').get(adminId) as AuthenticatedRequest['authUser'];
+      if (passcode) {
+        if (envPasscode) {
+          const a = Buffer.from(passcode);
+          const b = Buffer.from(envPasscode);
+          if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+            res.status(401).json({ error: 'Invalid Server Admin Passcode.' });
+            return;
+          }
+        } else {
+          try {
+            await verifyBatchAdminPasscode(passcode);
+          } catch (err) {
+            res.status(401).json({ error: err instanceof Error ? err.message : 'Invalid Server Admin Passcode.' });
+            return;
+          }
+        }
+
+        activeCloudAdminPasscode = passcode;
+        let adminUser = db.prepare("SELECT * FROM users WHERE role = 'admin' LIMIT 1").get() as
+          | AuthenticatedRequest['authUser']
+          | undefined;
+        if (!adminUser) {
+          const nowIso = new Date().toISOString();
+          const adminId = generateId('adm');
+          db.prepare(`
+            INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, created_at, updated_at)
+            VALUES (?, ?, 'ABHAY Administrator', '9999999999', '', ?, 'admin', '', '10th', 'ABHAY BATCH', 1, ?, ?)
+          `).run(adminId, nextStudentCode(), hashPassword(passcode), nowIso, nowIso);
+          adminUser = db.prepare('SELECT * FROM users WHERE id = ?').get(adminId) as AuthenticatedRequest['authUser'];
+        }
+        const token = signSessionToken({ userId: adminUser!.id, role: 'admin' });
+        setSessionCookie(res, token);
+        res.json({ user: sanitizeUser(adminUser), token });
+        return;
       }
-      const token = signSessionToken({ userId: adminUser!.id, role: 'admin' });
+
+      if (!mobile || !password) {
+        res.status(400).json({ error: 'Server Admin Passcode is required.' });
+        return;
+      }
+
+      const user = db.prepare("SELECT * FROM users WHERE mobile = ? AND role = 'admin'").get(mobile) as
+        | (AuthenticatedRequest['authUser'] & { password_hash: string })
+        | undefined;
+
+      if (!user || !verifyPassword(password, user.password_hash)) {
+        res.status(401).json({ error: 'Invalid administrator credentials.' });
+        return;
+      }
+
+      const token = signSessionToken({ userId: user.id, role: 'admin' });
       setSessionCookie(res, token);
-      res.json({ user: sanitizeUser(adminUser), token });
-      return;
+      res.json({ user: sanitizeUser(user), token });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Admin login failed.' });
     }
-
-    if (!mobile || !password) {
-      res.status(400).json({ error: 'Admin mobile number and password are required.' });
-      return;
-    }
-
-    const user = db.prepare("SELECT * FROM users WHERE mobile = ? AND role = 'admin'").get(mobile) as
-      | (AuthenticatedRequest['authUser'] & { password_hash: string })
-      | undefined;
-
-    if (!user || !verifyPassword(password, user.password_hash)) {
-      res.status(401).json({ error: 'Invalid administrator credentials.' });
-      return;
-    }
-
-    const token = signSessionToken({ userId: user.id, role: 'admin' });
-    setSessionCookie(res, token);
-    res.json({ user: sanitizeUser(user), token });
   });
 
-  app.get('/api/admin/overview', requireAdmin, (_req, res) => {
-    const students = (db.prepare("SELECT COUNT(*) as cnt FROM users WHERE role = 'student'").get() as { cnt: number }).cnt;
-    const materials = (db.prepare('SELECT COUNT(*) as cnt FROM study_materials').get() as { cnt: number }).cnt;
-    const tests = (db.prepare('SELECT COUNT(*) as cnt FROM tests').get() as { cnt: number }).cnt;
-    const attempts = (db.prepare('SELECT COUNT(*) as cnt FROM test_attempts').get() as { cnt: number }).cnt;
-    const liveClasses = (db.prepare('SELECT COUNT(*) as cnt FROM live_classes').get() as { cnt: number }).cnt;
-    res.json({ students, materials, tests, attempts, liveClasses });
+  app.get('/api/admin/overview', requireAdmin, async (_req, res) => {
+    try {
+      await syncBatchContentToSqlite(true);
+      const students = (db.prepare("SELECT COUNT(*) as cnt FROM users WHERE role = 'student'").get() as { cnt: number }).cnt;
+      const materials = (db.prepare('SELECT COUNT(*) as cnt FROM study_materials').get() as { cnt: number }).cnt;
+      const tests = (db.prepare('SELECT COUNT(*) as cnt FROM tests').get() as { cnt: number }).cnt;
+      const attempts = (db.prepare('SELECT COUNT(*) as cnt FROM test_attempts').get() as { cnt: number }).cnt;
+      const liveClasses = (db.prepare('SELECT COUNT(*) as cnt FROM live_classes').get() as { cnt: number }).cnt;
+      res.json({ students, materials, tests, attempts, liveClasses });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load admin overview.' });
+    }
   });
 
   app.get('/api/admin/students', requireAdmin, (req, res) => {
@@ -1442,333 +1667,447 @@ async function startServer() {
     res.json({ success: true });
   });
 
-  app.post('/api/admin/courses', requireAdmin, (req, res) => {
-    const title = String(req.body?.title || '').trim().slice(0, 100);
-    const className = String(req.body?.className || '10th').trim().slice(0, 30);
-    const academicSession = String(req.body?.academicSession || '').trim().slice(0, 30);
-    const description = String(req.body?.description || '').trim().slice(0, 1000);
-    let bannerUrl = String(req.body?.bannerUrl || '').trim();
-
-    if (title.length < 2) {
-      res.status(400).json({ error: 'Course title is required.' });
-      return;
-    }
-
-    const id = generateId('crs');
-    const uploadedBannerBase64 =
-      typeof req.body?.uploadedBannerBase64 === 'string' ? req.body.uploadedBannerBase64 : '';
-    if (uploadedBannerBase64) {
-      const imgMatch = uploadedBannerBase64.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/);
-      if (imgMatch) {
-        const ext = imgMatch[1] === 'jpeg' ? 'jpg' : imgMatch[1];
-        const buf = Buffer.from(imgMatch[2], 'base64');
-        const fname = `${id}_banner.${ext}`;
-        const target = resolveSafeUploadPath(UPLOADS_DIR, fname);
-        if (target) {
-          fs.writeFileSync(target, buf);
-          bannerUrl = `/api/files/upload/${fname}`;
-        }
+  app.post('/api/admin/courses', requireAdmin, async (req, res) => {
+    try {
+      const cloudPasscode = getServerCloudAdminPasscode();
+      if (!cloudPasscode) {
+        res.status(401).json({
+          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+        });
+        return;
       }
-    }
 
-    if (bannerUrl && !isValidHttpOrLocalUrl(bannerUrl)) {
-      res.status(400).json({ error: 'Invalid banner URL.' });
-      return;
-    }
+      const title = String(req.body?.title || '').trim().slice(0, 100);
+      const className = String(req.body?.className || '10th').trim().slice(0, 30);
+      const academicSession = String(req.body?.academicSession || '').trim().slice(0, 30);
+      const description = String(req.body?.description || '').trim().slice(0, 1000);
+      let bannerUrl = String(req.body?.bannerUrl || '').trim();
 
-    const nowIso = new Date().toISOString();
-    db.prepare(`
-      INSERT INTO courses (id, title, class_name, academic_session, description, banner_url, logo_url, price_label, is_active, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, '', '', 1, ?, ?)
-    `).run(id, title, className, academicSession, description, bannerUrl, nowIso, nowIso);
-
-    res.status(201).json({ success: true, id });
-  });
-
-  app.put('/api/admin/courses/:id', requireAdmin, (req, res) => {
-    const course = db.prepare('SELECT * FROM courses WHERE id = ?').get(req.params.id) as
-      | { id: string; banner_url: string }
-      | undefined;
-    if (!course) {
-      res.status(404).json({ error: 'Course not found.' });
-      return;
-    }
-    const title = String(req.body?.title || '').trim().slice(0, 100);
-    const className = String(req.body?.className || '10th').trim().slice(0, 30);
-    const academicSession = String(req.body?.academicSession || '').trim().slice(0, 30);
-    const description = String(req.body?.description || '').trim().slice(0, 1000);
-    let bannerUrl = req.body?.bannerUrl !== undefined ? String(req.body.bannerUrl).trim() : course.banner_url;
-
-    if (title.length < 2) {
-      res.status(400).json({ error: 'Course title is required.' });
-      return;
-    }
-
-    const uploadedBannerBase64 =
-      typeof req.body?.uploadedBannerBase64 === 'string' ? req.body.uploadedBannerBase64 : '';
-    if (uploadedBannerBase64) {
-      const imgMatch = uploadedBannerBase64.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/);
-      if (imgMatch) {
-        const ext = imgMatch[1] === 'jpeg' ? 'jpg' : imgMatch[1];
-        const buf = Buffer.from(imgMatch[2], 'base64');
-        const fname = `${course.id}_banner_${Date.now()}.${ext}`;
-        const target = resolveSafeUploadPath(UPLOADS_DIR, fname);
-        if (target) {
-          fs.writeFileSync(target, buf);
-          bannerUrl = `/api/files/upload/${fname}`;
-        }
+      if (title.length < 2) {
+        res.status(400).json({ error: 'Course title is required.' });
+        return;
       }
-    }
 
-    if (bannerUrl && !isValidHttpOrLocalUrl(bannerUrl)) {
-      res.status(400).json({ error: 'Invalid banner URL.' });
-      return;
-    }
-
-    db.prepare(`
-      UPDATE courses SET title = ?, class_name = ?, academic_session = ?, description = ?, banner_url = ?, updated_at = ? WHERE id = ?
-    `).run(title, className, academicSession, description, bannerUrl, new Date().toISOString(), req.params.id);
-    res.json({ success: true });
-  });
-
-  app.delete('/api/admin/courses/:id', requireAdmin, (req, res) => {
-    db.prepare('DELETE FROM courses WHERE id = ?').run(req.params.id);
-    res.json({ success: true });
-  });
-
-  app.post('/api/admin/materials', requireAdmin, (req, res) => {
-    const category = String(req.body?.category || '').trim();
-    const allowedCategories = [
-      'lectures',
-      'notes',
-      'dpps',
-      'pyqs',
-      'assignments',
-      'important_questions',
-      'revision_materials',
-      'sample_papers',
-      'syllabus',
-      'ebooks',
-    ];
-    if (!allowedCategories.includes(category)) {
-      res.status(400).json({ error: 'Invalid content category.' });
-      return;
-    }
-
-    const courseId = String(req.body?.courseId || '').trim().slice(0, 80);
-    const title = String(req.body?.title || '').trim().slice(0, 160);
-    const subject = String(req.body?.subject || '').trim().slice(0, 60);
-    const description = String(req.body?.description || '').trim().slice(0, 1000);
-    const teacherName = String(req.body?.teacherName || '').trim().slice(0, 80);
-    const contentBody = String(req.body?.contentBody || '').trim().slice(0, 10000);
-    const chapterNumber = Math.max(1, Math.min(30, Number(req.body?.chapterNumber || 1)));
-    const durationSeconds = Math.max(0, Math.min(36000, Number(req.body?.durationSeconds || 0)));
-
-    if (title.length < 3 || subject.length < 2) {
-      res.status(400).json({ error: 'Title and subject are required.' });
-      return;
-    }
-
-    const normalizeProvidedUrl = (raw: string): string => {
-      const trimmed = raw.trim();
-      if (!trimmed) return '';
-      if (
-        trimmed.startsWith('/') ||
-        trimmed.startsWith('http://') ||
-        trimmed.startsWith('https://') ||
-        trimmed.startsWith('internal-lesson://')
-      ) {
-        return trimmed;
+      const id = generateId('crs');
+      const uploadedBannerBase64 =
+        typeof req.body?.uploadedBannerBase64 === 'string' ? req.body.uploadedBannerBase64 : '';
+      if (uploadedBannerBase64.startsWith('data:image/')) {
+        const uploaded = await uploadBatchFile(cloudPasscode, uploadedBannerBase64, `${id}_banner`);
+        bannerUrl = uploaded.publicUrl;
       }
-      return `https://${trimmed}`;
-    };
 
-    let fileUrl = normalizeProvidedUrl(String(req.body?.fileUrl || ''));
-    let videoUrl = normalizeProvidedUrl(String(req.body?.videoUrl || ''));
-    let thumbnailUrl = normalizeProvidedUrl(String(req.body?.thumbnailUrl || ''));
-    let fileSizeLabel = String(req.body?.fileSizeLabel || '').trim();
-    const id = generateId('mat');
-
-    const uploadedThumbBase64 =
-      typeof req.body?.uploadedThumbnailBase64 === 'string' ? req.body.uploadedThumbnailBase64 : '';
-    if (uploadedThumbBase64) {
-      const imgMatch = uploadedThumbBase64.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/);
-      if (imgMatch) {
-        const ext = imgMatch[1] === 'jpeg' ? 'jpg' : imgMatch[1];
-        const buf = Buffer.from(imgMatch[2].replace(/\s+/g, ''), 'base64');
-        const fname = `${id}_thumb.${ext}`;
-        const target = resolveSafeUploadPath(UPLOADS_DIR, fname);
-        if (target) {
-          fs.writeFileSync(target, buf);
-          thumbnailUrl = `/api/files/upload/${fname}`;
-        }
+      if (bannerUrl && !isValidHttpOrLocalUrl(bannerUrl)) {
+        res.status(400).json({ error: 'Invalid banner URL.' });
+        return;
       }
-    }
 
-    // Optional base64 PDF/video file upload from admin
-    const uploadedBase64 = typeof req.body?.uploadedFileBase64 === 'string' ? req.body.uploadedFileBase64 : '';
-    if (uploadedBase64) {
-      const pdfMatch = uploadedBase64.match(/^data:application\/pdf(?:;[^,]*)?;base64,([A-Za-z0-9+/=\s]+)$/);
-      const vidMatch = uploadedBase64.match(/^data:video\/([a-zA-Z0-9.+-]+)(?:;[^,]*)?;base64,([A-Za-z0-9+/=\s]+)$/);
-      if (pdfMatch) {
-        const buf = Buffer.from(pdfMatch[1].replace(/\s+/g, ''), 'base64');
-        const fname = `${id}.pdf`;
-        const target = resolveSafeUploadPath(UPLOADS_DIR, fname);
-        if (target) {
-          fs.writeFileSync(target, buf);
-          fileUrl = `/api/files/upload/${fname}`;
-          fileSizeLabel = `${Math.max(0.1, Number((buf.length / (1024 * 1024)).toFixed(1)))} MB PDF`;
-        }
-      } else if (vidMatch) {
-        const mimeSubtype = vidMatch[1].toLowerCase();
-        const extMap: Record<string, string> = {
-          mp4: 'mp4',
-          webm: 'webm',
-          quicktime: 'mov',
-          'x-m4v': 'm4v',
-          ogg: 'ogg',
-          'x-matroska': 'mkv',
-        };
-        const ext = extMap[mimeSubtype] || 'mp4';
-        const buf = Buffer.from(vidMatch[2].replace(/\s+/g, ''), 'base64');
-        const fname = `${id}.${ext}`;
-        const target = resolveSafeUploadPath(UPLOADS_DIR, fname);
-        if (target) {
-          fs.writeFileSync(target, buf);
-          videoUrl = `/api/files/upload/${fname}`;
-          fileSizeLabel = `${Math.max(0.1, Number((buf.length / (1024 * 1024)).toFixed(1)))} MB Video`;
-        }
-      }
-    }
+      const nowIso = new Date().toISOString();
+      await upsertBatchEntity(cloudPasscode, 'course', {
+        id,
+        title,
+        class_name: className,
+        academic_session: academicSession,
+        description,
+        banner_url: bannerUrl,
+        logo_url: '',
+        price_label: '',
+        is_active: 1,
+        created_at: nowIso,
+        updated_at: nowIso,
+      });
 
-    if (fileUrl && !isValidHttpOrLocalUrl(fileUrl)) {
-      res.status(400).json({ error: 'Invalid file URL.' });
-      return;
-    }
-    if (videoUrl && !videoUrl.startsWith('internal-lesson://') && !isValidHttpOrLocalUrl(videoUrl)) {
-      res.status(400).json({ error: 'Invalid video URL.' });
-      return;
-    }
-    if (thumbnailUrl && !isValidHttpOrLocalUrl(thumbnailUrl)) {
-      res.status(400).json({ error: 'Invalid thumbnail URL.' });
-      return;
-    }
-
-    if (category !== 'lectures' && !fileUrl) {
-      fileUrl = `/api/files/pdf/${id}`;
-      if (!fileSizeLabel) fileSizeLabel = 'PDF';
-    }
-    if (category === 'lectures' && !videoUrl) {
-      videoUrl = `internal-lesson://${id}`;
-      if (!fileSizeLabel) {
-        fileSizeLabel = durationSeconds > 0 ? `${Math.max(1, Math.round(durationSeconds / 60))} mins` : 'Lecture';
-      }
-    }
-
-    const nowIso = new Date().toISOString();
-    db.prepare(`
-      INSERT INTO study_materials (id, course_id, category, subject, title, description, teacher_name, file_url, video_url, thumbnail_url, duration_seconds, file_size_label, chapter_number, content_body, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      id,
-      courseId,
-      category,
-      subject,
-      title,
-      description,
-      teacherName,
-      fileUrl,
-      videoUrl,
-      thumbnailUrl,
-      category === 'lectures' ? durationSeconds : 0,
-      fileSizeLabel,
-      chapterNumber,
-      contentBody,
-      nowIso
-    );
-
-    if (category === 'lectures' || category === 'dpps') {
       db.prepare(`
-        INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
-        VALUES (?, NULL, ?, ?, ?, 'course_category', ?, ?)
-      `).run(
-        generateId('ntf'),
-        category === 'lectures' ? 'new_lecture' : 'new_dpp',
-        category === 'lectures' ? `New Lecture: ${title}` : `New DPP: ${title}`,
-        `${subject}${teacherName ? ` — ${teacherName}` : ''}`,
+        INSERT INTO courses (id, title, class_name, academic_session, description, banner_url, logo_url, price_label, is_active, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, '', '', 1, ?, ?)
+      `).run(id, title, className, academicSession, description, bannerUrl, nowIso, nowIso);
+      invalidateBatchPullCache();
+
+      res.status(201).json({ success: true, id });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to create course.' });
+    }
+  });
+
+  app.put('/api/admin/courses/:id', requireAdmin, async (req, res) => {
+    try {
+      const cloudPasscode = getServerCloudAdminPasscode();
+      if (!cloudPasscode) {
+        res.status(401).json({
+          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+        });
+        return;
+      }
+
+      const course = db.prepare('SELECT * FROM courses WHERE id = ?').get(req.params.id) as
+        | { id: string; banner_url: string; logo_url: string; price_label: string; created_at: string }
+        | undefined;
+      if (!course) {
+        res.status(404).json({ error: 'Course not found.' });
+        return;
+      }
+      const title = String(req.body?.title || '').trim().slice(0, 100);
+      const className = String(req.body?.className || '10th').trim().slice(0, 30);
+      const academicSession = String(req.body?.academicSession || '').trim().slice(0, 30);
+      const description = String(req.body?.description || '').trim().slice(0, 1000);
+      let bannerUrl = req.body?.bannerUrl !== undefined ? String(req.body.bannerUrl).trim() : course.banner_url;
+
+      if (title.length < 2) {
+        res.status(400).json({ error: 'Course title is required.' });
+        return;
+      }
+
+      const uploadedBannerBase64 =
+        typeof req.body?.uploadedBannerBase64 === 'string' ? req.body.uploadedBannerBase64 : '';
+      if (uploadedBannerBase64.startsWith('data:image/')) {
+        const uploaded = await uploadBatchFile(cloudPasscode, uploadedBannerBase64, `${course.id}_banner`);
+        bannerUrl = uploaded.publicUrl;
+      }
+
+      if (bannerUrl && !isValidHttpOrLocalUrl(bannerUrl)) {
+        res.status(400).json({ error: 'Invalid banner URL.' });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      await upsertBatchEntity(cloudPasscode, 'course', {
+        id: course.id,
+        title,
+        class_name: className,
+        academic_session: academicSession,
+        description,
+        banner_url: bannerUrl,
+        logo_url: course.logo_url || '',
+        price_label: course.price_label || '',
+        is_active: 1,
+        created_at: course.created_at || nowIso,
+        updated_at: nowIso,
+      });
+
+      db.prepare(`
+        UPDATE courses SET title = ?, class_name = ?, academic_session = ?, description = ?, banner_url = ?, updated_at = ? WHERE id = ?
+      `).run(title, className, academicSession, description, bannerUrl, nowIso, req.params.id);
+      invalidateBatchPullCache();
+      res.json({ success: true });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update course.' });
+    }
+  });
+
+  app.delete('/api/admin/courses/:id', requireAdmin, async (req, res) => {
+    try {
+      const cloudPasscode = getServerCloudAdminPasscode();
+      if (!cloudPasscode) {
+        res.status(401).json({
+          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+        });
+        return;
+      }
+      await deleteBatchEntity(cloudPasscode, 'course', req.params.id);
+      db.prepare('DELETE FROM courses WHERE id = ?').run(req.params.id);
+      invalidateBatchPullCache();
+      res.json({ success: true });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to delete course.' });
+    }
+  });
+
+  app.post('/api/admin/materials', requireAdmin, async (req, res) => {
+    try {
+      const cloudPasscode = getServerCloudAdminPasscode();
+      if (!cloudPasscode) {
+        res.status(401).json({
+          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+        });
+        return;
+      }
+
+      const category = String(req.body?.category || '').trim();
+      const allowedCategories = [
+        'lectures',
+        'notes',
+        'dpps',
+        'pyqs',
+        'assignments',
+        'important_questions',
+        'revision_materials',
+        'sample_papers',
+        'syllabus',
+        'ebooks',
+      ];
+      if (!allowedCategories.includes(category)) {
+        res.status(400).json({ error: 'Invalid content category.' });
+        return;
+      }
+
+      const courseId = String(req.body?.courseId || '').trim().slice(0, 80);
+      const title = String(req.body?.title || '').trim().slice(0, 160);
+      const subject = String(req.body?.subject || '').trim().slice(0, 60);
+      const description = String(req.body?.description || '').trim().slice(0, 1000);
+      const teacherName = String(req.body?.teacherName || '').trim().slice(0, 80);
+      const contentBody = String(req.body?.contentBody || '').trim().slice(0, 10000);
+      const chapterNumber = Math.max(1, Math.min(30, Number(req.body?.chapterNumber || 1)));
+      const durationSeconds = Math.max(0, Math.min(36000, Number(req.body?.durationSeconds || 0)));
+
+      if (title.length < 3 || subject.length < 2) {
+        res.status(400).json({ error: 'Title and subject are required.' });
+        return;
+      }
+
+      const normalizeProvidedUrl = (raw: string): string => {
+        const trimmed = raw.trim();
+        if (!trimmed) return '';
+        if (
+          trimmed.startsWith('/') ||
+          trimmed.startsWith('http://') ||
+          trimmed.startsWith('https://') ||
+          trimmed.startsWith('internal-lesson://')
+        ) {
+          return trimmed;
+        }
+        return `https://${trimmed}`;
+      };
+
+      let fileUrl = normalizeProvidedUrl(String(req.body?.fileUrl || ''));
+      let videoUrl = normalizeProvidedUrl(String(req.body?.videoUrl || ''));
+      let thumbnailUrl = normalizeProvidedUrl(String(req.body?.thumbnailUrl || ''));
+      let fileSizeLabel = String(req.body?.fileSizeLabel || '').trim();
+      const id = generateId('mat');
+
+      const uploadedThumbBase64 =
+        typeof req.body?.uploadedThumbnailBase64 === 'string' ? req.body.uploadedThumbnailBase64 : '';
+      if (uploadedThumbBase64.startsWith('data:image/')) {
+        const uploadedThumb = await uploadBatchFile(cloudPasscode, uploadedThumbBase64, `${id}_thumb`);
+        thumbnailUrl = uploadedThumb.publicUrl;
+      }
+
+      const uploadedBase64 = typeof req.body?.uploadedFileBase64 === 'string' ? req.body.uploadedFileBase64 : '';
+      if (uploadedBase64.startsWith('data:application/pdf')) {
+        const uploadedPdf = await uploadBatchFile(cloudPasscode, uploadedBase64, id);
+        fileUrl = uploadedPdf.publicUrl;
+        if (!fileSizeLabel) {
+          fileSizeLabel = `${Math.max(0.1, Number((uploadedPdf.sizeBytes / (1024 * 1024)).toFixed(1)))} MB PDF`;
+        }
+      } else if (uploadedBase64.startsWith('data:video/')) {
+        const uploadedVid = await uploadBatchFile(cloudPasscode, uploadedBase64, id);
+        videoUrl = uploadedVid.publicUrl;
+        if (!fileSizeLabel) {
+          fileSizeLabel = `${Math.max(0.1, Number((uploadedVid.sizeBytes / (1024 * 1024)).toFixed(1)))} MB Video`;
+        }
+      }
+
+      if (fileUrl && !isValidHttpOrLocalUrl(fileUrl)) {
+        res.status(400).json({ error: 'Invalid file URL.' });
+        return;
+      }
+      if (videoUrl && !videoUrl.startsWith('internal-lesson://') && !isValidHttpOrLocalUrl(videoUrl)) {
+        res.status(400).json({ error: 'Invalid video URL.' });
+        return;
+      }
+      if (thumbnailUrl && !isValidHttpOrLocalUrl(thumbnailUrl)) {
+        res.status(400).json({ error: 'Invalid thumbnail URL.' });
+        return;
+      }
+
+      if (category !== 'lectures' && !fileUrl) {
+        fileUrl = `/api/files/pdf/${id}`;
+        if (!fileSizeLabel) fileSizeLabel = 'PDF';
+      }
+      if (category === 'lectures' && !videoUrl) {
+        videoUrl = `internal-lesson://${id}`;
+        if (!fileSizeLabel) {
+          fileSizeLabel = durationSeconds > 0 ? `${Math.max(1, Math.round(durationSeconds / 60))} mins` : 'Lecture';
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const storedDuration = category === 'lectures' ? durationSeconds : 0;
+
+      await upsertBatchEntity(cloudPasscode, 'material', {
+        id,
+        course_id: courseId,
         category,
+        subject,
+        title,
+        description,
+        teacher_name: teacherName,
+        file_url: fileUrl,
+        video_url: videoUrl,
+        thumbnail_url: thumbnailUrl,
+        duration_seconds: storedDuration,
+        file_size_label: fileSizeLabel,
+        chapter_number: chapterNumber,
+        content_body: contentBody,
+        created_at: nowIso,
+      });
+
+      db.prepare(`
+        INSERT INTO study_materials (id, course_id, category, subject, title, description, teacher_name, file_url, video_url, thumbnail_url, duration_seconds, file_size_label, chapter_number, content_body, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        id,
+        courseId,
+        category,
+        subject,
+        title,
+        description,
+        teacherName,
+        fileUrl,
+        videoUrl,
+        thumbnailUrl,
+        storedDuration,
+        fileSizeLabel,
+        chapterNumber,
+        contentBody,
         nowIso
       );
+
+      if (category === 'lectures' || category === 'dpps') {
+        const ntfId = generateId('ntf');
+        const ntfType = category === 'lectures' ? 'new_lecture' : 'new_dpp';
+        const ntfTitle = category === 'lectures' ? `New Lecture: ${title}` : `New DPP: ${title}`;
+        const ntfMsg = `${subject}${teacherName ? ` — ${teacherName}` : ''}`;
+
+        await upsertBatchEntity(cloudPasscode, 'notification', {
+          id: ntfId,
+          user_id: null,
+          type: ntfType,
+          title: ntfTitle,
+          message: ntfMsg,
+          target_screen: 'course_category',
+          target_id: category,
+          created_at: nowIso,
+        });
+
+        db.prepare(`
+          INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
+          VALUES (?, NULL, ?, ?, ?, 'course_category', ?, ?)
+        `).run(ntfId, ntfType, ntfTitle, ntfMsg, category, nowIso);
+      }
+
+      invalidateBatchPullCache();
+      res.status(201).json({ success: true, id });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to upload study material.' });
     }
-
-    res.status(201).json({ success: true, id });
   });
 
-  app.delete('/api/admin/materials/:id', requireAdmin, (req, res) => {
-    db.prepare('DELETE FROM study_materials WHERE id = ?').run(req.params.id);
-    res.json({ success: true });
-  });
-
-  app.post('/api/admin/tests', requireAdmin, (req, res) => {
-    const courseId = String(req.body?.courseId || '').trim().slice(0, 80);
-    const title = String(req.body?.title || '').trim().slice(0, 140);
-    const subject = String(req.body?.subject || '').trim().slice(0, 60);
-    const description = String(req.body?.description || '').trim().slice(0, 500);
-    const durationMinutes = Math.max(5, Math.min(180, Number(req.body?.durationMinutes || 30)));
-    const scheduledDate = String(req.body?.scheduledDate || new Date().toISOString().slice(0, 10));
-    const questions = Array.isArray(req.body?.questions) ? req.body.questions : [];
-
-    if (title.length < 3 || subject.length < 2 || questions.length === 0) {
-      res.status(400).json({ error: 'Test title, subject, and at least one question are required.' });
-      return;
+  app.delete('/api/admin/materials/:id', requireAdmin, async (req, res) => {
+    try {
+      const cloudPasscode = getServerCloudAdminPasscode();
+      if (!cloudPasscode) {
+        res.status(401).json({
+          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+        });
+        return;
+      }
+      await deleteBatchEntity(cloudPasscode, 'material', req.params.id);
+      db.prepare('DELETE FROM study_materials WHERE id = ?').run(req.params.id);
+      invalidateBatchPullCache();
+      res.json({ success: true });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to delete material.' });
     }
-
-    const sanitizedQuestions = questions.map((q: Record<string, unknown>, idx: number) => ({
-      id: `q_${idx + 1}_${crypto.randomBytes(2).toString('hex')}`,
-      question: String(q.question || '').trim(),
-      options: Array.isArray(q.options) ? q.options.map((o) => String(o).trim()).slice(0, 4) : ['A', 'B', 'C', 'D'],
-      correctIndex: Math.max(0, Math.min(3, Number(q.correctIndex || 0))),
-      marks: Math.max(1, Math.min(20, Number(q.marks || 4))),
-      explanation: String(q.explanation || '').trim(),
-    }));
-
-    const totalMarks = sanitizedQuestions.reduce((acc: number, q: { marks: number }) => acc + q.marks, 0);
-    const id = generateId('tst');
-    const nowIso = new Date().toISOString();
-
-    db.prepare(`
-      INSERT INTO tests (id, course_id, title, subject, description, duration_minutes, total_marks, scheduled_date, questions_json, is_published, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-    `).run(
-      id,
-      courseId,
-      title,
-      subject,
-      description,
-      durationMinutes,
-      totalMarks,
-      scheduledDate,
-      JSON.stringify(sanitizedQuestions),
-      nowIso
-    );
-
-    db.prepare(`
-      INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
-      VALUES (?, NULL, 'new_test', ?, ?, 'tests', ?, ?)
-    `).run(
-      generateId('ntf'),
-      `New Test Published: ${title}`,
-      `${subject} (${totalMarks} Marks · ${durationMinutes} mins) is now available in Tests.`,
-      id,
-      nowIso
-    );
-
-    res.status(201).json({ success: true, id });
   });
 
-  app.delete('/api/admin/tests/:id', requireAdmin, (req, res) => {
-    db.prepare('DELETE FROM tests WHERE id = ?').run(req.params.id);
-    res.json({ success: true });
+  app.post('/api/admin/tests', requireAdmin, async (req, res) => {
+    try {
+      const cloudPasscode = getServerCloudAdminPasscode();
+      if (!cloudPasscode) {
+        res.status(401).json({
+          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+        });
+        return;
+      }
+
+      const courseId = String(req.body?.courseId || '').trim().slice(0, 80);
+      const title = String(req.body?.title || '').trim().slice(0, 140);
+      const subject = String(req.body?.subject || '').trim().slice(0, 60);
+      const description = String(req.body?.description || '').trim().slice(0, 500);
+      const durationMinutes = Math.max(5, Math.min(180, Number(req.body?.durationMinutes || 30)));
+      const scheduledDate = String(req.body?.scheduledDate || new Date().toISOString().slice(0, 10));
+      const questions = Array.isArray(req.body?.questions) ? req.body.questions : [];
+
+      if (title.length < 3 || subject.length < 2 || questions.length === 0) {
+        res.status(400).json({ error: 'Test title, subject, and at least one question are required.' });
+        return;
+      }
+
+      const sanitizedQuestions = questions.map((q: Record<string, unknown>, idx: number) => ({
+        id: `q_${idx + 1}_${crypto.randomBytes(2).toString('hex')}`,
+        question: String(q.question || '').trim(),
+        options: Array.isArray(q.options) ? q.options.map((o) => String(o).trim()).slice(0, 4) : ['A', 'B', 'C', 'D'],
+        correctIndex: Math.max(0, Math.min(3, Number(q.correctIndex || 0))),
+        marks: Math.max(1, Math.min(20, Number(q.marks || 4))),
+        explanation: String(q.explanation || '').trim(),
+      }));
+
+      const totalMarks = sanitizedQuestions.reduce((acc: number, q: { marks: number }) => acc + q.marks, 0);
+      const id = generateId('tst');
+      const nowIso = new Date().toISOString();
+      const questionsJson = JSON.stringify(sanitizedQuestions);
+
+      await upsertBatchEntity(cloudPasscode, 'test', {
+        id,
+        course_id: courseId,
+        title,
+        subject,
+        description,
+        duration_minutes: durationMinutes,
+        total_marks: totalMarks,
+        scheduled_date: scheduledDate,
+        questions_json: questionsJson,
+        is_published: 1,
+        created_at: nowIso,
+      });
+
+      const ntfId = generateId('ntf');
+      const ntfTitle = `New Test Published: ${title}`;
+      const ntfMsg = `${subject} (${totalMarks} Marks · ${durationMinutes} mins) is now available in Tests.`;
+
+      await upsertBatchEntity(cloudPasscode, 'notification', {
+        id: ntfId,
+        user_id: null,
+        type: 'new_test',
+        title: ntfTitle,
+        message: ntfMsg,
+        target_screen: 'tests',
+        target_id: id,
+        created_at: nowIso,
+      });
+
+      db.prepare(`
+        INSERT INTO tests (id, course_id, title, subject, description, duration_minutes, total_marks, scheduled_date, questions_json, is_published, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+      `).run(id, courseId, title, subject, description, durationMinutes, totalMarks, scheduledDate, questionsJson, nowIso);
+
+      db.prepare(`
+        INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
+        VALUES (?, NULL, 'new_test', ?, ?, 'tests', ?, ?)
+      `).run(ntfId, ntfTitle, ntfMsg, id, nowIso);
+
+      invalidateBatchPullCache();
+      res.status(201).json({ success: true, id });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to create test.' });
+    }
+  });
+
+  app.delete('/api/admin/tests/:id', requireAdmin, async (req, res) => {
+    try {
+      const cloudPasscode = getServerCloudAdminPasscode();
+      if (!cloudPasscode) {
+        res.status(401).json({
+          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+        });
+        return;
+      }
+      await deleteBatchEntity(cloudPasscode, 'test', req.params.id);
+      db.prepare('DELETE FROM tests WHERE id = ?').run(req.params.id);
+      invalidateBatchPullCache();
+      res.json({ success: true });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to delete test.' });
+    }
   });
 
   app.get('/api/admin/test-results', requireAdmin, (_req, res) => {
@@ -1785,170 +2124,302 @@ async function startServer() {
     res.json({ results });
   });
 
-  app.post('/api/admin/live-classes', requireAdmin, (req, res) => {
-    const courseId = String(req.body?.courseId || '').trim().slice(0, 80);
-    const title = String(req.body?.title || '').trim().slice(0, 140);
-    const subject = String(req.body?.subject || '').trim().slice(0, 60);
-    const teacherName = String(req.body?.teacherName || '').trim().slice(0, 80);
-    const scheduledStart = String(req.body?.scheduledStart || '');
-    const scheduledEnd = String(req.body?.scheduledEnd || '');
-    const meetingUrl = String(req.body?.meetingUrl || '').trim();
-    const recordingUrl = String(req.body?.recordingUrl || '').trim();
-    const statusOverride = String(req.body?.statusOverride || 'auto');
-    const durationLabel = String(req.body?.durationLabel || '').trim();
-    const thumbnailUrl = String(req.body?.thumbnailUrl || '').trim();
-
-    if (title.length < 3 || !subject || !scheduledStart || !scheduledEnd) {
-      res.status(400).json({ error: 'Title, subject, start time, and end time are required.' });
-      return;
-    }
-    if (meetingUrl && !isValidHttpOrLocalUrl(meetingUrl)) {
-      res.status(400).json({ error: 'Invalid meeting URL.' });
-      return;
-    }
-    if (recordingUrl && !recordingUrl.startsWith('internal-lesson://') && !isValidHttpOrLocalUrl(recordingUrl)) {
-      res.status(400).json({ error: 'Invalid recording URL.' });
-      return;
-    }
-    if (thumbnailUrl && !isValidHttpOrLocalUrl(thumbnailUrl)) {
-      res.status(400).json({ error: 'Invalid thumbnail URL.' });
-      return;
-    }
-
-    const id = generateId('live');
-    const nowIso = new Date().toISOString();
-
-    db.prepare(`
-      INSERT INTO live_classes (id, course_id, title, subject, teacher_name, thumbnail_url, scheduled_start, scheduled_end, status_override, meeting_url, recording_url, duration_label, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      id,
-      courseId,
-      title,
-      subject,
-      teacherName,
-      thumbnailUrl,
-      new Date(scheduledStart).toISOString(),
-      new Date(scheduledEnd).toISOString(),
-      ['auto', 'live', 'upcoming', 'completed'].includes(statusOverride) ? statusOverride : 'auto',
-      meetingUrl,
-      recordingUrl,
-      durationLabel,
-      nowIso
-    );
-
-    const effStatus = getEffectiveLiveStatus({
-      scheduled_start: new Date(scheduledStart).toISOString(),
-      scheduled_end: new Date(scheduledEnd).toISOString(),
-      status_override: statusOverride,
-    });
-
-    db.prepare(`
-      INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
-      VALUES (?, NULL, ?, ?, ?, 'live_classes', ?, ?)
-    `).run(
-      generateId('ntf'),
-      effStatus === 'live' ? 'live_starting' : 'live_upcoming',
-      effStatus === 'live' ? `Live Now: ${title}` : `Scheduled Live Class: ${title}`,
-      `${subject}${teacherName ? ` by ${teacherName}` : ''}. Tap to open Live Classes.`,
-      id,
-      nowIso
-    );
-
-    res.status(201).json({ success: true, id });
-  });
-
-  app.patch('/api/admin/live-classes/:id', requireAdmin, (req, res) => {
-    const existing = db.prepare('SELECT * FROM live_classes WHERE id = ?').get(req.params.id) as
-      | {
-          id: string;
-          title: string;
-          subject: string;
-          teacher_name: string;
-          status_override: string;
-          meeting_url: string;
-          recording_url: string;
-        }
-      | undefined;
-    if (!existing) {
-      res.status(404).json({ error: 'Live class not found.' });
-      return;
-    }
-
-    const normalizeLink = (raw: string): string => {
-      const t = raw.trim();
-      if (!t) return '';
-      if (t.startsWith('/') || t.startsWith('http://') || t.startsWith('https://') || t.startsWith('internal-lesson://')) {
-        return t;
+  app.post('/api/admin/live-classes', requireAdmin, async (req, res) => {
+    try {
+      const cloudPasscode = getServerCloudAdminPasscode();
+      if (!cloudPasscode) {
+        res.status(401).json({
+          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+        });
+        return;
       }
-      return `https://${t}`;
-    };
 
-    const statusOverride = req.body?.statusOverride !== undefined ? String(req.body.statusOverride) : existing.status_override;
-    const recordingUrl =
-      req.body?.recordingUrl !== undefined ? normalizeLink(String(req.body.recordingUrl)) : existing.recording_url;
-    const meetingUrl =
-      req.body?.meetingUrl !== undefined ? normalizeLink(String(req.body.meetingUrl)) : existing.meeting_url;
+      const courseId = String(req.body?.courseId || '').trim().slice(0, 80);
+      const title = String(req.body?.title || '').trim().slice(0, 140);
+      const subject = String(req.body?.subject || '').trim().slice(0, 60);
+      const teacherName = String(req.body?.teacherName || '').trim().slice(0, 80);
+      const scheduledStart = String(req.body?.scheduledStart || '');
+      const scheduledEnd = String(req.body?.scheduledEnd || '');
+      const meetingUrl = String(req.body?.meetingUrl || '').trim();
+      const recordingUrl = String(req.body?.recordingUrl || '').trim();
+      const statusOverride = String(req.body?.statusOverride || 'auto');
+      const durationLabel = String(req.body?.durationLabel || '').trim();
+      let thumbnailUrl = String(req.body?.thumbnailUrl || '').trim();
 
-    if (!['auto', 'live', 'upcoming', 'completed'].includes(statusOverride)) {
-      res.status(400).json({ error: 'Invalid status override.' });
-      return;
-    }
-    if (meetingUrl && !isValidHttpOrLocalUrl(meetingUrl)) {
-      res.status(400).json({ error: 'Invalid meeting URL.' });
-      return;
-    }
-    if (recordingUrl && !recordingUrl.startsWith('internal-lesson://') && !isValidHttpOrLocalUrl(recordingUrl)) {
-      res.status(400).json({ error: 'Invalid recording URL.' });
-      return;
-    }
+      if (title.length < 3 || !subject || !scheduledStart || !scheduledEnd) {
+        res.status(400).json({ error: 'Title, subject, start time, and end time are required.' });
+        return;
+      }
 
-    db.prepare('UPDATE live_classes SET status_override = ?, meeting_url = ?, recording_url = ? WHERE id = ?').run(
-      statusOverride,
-      meetingUrl,
-      recordingUrl,
-      existing.id
-    );
+      const id = generateId('live');
+      const uploadedThumbBase64 =
+        typeof req.body?.uploadedThumbnailBase64 === 'string' ? req.body.uploadedThumbnailBase64 : '';
+      if (uploadedThumbBase64.startsWith('data:image/')) {
+        const uploadedThumb = await uploadBatchFile(cloudPasscode, uploadedThumbBase64, `${id}_thumb`);
+        thumbnailUrl = uploadedThumb.publicUrl;
+      }
 
-    if (statusOverride === 'live') {
+      if (meetingUrl && !isValidHttpOrLocalUrl(meetingUrl)) {
+        res.status(400).json({ error: 'Invalid meeting URL.' });
+        return;
+      }
+      if (recordingUrl && !recordingUrl.startsWith('internal-lesson://') && !isValidHttpOrLocalUrl(recordingUrl)) {
+        res.status(400).json({ error: 'Invalid recording URL.' });
+        return;
+      }
+      if (thumbnailUrl && !isValidHttpOrLocalUrl(thumbnailUrl)) {
+        res.status(400).json({ error: 'Invalid thumbnail URL.' });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const startIso = new Date(scheduledStart).toISOString();
+      const endIso = new Date(scheduledEnd).toISOString();
+      const validOverride = ['auto', 'live', 'upcoming', 'completed'].includes(statusOverride) ? statusOverride : 'auto';
+
+      await upsertBatchEntity(cloudPasscode, 'live_class', {
+        id,
+        course_id: courseId,
+        title,
+        subject,
+        teacher_name: teacherName,
+        thumbnail_url: thumbnailUrl,
+        scheduled_start: startIso,
+        scheduled_end: endIso,
+        status_override: validOverride,
+        meeting_url: meetingUrl,
+        recording_url: recordingUrl,
+        duration_label: durationLabel,
+        created_at: nowIso,
+      });
+
+      const effStatus = getEffectiveLiveStatus({
+        scheduled_start: startIso,
+        scheduled_end: endIso,
+        status_override: validOverride,
+      });
+
+      const ntfId = generateId('ntf');
+      const ntfType = effStatus === 'live' ? 'live_starting' : 'live_upcoming';
+      const ntfTitle = effStatus === 'live' ? `Live Now: ${title}` : `Scheduled Live Class: ${title}`;
+      const ntfMsg = `${subject}${teacherName ? ` by ${teacherName}` : ''}. Tap to open Live Classes.`;
+
+      await upsertBatchEntity(cloudPasscode, 'notification', {
+        id: ntfId,
+        user_id: null,
+        type: ntfType,
+        title: ntfTitle,
+        message: ntfMsg,
+        target_screen: 'live_classes',
+        target_id: id,
+        created_at: nowIso,
+      });
+
+      db.prepare(`
+        INSERT INTO live_classes (id, course_id, title, subject, teacher_name, thumbnail_url, scheduled_start, scheduled_end, status_override, meeting_url, recording_url, duration_label, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        id,
+        courseId,
+        title,
+        subject,
+        teacherName,
+        thumbnailUrl,
+        startIso,
+        endIso,
+        validOverride,
+        meetingUrl,
+        recordingUrl,
+        durationLabel,
+        nowIso
+      );
+
       db.prepare(`
         INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
-        VALUES (?, NULL, 'live_starting', ?, ?, 'live_classes', ?, ?)
-      `).run(
-        generateId('ntf'),
-        `Live Class Starting Now: ${existing.title}`,
-        `${existing.subject} with ${existing.teacher_name} has started! Join now.`,
-        existing.id,
-        new Date().toISOString()
+        VALUES (?, NULL, ?, ?, ?, 'live_classes', ?, ?)
+      `).run(ntfId, ntfType, ntfTitle, ntfMsg, id, nowIso);
+
+      invalidateBatchPullCache();
+      res.status(201).json({ success: true, id });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to create live class.' });
+    }
+  });
+
+  app.patch('/api/admin/live-classes/:id', requireAdmin, async (req, res) => {
+    try {
+      const cloudPasscode = getServerCloudAdminPasscode();
+      if (!cloudPasscode) {
+        res.status(401).json({
+          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+        });
+        return;
+      }
+
+      const existing = db.prepare('SELECT * FROM live_classes WHERE id = ?').get(req.params.id) as
+        | {
+            id: string;
+            course_id: string;
+            title: string;
+            subject: string;
+            teacher_name: string;
+            thumbnail_url: string;
+            scheduled_start: string;
+            scheduled_end: string;
+            status_override: string;
+            meeting_url: string;
+            recording_url: string;
+            duration_label: string;
+            created_at: string;
+          }
+        | undefined;
+      if (!existing) {
+        res.status(404).json({ error: 'Live class not found.' });
+        return;
+      }
+
+      const normalizeLink = (raw: string): string => {
+        const t = raw.trim();
+        if (!t) return '';
+        if (t.startsWith('/') || t.startsWith('http://') || t.startsWith('https://') || t.startsWith('internal-lesson://')) {
+          return t;
+        }
+        return `https://${t}`;
+      };
+
+      const statusOverride =
+        req.body?.statusOverride !== undefined ? String(req.body.statusOverride) : existing.status_override;
+      const recordingUrl =
+        req.body?.recordingUrl !== undefined ? normalizeLink(String(req.body.recordingUrl)) : existing.recording_url;
+      const meetingUrl =
+        req.body?.meetingUrl !== undefined ? normalizeLink(String(req.body.meetingUrl)) : existing.meeting_url;
+
+      if (!['auto', 'live', 'upcoming', 'completed'].includes(statusOverride)) {
+        res.status(400).json({ error: 'Invalid status override.' });
+        return;
+      }
+      if (meetingUrl && !isValidHttpOrLocalUrl(meetingUrl)) {
+        res.status(400).json({ error: 'Invalid meeting URL.' });
+        return;
+      }
+      if (recordingUrl && !recordingUrl.startsWith('internal-lesson://') && !isValidHttpOrLocalUrl(recordingUrl)) {
+        res.status(400).json({ error: 'Invalid recording URL.' });
+        return;
+      }
+
+      await upsertBatchEntity(cloudPasscode, 'live_class', {
+        id: existing.id,
+        course_id: existing.course_id,
+        title: existing.title,
+        subject: existing.subject,
+        teacher_name: existing.teacher_name,
+        thumbnail_url: existing.thumbnail_url,
+        scheduled_start: existing.scheduled_start,
+        scheduled_end: existing.scheduled_end,
+        status_override: statusOverride,
+        meeting_url: meetingUrl,
+        recording_url: recordingUrl,
+        duration_label: existing.duration_label,
+        created_at: existing.created_at,
+      });
+
+      db.prepare('UPDATE live_classes SET status_override = ?, meeting_url = ?, recording_url = ? WHERE id = ?').run(
+        statusOverride,
+        meetingUrl,
+        recordingUrl,
+        existing.id
       );
-    }
 
-    res.json({ success: true });
+      if (statusOverride === 'live') {
+        const ntfId = generateId('ntf');
+        const nowIso = new Date().toISOString();
+        const ntfTitle = `Live Class Starting Now: ${existing.title}`;
+        const ntfMsg = `${existing.subject} with ${existing.teacher_name} has started! Join now.`;
+        await upsertBatchEntity(cloudPasscode, 'notification', {
+          id: ntfId,
+          user_id: null,
+          type: 'live_starting',
+          title: ntfTitle,
+          message: ntfMsg,
+          target_screen: 'live_classes',
+          target_id: existing.id,
+          created_at: nowIso,
+        });
+        db.prepare(`
+          INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
+          VALUES (?, NULL, 'live_starting', ?, ?, 'live_classes', ?, ?)
+        `).run(ntfId, ntfTitle, ntfMsg, existing.id, nowIso);
+      }
+
+      invalidateBatchPullCache();
+      res.json({ success: true });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update live class.' });
+    }
   });
 
-  app.delete('/api/admin/live-classes/:id', requireAdmin, (req, res) => {
-    db.prepare('DELETE FROM live_classes WHERE id = ?').run(req.params.id);
-    res.json({ success: true });
+  app.delete('/api/admin/live-classes/:id', requireAdmin, async (req, res) => {
+    try {
+      const cloudPasscode = getServerCloudAdminPasscode();
+      if (!cloudPasscode) {
+        res.status(401).json({
+          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+        });
+        return;
+      }
+      await deleteBatchEntity(cloudPasscode, 'live_class', req.params.id);
+      db.prepare('DELETE FROM live_classes WHERE id = ?').run(req.params.id);
+      invalidateBatchPullCache();
+      res.json({ success: true });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to delete live class.' });
+    }
   });
 
-  app.post('/api/admin/notifications', requireAdmin, (req, res) => {
-    const type = String(req.body?.type || 'announcement');
-    const title = String(req.body?.title || '').trim().slice(0, 140);
-    const message = String(req.body?.message || '').trim().slice(0, 600);
-    const targetScreen = String(req.body?.targetScreen || 'home');
+  app.post('/api/admin/notifications', requireAdmin, async (req, res) => {
+    try {
+      const cloudPasscode = getServerCloudAdminPasscode();
+      if (!cloudPasscode) {
+        res.status(401).json({
+          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+        });
+        return;
+      }
 
-    if (title.length < 3 || message.length < 3) {
-      res.status(400).json({ error: 'Notification title and message are required.' });
-      return;
+      const type = String(req.body?.type || 'announcement');
+      const title = String(req.body?.title || '').trim().slice(0, 140);
+      const message = String(req.body?.message || '').trim().slice(0, 600);
+      const targetScreen = String(req.body?.targetScreen || 'home');
+
+      if (title.length < 3 || message.length < 3) {
+        res.status(400).json({ error: 'Notification title and message are required.' });
+        return;
+      }
+
+      const id = generateId('ntf');
+      const nowIso = new Date().toISOString();
+
+      await upsertBatchEntity(cloudPasscode, 'notification', {
+        id,
+        user_id: null,
+        type,
+        title,
+        message,
+        target_screen: targetScreen,
+        target_id: '',
+        created_at: nowIso,
+      });
+
+      db.prepare(`
+        INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
+        VALUES (?, NULL, ?, ?, ?, ?, '', ?)
+      `).run(id, type, title, message, targetScreen, nowIso);
+
+      invalidateBatchPullCache();
+      res.status(201).json({ success: true, id });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to send notification.' });
     }
-
-    const id = generateId('ntf');
-    db.prepare(`
-      INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
-      VALUES (?, NULL, ?, ?, ?, ?, '', ?)
-    `).run(id, type, title, message, targetScreen, new Date().toISOString());
-
-    res.status(201).json({ success: true, id });
   });
 
   // ==================== ANDROID APK BUILDER EXPORT ====================

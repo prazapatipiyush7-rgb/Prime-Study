@@ -35,6 +35,7 @@ public class MainActivity extends BridgeActivity {
   @Override
   protected void onCreate(Bundle savedInstanceState) {
     super.onCreate(savedInstanceState);
+    getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
 
     applySystemBarColors();
 
@@ -168,14 +169,25 @@ public class MainActivity extends BridgeActivity {
   @Override
   public void onWindowFocusChanged(boolean hasFocus) {
     super.onWindowFocusChanged(hasFocus);
-    if (hasFocus && isImmersiveFullscreen) {
-      Window window = getWindow();
-      WindowInsetsControllerCompat insetsController = WindowCompat.getInsetsController(window, window.getDecorView());
-      if (insetsController != null) {
-        insetsController.setSystemBarsBehavior(
-          WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        );
-        insetsController.hide(WindowInsetsCompat.Type.systemBars());
+    View decorView = getWindow().getDecorView();
+    if (!hasFocus) {
+      getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
+      if (decorView != null) {
+        decorView.setAlpha(0f);
+      }
+    } else {
+      if (decorView != null) {
+        decorView.setAlpha(1f);
+      }
+      if (isImmersiveFullscreen) {
+        Window window = getWindow();
+        WindowInsetsControllerCompat insetsController = WindowCompat.getInsetsController(window, window.getDecorView());
+        if (insetsController != null) {
+          insetsController.setSystemBarsBehavior(
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+          );
+          insetsController.hide(WindowInsetsCompat.Type.systemBars());
+        }
       }
     }
   }
