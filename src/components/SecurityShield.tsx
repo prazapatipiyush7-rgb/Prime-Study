@@ -16,7 +16,6 @@ export const SecurityShield: React.FC<SecurityShieldProps> = ({ children }) => {
 
     // 2. Prevent copy, cut, paste, and text drag
     const handleCopyCutPaste = (e: ClipboardEvent) => {
-      // Allow inside inputs/textareas if user is typing a name/number
       const target = e.target as HTMLElement;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
         return;
@@ -33,15 +32,13 @@ export const SecurityShield: React.FC<SecurityShieldProps> = ({ children }) => {
       const isMac = navigator.platform.toUpperCase().indexOf('MAC') >= 0;
       const ctrlOrCmd = isMac ? e.metaKey : e.ctrlKey;
 
-      // PrintScreen
       if (e.key === 'PrintScreen') {
         e.preventDefault();
         setIsSecurelyBlocked(true);
-        setTimeout(() => setIsSecurelyBlocked(false), 3000);
+        setTimeout(() => setIsSecurelyBlocked(false), 2000);
         return;
       }
 
-      // F12 or Ctrl+Shift+I / J / C / U / S / P
       if (
         e.key === 'F12' ||
         (ctrlOrCmd && e.shiftKey && ['I', 'J', 'C', 'S'].includes(e.key.toUpperCase())) ||
@@ -52,20 +49,23 @@ export const SecurityShield: React.FC<SecurityShieldProps> = ({ children }) => {
       }
     };
 
-    // 4. Visibility change & Window blur detection (locks screen when tab is hidden or window loses focus)
+    // 4. Robust Visibility & Focus Reset Logic (prevents stuck overlay)
     const handleVisibilityChange = () => {
-      if (document.hidden) {
+      if (document.visibilityState === 'hidden') {
         setIsSecurelyBlocked(true);
         pauseAllMedia();
+      } else if (document.visibilityState === 'visible') {
+        setIsSecurelyBlocked(false);
       }
     };
 
-    const handleWindowBlur = () => {
-      setIsSecurelyBlocked(true);
-      pauseAllMedia();
+    const handleWindowFocus = () => {
+      if (document.visibilityState === 'visible' || document.hasFocus()) {
+        setIsSecurelyBlocked(false);
+      }
     };
 
-    const handleWindowFocus = () => {
+    const handlePageShow = () => {
       setIsSecurelyBlocked(false);
     };
 
@@ -82,8 +82,7 @@ export const SecurityShield: React.FC<SecurityShieldProps> = ({ children }) => {
 
     // 5. Intercept screen capture API (getDisplayMedia)
     if (navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function') {
-      const originalGetDisplayMedia = navigator.mediaDevices.getDisplayMedia.bind(navigator.mediaDevices);
-      navigator.mediaDevices.getDisplayMedia = async (constraints?: DisplayMediaStreamOptions) => {
+      navigator.mediaDevices.getDisplayMedia = async () => {
         setIsSecurelyBlocked(true);
         pauseAllMedia();
         throw new Error('Screen sharing and recording of this protected educational app is prohibited by DRM policy.');
@@ -97,8 +96,8 @@ export const SecurityShield: React.FC<SecurityShieldProps> = ({ children }) => {
     document.addEventListener('dragstart', handleDragStart);
     window.addEventListener('keydown', handleKeyDown);
     document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('blur', handleWindowBlur);
     window.addEventListener('focus', handleWindowFocus);
+    window.addEventListener('pageshow', handlePageShow);
 
     return () => {
       window.removeEventListener('contextmenu', handleContextMenu);
@@ -108,18 +107,28 @@ export const SecurityShield: React.FC<SecurityShieldProps> = ({ children }) => {
       document.removeEventListener('dragstart', handleDragStart);
       window.removeEventListener('keydown', handleKeyDown);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('blur', handleWindowBlur);
       window.removeEventListener('focus', handleWindowFocus);
+      window.removeEventListener('pageshow', handlePageShow);
     };
   }, []);
+
+  const dismissOverlay = () => {
+    if (document.visibilityState === 'visible' || document.hasFocus()) {
+      setIsSecurelyBlocked(false);
+    }
+  };
 
   return (
     <div className="relative w-full h-full min-h-screen select-none">
       {children}
 
-      {/* Security Overlay when captured, blurred, or sharing attempted */}
+      {/* Security Overlay with auto-dismiss on tap/click when active */}
       {isSecurelyBlocked && (
-        <div className="fixed inset-0 z-[99999] bg-[#061021] text-white flex flex-col items-center justify-center p-6 text-center select-none backdrop-blur-2xl">
+        <div
+          onClick={dismissOverlay}
+          onTouchStart={dismissOverlay}
+          className="fixed inset-0 z-[99999] bg-[#061021] text-white flex flex-col items-center justify-center p-6 text-center select-none backdrop-blur-2xl cursor-pointer"
+        >
           <div className="w-16 h-16 rounded-2xl bg-amber-400/10 border border-amber-400/30 flex items-center justify-center text-amber-400 mb-4 animate-pulse">
             <ShieldAlert className="w-8 h-8" />
           </div>
@@ -129,8 +138,8 @@ export const SecurityShield: React.FC<SecurityShieldProps> = ({ children }) => {
           <p className="text-sm text-slate-300 max-w-sm leading-relaxed">
             Screen capture, recording, and multi-window projection are strictly prohibited by ABHAY BATCH DRM policy.
           </p>
-          <div className="mt-6 px-4 py-2 rounded-xl bg-white/5 border border-white/10 text-xs text-amber-400 font-medium">
-            Please return to the app window to continue learning.
+          <div className="mt-6 px-4 py-2.5 rounded-xl bg-white/10 border border-white/20 text-xs text-amber-400 font-semibold shadow-md">
+            Tap anywhere or return to the app window to continue.
           </div>
         </div>
       )}
