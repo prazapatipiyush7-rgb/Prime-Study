@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Hls from 'hls.js';
 import {
   AlertCircle,
+  ArrowLeft,
+  Check,
   ExternalLink,
   Film,
   Loader2,
@@ -11,6 +13,7 @@ import {
   Play,
   RotateCcw,
   RotateCw,
+  Settings,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -23,6 +26,19 @@ interface SmartVideoPlayerProps {
   initialPositionSec?: number;
   onProgressTick?: (currentSec: number, durationSec: number) => void;
   onVideoEnded?: (durationSec: number) => void;
+}
+
+interface HlsQualityLevel {
+  index: number;
+  height: number;
+  bitrate: number;
+  label: string;
+}
+
+interface ManualStreamVariant {
+  slot: number;
+  url: string;
+  label: string;
 }
 
 const SPEED_OPTIONS = [0.75, 1, 1.25, 1.5, 1.75, 2] as const;
@@ -38,10 +54,15 @@ function formatVideoTime(totalSeconds: number, forceHours = false): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-type FullscreenVideoElement = HTMLVideoElement & {
-  webkitEnterFullscreen?: () => void;
-  webkitExitFullscreen?: () => void;
-};
+function formatResolutionLabel(height: number, bitrate: number, fallbackIndex: number): string {
+  if (height > 0) return `${height}p`;
+  if (bitrate > 0) {
+    return bitrate >= 1_000_000
+      ? `${(bitrate / 1_000_000).toFixed(1)} Mbps`
+      : `${Math.round(bitrate / 1000)} kbps`;
+  }
+  return `Level ${fallbackIndex + 1}`;
+}
 
 type FullscreenDivElement = HTMLDivElement & {
   webkitRequestFullscreen?: () => Promise<void> | void;
@@ -60,9 +81,13 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
   onVideoEnded,
 }) => {
   const playerContainerRef = useRef<FullscreenDivElement | null>(null);
-  const videoRef = useRef<FullscreenVideoElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const hlsRef = useRef<Hls | null>(null);
   const scrubberRef = useRef<HTMLDivElement | null>(null);
   const hideTimerRef = useRef<number | null>(null);
+  const lastTouchTimeRef = useRef<number>(0);
+  const pendingResumeTimeRef = useRef<number | null>(null);
+  const pendingResumePlayRef = useRef<boolean>(false);
   const lastTapRef = useRef<{ time: number; side: 'left' | 'right' | 'center' }>({
     time: 0,
     side: 'center',
@@ -73,9 +98,16 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
 
   const [speed, setSpeed] = useState<number>(1);
   const [speedMenuOpen, setSpeedMenuOpen] = useState<boolean>(false);
+  const [qualityMenuOpen, setQualityMenuOpen] = useState<boolean>(false);
   const [resolvedStreamUrl, setResolvedStreamUrl] = useState<string>('');
+  const [activeStreamOverride, setActiveStreamOverride] = useState<string | null>(null);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [appliedResume, setAppliedResume] = useState<boolean>(false);
+
+  const [hlsLevels, setHlsLevels] = useState<HlsQualityLevel[]>([]);
+  const [selectedHlsLevel, setSelectedHlsLevel] = useState<number>(-1);
+  const [activeStreamHeight, setActiveStreamHeight] = useState<number>(0);
+  const [manualVariants, setManualVariants] = useState<ManualStreamVariant[]>([]);
 
   const [playing, setPlaying] = useState<boolean>(false);
   const [buffering, setBuffering] = useState<boolean>(false);
@@ -87,16 +119,25 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
 
   const [volume, setVolume] = useState<number>(1);
   const [muted, setMuted] = useState<boolean>(false);
-  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+  const [isNativeFullscreen, setIsNativeFullscreen] = useState<boolean>(false);
+  const [isPseudoFullscreen, setIsPseudoFullscreen] = useState<boolean>(false);
   const [controlsVisible, setControlsVisible] = useState<boolean>(true);
   const [skipOverlay, setSkipOverlay] = useState<{ side: 'left' | 'right'; text: string } | null>(null);
 
-  // Reset per-video state when source changes
+  const isFullscreen = isNativeFullscreen || isPseudoFullscreen;
+
+  // Reset per-video state when source URL changes
   useEffect(() => {
     setStreamError(null);
     setAppliedResume(false);
     setSpeed(1);
     setSpeedMenuOpen(false);
+    setQualityMenuOpen(false);
+    setActiveStreamOverride(null);
+    setHlsLevels([]);
+    setSelectedHlsLevel(-1);
+    setActiveStreamHeight(0);
+    setManualVariants([]);
     setPlaying(false);
     setBuffering(false);
     setCurrentTime(0);
@@ -104,6 +145,8 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
     setBufferedEnd(0);
     setScrubTime(null);
     setControlsVisible(true);
+    pendingResumeTimeRef.current = null;
+    pendingResumePlayRef.current = false;
   }, [url]);
 
   // Clear timers on unmount
@@ -151,17 +194,75 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
     };
   }, [resolved]);
 
+  const effectiveStreamUrl = activeStreamOverride || resolvedStreamUrl;
+
+  // Probe sibling index_1.m3u8..index_4.m3u8 streams when a numbered single-quality HLS URL is used
+  useEffect(() => {
+    if (resolved.kind !== 'hls' || !resolvedStreamUrl || !resolvedStreamUrl.startsWith('http')) {
+      setManualVariants([]);
+      return;
+    }
+    const pattern = /^(.*\/index[_-]?)([1-4])(\.m3u8(?:[?#].*)?)$/i;
+    const match = resolvedStreamUrl.match(pattern);
+    if (!match) {
+      setManualVariants([]);
+      return;
+    }
+
+    const [, prefix, currentSlotStr, suffix] = match;
+    const currentSlot = Number(currentSlotStr);
+    const controller = new AbortController();
+    let cancelled = false;
+
+    const checkVariants = async () => {
+      const found: ManualStreamVariant[] = [];
+      await Promise.all(
+        [1, 2, 3, 4].map(async (slot) => {
+          const candidateUrl = `${prefix}${slot}${suffix}`;
+          if (slot === currentSlot) {
+            found.push({ slot, url: candidateUrl, label: `Stream ${slot}` });
+            return;
+          }
+          try {
+            const timeout = window.setTimeout(() => controller.abort(), 2500);
+            const res = await fetch(candidateUrl, {
+              method: 'HEAD',
+              signal: controller.signal,
+            });
+            window.clearTimeout(timeout);
+            if (res.ok) {
+              found.push({ slot, url: candidateUrl, label: `Stream ${slot}` });
+            }
+          } catch {
+            // Variant not available or CORS prevented HEAD
+          }
+        })
+      );
+
+      if (!cancelled) {
+        found.sort((a, b) => a.slot - b.slot);
+        setManualVariants(found.length > 1 ? found : []);
+      }
+    };
+
+    checkVariants();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [resolved.kind, resolvedStreamUrl]);
+
   // Auto-hide controls after 3 seconds of active playback
   const scheduleHideControls = useCallback(() => {
     if (hideTimerRef.current) {
       window.clearTimeout(hideTimerRef.current);
       hideTimerRef.current = null;
     }
-    if (!playing || speedMenuOpen || isScrubbing) return;
+    if (!playing || speedMenuOpen || qualityMenuOpen || isScrubbing) return;
     hideTimerRef.current = window.setTimeout(() => {
       setControlsVisible(false);
     }, 3000);
-  }, [playing, speedMenuOpen, isScrubbing]);
+  }, [playing, speedMenuOpen, qualityMenuOpen, isScrubbing]);
 
   const revealControls = useCallback(() => {
     setControlsVisible(true);
@@ -172,7 +273,7 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!playing || speedMenuOpen || isScrubbing) {
+    if (!playing || speedMenuOpen || qualityMenuOpen || isScrubbing) {
       revealControls();
       return;
     }
@@ -185,15 +286,15 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
         hideTimerRef.current = null;
       }
     };
-  }, [playing, controlsVisible, speedMenuOpen, isScrubbing, revealControls, scheduleHideControls]);
+  }, [playing, controlsVisible, speedMenuOpen, qualityMenuOpen, isScrubbing, revealControls, scheduleHideControls]);
 
-  // Fullscreen change listener (standard + webkit)
+  // Sync fullscreen state & orientation unlock on exit
   useEffect(() => {
     const syncFsState = () => {
       const doc = document as FullscreenDocument;
       const fsEl = document.fullscreenElement || doc.webkitFullscreenElement;
       const active = Boolean(fsEl);
-      setIsFullscreen(active);
+      setIsNativeFullscreen(active);
       if (!active) {
         try {
           (screen.orientation as { unlock?: () => void } | undefined)?.unlock?.();
@@ -206,51 +307,91 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
     document.addEventListener('fullscreenchange', syncFsState);
     document.addEventListener('webkitfullscreenchange', syncFsState);
 
-    const videoEl = videoRef.current;
-    const onWebkitBegin = () => setIsFullscreen(true);
-    const onWebkitEnd = () => setIsFullscreen(false);
-    videoEl?.addEventListener('webkitbeginfullscreen', onWebkitBegin);
-    videoEl?.addEventListener('webkitendfullscreen', onWebkitEnd);
-
     return () => {
       document.removeEventListener('fullscreenchange', syncFsState);
       document.removeEventListener('webkitfullscreenchange', syncFsState);
-      videoEl?.removeEventListener('webkitbeginfullscreen', onWebkitBegin);
-      videoEl?.removeEventListener('webkitendfullscreen', onWebkitEnd);
     };
-  }, [resolvedStreamUrl]);
+  }, []);
+
+  // Lock body scroll in pseudo-fullscreen fallback
+  useEffect(() => {
+    if (!isPseudoFullscreen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [isPseudoFullscreen]);
 
   // Wire up HTML5 / HLS (.m3u8) video playback
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || !resolvedStreamUrl) return;
+    if (!video || !effectiveStreamUrl) return;
     if (resolved.kind !== 'direct_video' && resolved.kind !== 'hls') return;
 
     let hls: Hls | null = null;
+    hlsRef.current = null;
     setBuffering(true);
+    setHlsLevels([]);
+    setSelectedHlsLevel(-1);
+
+    const syncHlsLevels = (instance: Hls) => {
+      const mapped: HlsQualityLevel[] = instance.levels
+        .map((lvl, idx) => ({
+          index: idx,
+          height: lvl.height || 0,
+          bitrate: lvl.bitrate || 0,
+          label: formatResolutionLabel(lvl.height || 0, lvl.bitrate || 0, idx),
+        }))
+        .sort((a, b) => (b.height - a.height) || (b.bitrate - a.bitrate));
+      setHlsLevels(mapped);
+    };
 
     if (resolved.kind === 'hls') {
-      if (video.canPlayType('application/vnd.apple.mpegurl')) {
-        video.src = resolvedStreamUrl;
-      } else if (Hls.isSupported()) {
+      if (Hls.isSupported()) {
         hls = new Hls({
           enableWorker: true,
           lowLatencyMode: false,
         });
-        hls.loadSource(resolvedStreamUrl);
+        hlsRef.current = hls;
+        hls.loadSource(effectiveStreamUrl);
         hls.attachMedia(video);
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          if (!hls) return;
+          syncHlsLevels(hls);
+          if (pendingResumeTimeRef.current !== null) {
+            video.currentTime = pendingResumeTimeRef.current;
+            pendingResumeTimeRef.current = null;
+          }
+          if (pendingResumePlayRef.current) {
+            pendingResumePlayRef.current = false;
+            video.play().catch(() => {});
+          }
+        });
+        hls.on(Hls.Events.LEVELS_UPDATED, () => {
+          if (hls) syncHlsLevels(hls);
+        });
+        hls.on(Hls.Events.LEVEL_SWITCHED, (_evt, data) => {
+          if (!hls) return;
+          const active = hls.levels[data.level];
+          if (active?.height) {
+            setActiveStreamHeight(active.height);
+          }
+        });
         hls.on(Hls.Events.ERROR, (_evt, data) => {
           if (data.fatal) {
             setBuffering(false);
             setStreamError('Unable to load HLS (.m3u8) stream. Try opening the source link directly.');
           }
         });
+      } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+        video.src = effectiveStreamUrl;
       } else {
         setBuffering(false);
         setStreamError('HLS (.m3u8) playback is not supported in this browser.');
       }
     } else {
-      video.src = resolvedStreamUrl;
+      video.src = effectiveStreamUrl;
     }
 
     video.playbackRate = speed;
@@ -268,6 +409,7 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
       });
 
     return () => {
+      hlsRef.current = null;
       if (hls) {
         hls.destroy();
       }
@@ -275,12 +417,13 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
       video.removeAttribute('src');
       video.load();
     };
-  }, [resolved.kind, resolvedStreamUrl]);
+  }, [resolved.kind, effectiveStreamUrl]);
 
   const togglePlay = useCallback(() => {
     const video = videoRef.current;
     if (!video) return;
     setSpeedMenuOpen(false);
+    setQualityMenuOpen(false);
     if (video.paused || video.ended) {
       video
         .play()
@@ -318,6 +461,7 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
       video.currentTime = target;
       setCurrentTime(target);
       setControlsVisible(true);
+      scheduleHideControls();
 
       const side = sideHint ?? (deltaSec < 0 ? 'left' : 'right');
       setSkipOverlay({
@@ -329,7 +473,7 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
         setSkipOverlay(null);
       }, 650);
     },
-    [duration]
+    [duration, scheduleHideControls]
   );
 
   const handleSpeedSelect = (nextRate: number) => {
@@ -339,6 +483,29 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
       videoRef.current.playbackRate = nextRate;
     }
     setControlsVisible(true);
+    scheduleHideControls();
+  };
+
+  const handleHlsLevelSelect = (levelIndex: number) => {
+    setSelectedHlsLevel(levelIndex);
+    setQualityMenuOpen(false);
+    if (hlsRef.current) {
+      hlsRef.current.currentLevel = levelIndex;
+      hlsRef.current.nextLevel = levelIndex;
+    }
+    setControlsVisible(true);
+    scheduleHideControls();
+  };
+
+  const handleManualVariantSelect = (variantUrl: string) => {
+    setQualityMenuOpen(false);
+    if (variantUrl === effectiveStreamUrl) return;
+    const video = videoRef.current;
+    pendingResumeTimeRef.current = video ? video.currentTime : currentTime;
+    pendingResumePlayRef.current = video ? !video.paused : playing;
+    setActiveStreamOverride(variantUrl);
+    setControlsVisible(true);
+    scheduleHideControls();
   };
 
   const handleToggleMute = () => {
@@ -355,6 +522,7 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
       video.muted = true;
     }
     setControlsVisible(true);
+    scheduleHideControls();
   };
 
   const handleVolumeChange = (nextVol: number) => {
@@ -366,47 +534,70 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
       videoRef.current.muted = clamped === 0;
     }
     setControlsVisible(true);
+    scheduleHideControls();
   };
 
-  const toggleFullscreen = useCallback(async () => {
+  const enterFullscreen = useCallback(async () => {
     const container = playerContainerRef.current;
-    const video = videoRef.current;
-    const doc = document as FullscreenDocument;
-    if (!container && !video) return;
+    if (!container) return;
 
+    let enteredNative = false;
     try {
-      const activeFs = document.fullscreenElement || doc.webkitFullscreenElement;
-      if (!activeFs) {
-        if (container?.requestFullscreen) {
-          await container.requestFullscreen();
-        } else if (container?.webkitRequestFullscreen) {
-          await container.webkitRequestFullscreen();
-        } else if (video?.webkitEnterFullscreen) {
-          video.webkitEnterFullscreen();
-          return;
-        }
+      if (container.requestFullscreen) {
         try {
-          await (screen.orientation as { lock?: (mode: string) => Promise<void> } | undefined)?.lock?.('landscape');
+          await container.requestFullscreen({ navigationUI: 'hide' });
+          enteredNative = true;
         } catch {
-          // Orientation lock optional (desktop/restricted webviews ignore safely)
+          await container.requestFullscreen();
+          enteredNative = true;
         }
-      } else {
-        if (document.exitFullscreen) {
-          await document.exitFullscreen();
-        } else if (doc.webkitExitFullscreen) {
-          await doc.webkitExitFullscreen();
-        }
+      } else if (container.webkitRequestFullscreen) {
+        await container.webkitRequestFullscreen();
+        enteredNative = true;
       }
     } catch {
-      if (video?.webkitEnterFullscreen) {
-        try {
-          video.webkitEnterFullscreen();
-        } catch {
-          // ignore
-        }
-      }
+      enteredNative = false;
     }
+
+    if (!enteredNative) {
+      setIsPseudoFullscreen(true);
+    }
+
+    try {
+      await (screen.orientation as { lock?: (mode: string) => Promise<void> } | undefined)?.lock?.('landscape');
+    } catch {
+      // Orientation lock optional on unsupported desktop browsers/webviews
+    }
+    setControlsVisible(true);
   }, []);
+
+  const exitFullscreen = useCallback(async () => {
+    const doc = document as FullscreenDocument;
+    setIsPseudoFullscreen(false);
+    try {
+      if (document.fullscreenElement && document.exitFullscreen) {
+        await document.exitFullscreen();
+      } else if (doc.webkitFullscreenElement && doc.webkitExitFullscreen) {
+        await doc.webkitExitFullscreen();
+      }
+    } catch {
+      // ignore exit errors
+    }
+    try {
+      (screen.orientation as { unlock?: () => void } | undefined)?.unlock?.();
+    } catch {
+      // orientation unlock unsupported
+    }
+    setControlsVisible(true);
+  }, []);
+
+  const toggleFullscreen = useCallback(async () => {
+    if (isFullscreen) {
+      await exitFullscreen();
+    } else {
+      await enterFullscreen();
+    }
+  }, [isFullscreen, enterFullscreen, exitFullscreen]);
 
   // Scrubber pointer/touch drag handling
   const computeTimeFromPointerX = useCallback(
@@ -425,6 +616,7 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
     e.stopPropagation();
     e.currentTarget.setPointerCapture(e.pointerId);
     setSpeedMenuOpen(false);
+    setQualityMenuOpen(false);
     setIsScrubbing(true);
     const nextSec = computeTimeFromPointerX(e.clientX);
     setScrubTime(nextSec);
@@ -449,10 +641,12 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
     setScrubTime(null);
   };
 
-  // Surface tap / double-tap handler
+  // Transparent surface tap / double-tap handler
   const handleSurfaceClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (speedMenuOpen) {
+    e.stopPropagation();
+    if (speedMenuOpen || qualityMenuOpen) {
       setSpeedMenuOpen(false);
+      setQualityMenuOpen(false);
       return;
     }
 
@@ -468,10 +662,7 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
     }
 
     lastTapRef.current = { time: now, side };
-    setControlsVisible((prev) => {
-      if (!playing) return true;
-      return !prev;
-    });
+    setControlsVisible((prev) => !prev);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -490,6 +681,9 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
     } else if (e.key.toLowerCase() === 'f') {
       e.preventDefault();
       toggleFullscreen();
+    } else if (e.key === 'Escape' && isPseudoFullscreen) {
+      e.preventDefault();
+      exitFullscreen();
     } else if (e.key.toLowerCase() === 'm') {
       e.preventDefault();
       handleToggleMute();
@@ -513,7 +707,10 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
       <div className="w-full max-w-full bg-black overflow-hidden">
         <div
           ref={playerContainerRef}
-          className={`relative w-full bg-black ${isFullscreen ? 'h-screen w-screen' : 'aspect-video'}`}
+          className={`relative w-full bg-black ${
+            isFullscreen ? 'fixed inset-0 z-[9999] w-screen h-screen' : 'aspect-video'
+          }`}
+          style={isFullscreen ? { width: '100vw', height: '100vh' } : undefined}
         >
           <iframe
             key={resolved.embedUrl}
@@ -550,7 +747,23 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
   const forceHours = duration >= 3600 || displayTime >= 3600;
   const progressPct = duration > 0 ? Math.min(100, Math.max(0, (displayTime / duration) * 100)) : 0;
   const bufferedPct = duration > 0 ? Math.min(100, Math.max(0, (bufferedEnd / duration) * 100)) : 0;
-  const showOverlay = controlsVisible || !playing || speedMenuOpen || isScrubbing;
+  const showOverlay = controlsVisible || !playing || speedMenuOpen || qualityMenuOpen || isScrubbing;
+
+  const activeResolutionBadge = (() => {
+    if (hlsLevels.length > 1) {
+      if (selectedHlsLevel === -1) {
+        return activeStreamHeight > 0 ? `Auto (${activeStreamHeight}p)` : 'Auto';
+      }
+      const match = hlsLevels.find((l) => l.index === selectedHlsLevel);
+      return match?.label || 'Auto';
+    }
+    if (manualVariants.length > 1) {
+      const currentVar = manualVariants.find((v) => v.url === effectiveStreamUrl);
+      if (activeStreamHeight > 0 && currentVar) return `${currentVar.label} · ${activeStreamHeight}p`;
+      return currentVar?.label || 'Auto';
+    }
+    return activeStreamHeight > 0 ? `${activeStreamHeight}p` : 'HD';
+  })();
 
   // Custom responsive HTML5 / HLS <video> player (no native browser controls)
   return (
@@ -559,14 +772,21 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
         ref={playerContainerRef}
         tabIndex={0}
         onKeyDown={handleKeyDown}
+        onTouchStart={() => {
+          lastTouchTimeRef.current = Date.now();
+        }}
         onMouseMove={() => {
+          if (Date.now() - lastTouchTimeRef.current < 800) return;
           if (playing) {
             setControlsVisible(true);
             scheduleHideControls();
           }
         }}
-        className={`relative w-full bg-black select-none outline-none overflow-hidden ${
-          isFullscreen ? 'w-screen h-screen flex items-center justify-center' : 'aspect-video'
+        style={isFullscreen ? { width: '100vw', height: '100vh' } : undefined}
+        className={`bg-black select-none outline-none overflow-hidden ${
+          isFullscreen
+            ? 'fixed inset-0 z-[9999] w-screen h-screen flex items-center justify-center'
+            : 'relative w-full aspect-video'
         }`}
       >
         <video
@@ -580,12 +800,29 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
             video.playbackRate = speed;
             video.volume = volume;
             video.muted = muted;
+            if (video.videoHeight > 0) {
+              setActiveStreamHeight(video.videoHeight);
+            }
             const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
             setDuration(dur);
-            if (!appliedResume && initialPositionSec > 2 && dur > 0 && initialPositionSec < dur - 3) {
+            if (pendingResumeTimeRef.current !== null) {
+              video.currentTime = pendingResumeTimeRef.current;
+              setCurrentTime(pendingResumeTimeRef.current);
+              pendingResumeTimeRef.current = null;
+            } else if (!appliedResume && initialPositionSec > 2 && dur > 0 && initialPositionSec < dur - 3) {
               video.currentTime = initialPositionSec;
               setCurrentTime(initialPositionSec);
               setAppliedResume(true);
+            }
+            if (pendingResumePlayRef.current) {
+              pendingResumePlayRef.current = false;
+              video.play().catch(() => {});
+            }
+          }}
+          onResize={() => {
+            const video = videoRef.current;
+            if (video && video.videoHeight > 0) {
+              setActiveStreamHeight(video.videoHeight);
             }
           }}
           onDurationChange={() => {
@@ -645,24 +882,51 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
           onError={() => {
             setBuffering(false);
             setPlaying(false);
-            if (resolvedStreamUrl) {
+            if (effectiveStreamUrl) {
               setStreamError('Unable to play this video format directly in the browser.');
             }
           }}
           className="w-full h-full object-contain bg-black block"
         />
 
-        {/* Tap / Double-Tap Gesture Surface */}
+        {/* Transparent Full-Size Tap / Double-Tap Gesture Overlay (z-10) */}
         <div
           onClick={handleSurfaceClick}
           className="absolute inset-0 z-10 cursor-pointer"
-          aria-label="Video playback surface"
+          aria-label="Toggle playback controls"
         />
+
+        {/* Top Bar Overlay (Back / Exit Fullscreen + Title + Resolution Badge) (z-20) */}
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className={`absolute inset-x-0 top-0 z-20 bg-gradient-to-b from-black/85 via-black/45 to-transparent px-3 sm:px-4 pt-2.5 pb-6 text-white flex items-center justify-between gap-2 transition-opacity duration-200 ${
+            showOverlay ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            {isFullscreen && (
+              <button
+                type="button"
+                onClick={exitFullscreen}
+                aria-label="Exit fullscreen"
+                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl bg-black/45 hover:bg-white/20 text-white shrink-0 transition"
+              >
+                <ArrowLeft className="w-5 h-5" />
+              </button>
+            )}
+            <span className="text-xs sm:text-sm font-semibold text-white truncate drop-shadow-xs">
+              {title}
+            </span>
+          </div>
+          <span className="px-2 py-0.5 rounded-md bg-black/55 border border-white/15 text-[10px] font-mono font-semibold text-amber-300 shrink-0">
+            {activeResolutionBadge}
+          </span>
+        </div>
 
         {/* Double-Tap -10s / +10s Visual Feedback */}
         {skipOverlay && (
           <div
-            className={`pointer-events-none absolute top-1/2 -translate-y-1/2 z-20 flex flex-col items-center justify-center px-4 py-2.5 rounded-2xl bg-black/70 text-white font-mono text-sm font-bold backdrop-blur-xs ${
+            className={`pointer-events-none absolute top-1/2 -translate-y-1/2 z-20 flex flex-col items-center justify-center px-4 py-2.5 rounded-2xl bg-black/75 text-white font-mono text-sm font-bold backdrop-blur-xs ${
               skipOverlay.side === 'left' ? 'left-6 sm:left-12' : 'right-6 sm:right-12'
             }`}
           >
@@ -680,7 +944,7 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
           </div>
         )}
 
-        {/* Center Play / Pause Tap Button */}
+        {/* Center Play / Pause Tap Button (z-20) */}
         {!buffering && !streamError && (
           <div
             className={`pointer-events-none absolute inset-0 z-20 flex items-center justify-center transition-opacity duration-200 ${
@@ -707,10 +971,10 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
           </div>
         )}
 
-        {/* Bottom Overlay Study Controls Bar */}
+        {/* Bottom Overlay Study Controls Bar (z-20) */}
         <div
           onClick={(e) => e.stopPropagation()}
-          className={`absolute inset-x-0 bottom-0 z-30 bg-gradient-to-t from-black/95 via-black/75 to-transparent pt-8 pb-2.5 px-3 sm:px-4 text-white transition-opacity duration-200 ${
+          className={`absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/95 via-black/75 to-transparent pt-8 pb-2.5 px-3 sm:px-4 text-white transition-opacity duration-200 ${
             showOverlay ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
           }`}
         >
@@ -750,12 +1014,12 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
           {/* Controls Row */}
           <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
             {/* Left Group: Play/Pause, -10s, +10s, Time */}
-            <div className="flex items-center gap-1 sm:gap-1.5 min-w-0">
+            <div className="flex items-center gap-0.5 sm:gap-1.5 min-w-0">
               <button
                 type="button"
                 onClick={togglePlay}
                 aria-label={playing ? 'Pause' : 'Play'}
-                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg hover:bg-white/15 text-white transition"
+                className="min-h-[36px] min-w-[34px] flex items-center justify-center rounded-lg hover:bg-white/15 text-white transition"
               >
                 {playing ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current" />}
               </button>
@@ -787,15 +1051,15 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
               </span>
             </div>
 
-            {/* Right Group: Volume Slider + Mute, Speed Menu, Fullscreen */}
-            <div className="flex items-center gap-1 sm:gap-2 ml-auto">
+            {/* Right Group: Volume Slider + Mute, Speed Menu, Quality/Settings Gear, Fullscreen */}
+            <div className="flex items-center gap-1 sm:gap-1.5 ml-auto">
               {/* Mute + Volume Slider */}
               <div className="flex items-center gap-1">
                 <button
                   type="button"
                   onClick={handleToggleMute}
                   aria-label={muted || volume === 0 ? 'Unmute' : 'Mute'}
-                  className="min-h-[36px] min-w-[34px] flex items-center justify-center rounded-lg hover:bg-white/15 text-slate-200 transition"
+                  className="min-h-[36px] min-w-[32px] flex items-center justify-center rounded-lg hover:bg-white/15 text-slate-200 transition"
                 >
                   {muted || volume === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
                 </button>
@@ -807,7 +1071,7 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
                   value={muted ? 0 : volume}
                   onChange={(e) => handleVolumeChange(Number(e.target.value))}
                   aria-label="Volume"
-                  className="w-12 sm:w-20 h-1 accent-amber-400 cursor-pointer"
+                  className="w-11 sm:w-20 h-1 accent-amber-400 cursor-pointer"
                 />
               </div>
 
@@ -815,7 +1079,10 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
               <div className="relative">
                 <button
                   type="button"
-                  onClick={() => setSpeedMenuOpen((o) => !o)}
+                  onClick={() => {
+                    setQualityMenuOpen(false);
+                    setSpeedMenuOpen((o) => !o);
+                  }}
                   aria-label="Playback speed"
                   aria-expanded={speedMenuOpen}
                   className={`min-h-[32px] px-2 rounded-lg text-[11px] sm:text-xs font-mono font-bold transition ${
@@ -826,7 +1093,7 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
                 </button>
 
                 {speedMenuOpen && (
-                  <div className="absolute right-0 bottom-full mb-2 w-28 rounded-xl bg-[#0A192F]/95 border border-white/15 shadow-2xl p-1.5 flex flex-col gap-0.5 backdrop-blur-md z-40">
+                  <div className="absolute right-0 bottom-full mb-2 w-28 rounded-xl bg-[#0A192F]/95 border border-white/15 shadow-2xl p-1.5 flex flex-col gap-0.5 backdrop-blur-md z-30">
                     <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
                       Speed
                     </div>
@@ -849,12 +1116,101 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
                 )}
               </div>
 
+              {/* Quality / Settings Gear Selector */}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSpeedMenuOpen(false);
+                    setQualityMenuOpen((o) => !o);
+                  }}
+                  aria-label="Video quality settings"
+                  aria-expanded={qualityMenuOpen}
+                  title={`Quality: ${activeResolutionBadge}`}
+                  className={`min-h-[32px] px-2 rounded-lg text-[11px] font-mono font-semibold flex items-center gap-1 transition ${
+                    qualityMenuOpen ? 'bg-amber-400 text-[#0A192F]' : 'bg-white/15 hover:bg-white/25 text-white'
+                  }`}
+                >
+                  <Settings className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden sm:inline">{activeResolutionBadge}</span>
+                </button>
+
+                {qualityMenuOpen && (
+                  <div className="absolute right-0 bottom-full mb-2 w-44 rounded-xl bg-[#0A192F]/95 border border-white/15 shadow-2xl p-1.5 flex flex-col gap-0.5 backdrop-blur-md z-30">
+                    <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      Video Quality
+                    </div>
+
+                    {hlsLevels.length > 1 ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleHlsLevelSelect(-1)}
+                          className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center justify-between transition ${
+                            selectedHlsLevel === -1
+                              ? 'bg-amber-400 text-[#0A192F]'
+                              : 'text-slate-200 hover:bg-white/10'
+                          }`}
+                        >
+                          <span>
+                            Auto{activeStreamHeight > 0 ? ` (${activeStreamHeight}p)` : ''}
+                          </span>
+                          {selectedHlsLevel === -1 && <Check className="w-3.5 h-3.5 shrink-0" />}
+                        </button>
+                        {hlsLevels.map((lvl) => (
+                          <button
+                            key={lvl.index}
+                            type="button"
+                            onClick={() => handleHlsLevelSelect(lvl.index)}
+                            className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-mono font-semibold flex items-center justify-between transition ${
+                              selectedHlsLevel === lvl.index
+                                ? 'bg-amber-400 text-[#0A192F]'
+                                : 'text-slate-200 hover:bg-white/10'
+                            }`}
+                          >
+                            <span>{lvl.label}</span>
+                            {selectedHlsLevel === lvl.index && <Check className="w-3.5 h-3.5 shrink-0" />}
+                          </button>
+                        ))}
+                      </>
+                    ) : manualVariants.length > 1 ? (
+                      manualVariants.map((variant) => {
+                        const isSelected = variant.url === effectiveStreamUrl;
+                        return (
+                          <button
+                            key={variant.slot}
+                            type="button"
+                            onClick={() => handleManualVariantSelect(variant.url)}
+                            className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center justify-between transition ${
+                              isSelected
+                                ? 'bg-amber-400 text-[#0A192F]'
+                                : 'text-slate-200 hover:bg-white/10'
+                            }`}
+                          >
+                            <span>
+                              {variant.label}
+                              {isSelected && activeStreamHeight > 0 ? ` (${activeStreamHeight}p)` : ''}
+                            </span>
+                            {isSelected && <Check className="w-3.5 h-3.5 shrink-0" />}
+                          </button>
+                        );
+                      })
+                    ) : (
+                      <div className="px-2.5 py-2 rounded-lg bg-white/5 text-xs text-slate-200 flex items-center justify-between">
+                        <span>{activeStreamHeight > 0 ? `${activeStreamHeight}p` : 'Original Source'}</span>
+                        <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
               {/* Fullscreen / Landscape Toggle */}
               <button
                 type="button"
                 onClick={toggleFullscreen}
                 aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
-                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg hover:bg-white/15 text-white transition"
+                className="min-h-[36px] min-w-[34px] flex items-center justify-center rounded-lg hover:bg-white/15 text-white transition"
               >
                 {isFullscreen ? <Minimize className="w-4 h-4" /> : <Maximize className="w-4 h-4" />}
               </button>
