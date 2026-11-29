@@ -95,8 +95,8 @@ export const VideoLecturePlayer: React.FC<VideoLecturePlayerProps> = ({
   const lessonNotes = (lecture.content_body || '').split('\n').filter(Boolean);
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-0 sm:p-4 overflow-y-auto overflow-x-hidden">
-      <div className="w-full max-w-4xl bg-white sm:rounded-2xl overflow-hidden shadow-2xl border border-slate-200 flex flex-col max-h-screen sm:max-h-[92vh]">
+    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-start sm:items-center justify-center p-0 sm:p-4 overflow-y-auto overflow-x-hidden">
+      <div className="w-full max-w-4xl bg-white sm:rounded-2xl overflow-hidden shadow-2xl border-0 sm:border sm:border-slate-200 flex flex-col h-full sm:h-auto sm:max-h-[92vh]">
         {/* Player Top Header */}
         <div className="bg-[#0A192F] text-white px-4 py-3 flex items-center justify-between gap-3 shrink-0">
           <div className="min-w-0 flex-1">
