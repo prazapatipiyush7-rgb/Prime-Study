@@ -307,36 +307,11 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
   }
 
   if (pathname === '/api/auth/request-otp' && method === 'POST') {
-    const mobile = normalizeMobile(String(body.mobile || ''));
-    const purpose = String(body.purpose || 'login');
-    if (!/^\d{10}$/.test(mobile)) {
-      throw new Error('Enter a valid 10-digit mobile number.');
-    }
-    if (purpose === 'signup' && db.users.some((u) => u.mobile === mobile)) {
-      throw new Error('This mobile number is already registered. Please sign in.');
-    }
-    if ((purpose === 'login' || purpose === 'reset') && !db.users.some((u) => u.mobile === mobile)) {
-      throw new Error('No account found with this mobile number.');
-    }
-    const code = String(Math.floor(100000 + Math.random() * 900000));
-    db.otps = db.otps.filter((o) => !(o.mobile === mobile && o.purpose === purpose));
-    db.otps.push({ mobile, purpose, code, expiresAt: Date.now() + 10 * 60 * 1000 });
-    saveDb(db);
-    return {
-      success: true,
-      message: `OTP generated for ${mobile}.`,
-      previewOtp: code,
-    } as T;
+    throw new Error('Live SMS OTP requires internet connectivity to the ABHAY BATCH server.');
   }
 
-  const verifyAndConsumeOtp = (mobile: string, purpose: string, code: string) => {
-    const idx = db.otps.findIndex(
-      (o) => o.mobile === mobile && o.purpose === purpose && o.code === String(code || '').trim() && o.expiresAt > Date.now()
-    );
-    if (idx === -1) {
-      throw new Error('Invalid or expired OTP.');
-    }
-    db.otps.splice(idx, 1);
+  const verifyAndConsumeOtp = (_mobile: string, _purpose: string, _code: string) => {
+    throw new Error('Live SMS OTP verification requires internet connectivity to the ABHAY BATCH server.');
   };
 
   if (pathname === '/api/auth/signup' && method === 'POST') {

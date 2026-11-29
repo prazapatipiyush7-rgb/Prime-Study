@@ -66,10 +66,23 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: process.env.DISABLE_HMR !== 'true',
+          enabled: false,
           type: 'classic',
         },
       }),
+      {
+        name: 'guard-vite-client-ws-send',
+        apply: 'serve',
+        transform(code: string, id: string) {
+          if (id.includes('@vite/client') || id.endsWith('vite/dist/client/client.mjs')) {
+            return code.replace(
+              'ws.send(JSON.stringify(data));',
+              'if (ws && ws.readyState === 1) ws.send(JSON.stringify(data));'
+            );
+          }
+          return null;
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

@@ -17,7 +17,7 @@ export const EditProfileScreen: React.FC<EditProfileScreenProps> = ({ user, onBa
   const [newMobile, setNewMobile] = useState(user.mobile);
   const [otp, setOtp] = useState('');
   const [otpSent, setOtpSent] = useState(false);
-  const [previewOtp, setPreviewOtp] = useState<string | null>(null);
+  const [sessionId, setSessionId] = useState('');
 
   const [saving, setSaving] = useState(false);
   const [sendingOtp, setSendingOtp] = useState(false);
@@ -47,13 +47,13 @@ export const EditProfileScreen: React.FC<EditProfileScreenProps> = ({ user, onBa
     setInfo(null);
     setSendingOtp(true);
     try {
-      const res = await apiRequest<{ message: string; previewOtp?: string }>('/api/auth/request-otp', {
+      const res = await apiRequest<{ message: string; sessionId?: string }>('/api/auth/request-otp', {
         method: 'POST',
         body: JSON.stringify({ mobile: newMobile, purpose: 'change_mobile' }),
       });
       setOtpSent(true);
+      setSessionId(res.sessionId || '');
       setInfo(res.message);
-      setPreviewOtp(res.previewOtp || null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to send OTP.');
     } finally {
@@ -77,7 +77,7 @@ export const EditProfileScreen: React.FC<EditProfileScreenProps> = ({ user, onBa
           fullName,
           email,
           avatarUrl,
-          ...(mobileChanged ? { newMobile, otp } : {}),
+          ...(mobileChanged ? { newMobile, otp, sessionId } : {}),
         }),
       });
       onSaved(res.user);
@@ -116,15 +116,6 @@ export const EditProfileScreen: React.FC<EditProfileScreenProps> = ({ user, onBa
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                 <span>{info}</span>
               </div>
-              {previewOtp && (
-                <button
-                  type="button"
-                  onClick={() => setOtp(previewOtp)}
-                  className="font-mono font-bold text-[#0A192F] bg-amber-300/70 px-2.5 py-1 rounded-md"
-                >
-                  OTP: {previewOtp} (Tap to fill)
-                </button>
-              )}
             </div>
           )}
 
@@ -185,6 +176,7 @@ export const EditProfileScreen: React.FC<EditProfileScreenProps> = ({ user, onBa
                   onChange={(e) => {
                     setNewMobile(e.target.value.replace(/\D/g, ''));
                     setOtpSent(false);
+                    setSessionId('');
                     setOtp('');
                   }}
                   className="w-full h-11 pl-10 pr-4 rounded-xl border border-slate-200 text-sm tabular-nums focus:outline-none focus:ring-2 focus:ring-amber-400"

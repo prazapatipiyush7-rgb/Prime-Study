@@ -10,7 +10,6 @@ import {
   buildValidPdfBuffer,
   clearSessionCookie,
   extractSession,
-  hashOtp,
   hashPassword,
   isValidHttpOrLocalUrl,
   normalizeMobile,
@@ -111,7 +110,40 @@ async function startServer() {
   app.use('/api', verifyCsrfIfCookieAuth);
 
   // ==================== AUTH ROUTES ====================
-  app.post('/api/auth/request-otp', (req, res) => {
+  async function callTwoFactorApi(endpointPath: string): Promise<{ ok: boolean; status: string; details: string }> {
+    const apiKey = process.env.TWO_FACTOR_API_KEY?.trim();
+    if (!apiKey) {
+      throw new Error('SMS OTP service is not configured. Please set TWO_FACTOR_API_KEY in server secrets.');
+    }
+    const url = `https://2factor.in/API/V1/${encodeURIComponent(apiKey)}${endpointPath}`;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 12000);
+    try {
+      const response = await fetch(url, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      const rawText = await response.text();
+      let parsed: { Status?: unknown; Details?: unknown } = {};
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        // ignore non-JSON parse failure
+      }
+      const status = typeof parsed.Status === 'string' ? parsed.Status : '';
+      const details = typeof parsed.Details === 'string' ? parsed.Details.trim() : '';
+      return {
+        ok: response.ok && status === 'Success',
+        status,
+        details,
+      };
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  app.post('/api/auth/request-otp', async (req, res) => {
     const mobile = normalizeMobile(req.body?.mobile);
     const purpose = String(req.body?.purpose || 'signup');
     if (!mobile) {
@@ -137,38 +169,62 @@ async function startServer() {
       return;
     }
 
-    const otp = String(crypto.randomInt(100000, 999999));
-    const codeHash = hashOtp(mobile, otp);
-    const expiresAt = Date.now() + 10 * 60 * 1000;
-    const nowIso = new Date().toISOString();
+    if (!process.env.TWO_FACTOR_API_KEY?.trim()) {
+      res.status(503).json({
+        error: 'SMS OTP service is not configured. Please add TWO_FACTOR_API_KEY in Settings -> Secrets.',
+      });
+      return;
+    }
 
-    db.prepare('UPDATE otp_codes SET used = 1 WHERE mobile = ? AND purpose = ? AND used = 0').run(mobile, purpose);
-    db.prepare(`
-      INSERT INTO otp_codes (id, mobile, purpose, code_hash, expires_at, attempts, used, created_at)
-      VALUES (?, ?, ?, ?, ?, 0, 0, ?)
-    `).run(generateId('otp'), mobile, purpose, codeHash, expiresAt, nowIso);
+    try {
+      const twoFactorRes = await callTwoFactorApi(`/SMS/+91${mobile}/AUTOGEN`);
+      if (!twoFactorRes.ok || !twoFactorRes.details) {
+        res.status(502).json({
+          error: twoFactorRes.details || 'Failed to send SMS OTP via 2Factor. Please try again.',
+        });
+        return;
+      }
 
-    // Return OTP preview code when SMS gateway is not configured so interactive verification works end-to-end
-    const smsConfigured = Boolean(process.env.SMS_GATEWAY_URL);
-    res.json({
-      success: true,
-      message: `6-digit OTP sent to +91 ${mobile}. Valid for 10 minutes.`,
-      ...(smsConfigured ? {} : { previewOtp: otp }),
-    });
+      const sessionId = twoFactorRes.details;
+      const expiresAt = Date.now() + 10 * 60 * 1000;
+      const nowIso = new Date().toISOString();
+
+      db.prepare('UPDATE otp_codes SET used = 1 WHERE mobile = ? AND purpose = ? AND used = 0').run(mobile, purpose);
+      db.prepare(`
+        INSERT INTO otp_codes (id, mobile, purpose, code_hash, expires_at, attempts, used, created_at)
+        VALUES (?, ?, ?, ?, ?, 0, 0, ?)
+      `).run(generateId('otp'), mobile, purpose, sessionId, expiresAt, nowIso);
+
+      res.json({
+        success: true,
+        sessionId,
+        message: `OTP sent via SMS to +91 ${mobile}. Valid for 10 minutes.`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error && err.name === 'AbortError'
+        ? 'SMS gateway timed out. Please try again.'
+        : 'Unable to reach SMS OTP service. Please try again.';
+      res.status(502).json({ error: msg });
+    }
   });
 
-  function verifyAndConsumeOtp(mobile: string, purpose: string, otpInput: unknown): { ok: boolean; error?: string } {
+  async function verifyAndConsumeOtp(
+    mobile: string,
+    purpose: string,
+    otpInput: unknown,
+    clientSessionId?: unknown
+  ): Promise<{ ok: boolean; error?: string }> {
     const code = typeof otpInput === 'string' ? otpInput.trim() : '';
-    if (!/^\d{6}$/.test(code)) {
-      return { ok: false, error: 'Please enter the 6-digit numeric OTP.' };
+    if (!/^\d{4,6}$/.test(code)) {
+      return { ok: false, error: 'Please enter the numeric OTP sent to your mobile.' };
     }
     const row = db
       .prepare('SELECT * FROM otp_codes WHERE mobile = ? AND purpose = ? AND used = 0 ORDER BY created_at DESC LIMIT 1')
       .get(mobile, purpose) as
       | { id: string; code_hash: string; expires_at: number; attempts: number }
       | undefined;
-    if (!row) {
-      return { ok: false, error: 'No active OTP found. Please request a new OTP.' };
+    if (!row || !row.code_hash) {
+      return { ok: false, error: 'No active OTP session found. Please request a new OTP.' };
     }
     if (Date.now() > row.expires_at) {
       db.prepare('UPDATE otp_codes SET used = 1 WHERE id = ?').run(row.id);
@@ -178,21 +234,48 @@ async function startServer() {
       db.prepare('UPDATE otp_codes SET used = 1 WHERE id = ?').run(row.id);
       return { ok: false, error: 'Too many failed OTP attempts. Please request a new OTP.' };
     }
-    const expectedHash = hashOtp(mobile, code);
-    if (row.code_hash !== expectedHash) {
-      db.prepare('UPDATE otp_codes SET attempts = attempts + 1 WHERE id = ?').run(row.id);
-      return { ok: false, error: 'Incorrect OTP code.' };
+
+    if (typeof clientSessionId === 'string' && clientSessionId.trim() !== '') {
+      const submitted = clientSessionId.trim();
+      const storedBuf = Buffer.from(row.code_hash, 'utf8');
+      const submittedBuf = Buffer.from(submitted, 'utf8');
+      if (storedBuf.length !== submittedBuf.length || !crypto.timingSafeEqual(storedBuf, submittedBuf)) {
+        return { ok: false, error: 'OTP session expired or mismatched. Please request a new OTP.' };
+      }
     }
-    db.prepare('UPDATE otp_codes SET used = 1 WHERE id = ?').run(row.id);
-    return { ok: true };
+
+    if (!process.env.TWO_FACTOR_API_KEY?.trim()) {
+      return { ok: false, error: 'SMS OTP service is not configured.' };
+    }
+
+    try {
+      const verifyRes = await callTwoFactorApi(
+        `/SMS/VERIFY/${encodeURIComponent(row.code_hash)}/${encodeURIComponent(code)}`
+      );
+      if (!verifyRes.ok) {
+        db.prepare('UPDATE otp_codes SET attempts = attempts + 1 WHERE id = ?').run(row.id);
+        return {
+          ok: false,
+          error:
+            verifyRes.details === 'OTP Mismatch'
+              ? 'Incorrect OTP code.'
+              : verifyRes.details || 'Invalid or expired OTP.',
+        };
+      }
+      db.prepare('UPDATE otp_codes SET used = 1 WHERE id = ?').run(row.id);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Unable to verify OTP with SMS service. Please try again.' };
+    }
   }
 
-  app.post('/api/auth/signup', (req, res) => {
+  app.post('/api/auth/signup', async (req, res) => {
     const fullName = String(req.body?.fullName || '').trim();
     const mobile = normalizeMobile(req.body?.mobile);
     const email = String(req.body?.email || '').trim().slice(0, 120);
     const password = String(req.body?.password || '');
     const otp = req.body?.otp;
+    const sessionId = req.body?.sessionId;
 
     if (fullName.length < 2 || fullName.length > 80) {
       res.status(400).json({ error: 'Full name must be between 2 and 80 characters.' });
@@ -217,7 +300,7 @@ async function startServer() {
       return;
     }
 
-    const otpCheck = verifyAndConsumeOtp(mobile, 'signup', otp);
+    const otpCheck = await verifyAndConsumeOtp(mobile, 'signup', otp, sessionId);
     if (!otpCheck.ok) {
       res.status(400).json({ error: otpCheck.error });
       return;
@@ -261,11 +344,12 @@ async function startServer() {
     res.status(201).json({ user: sanitizeUser(user), token });
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', async (req, res) => {
     const mobile = normalizeMobile(req.body?.mobile);
     const mode = String(req.body?.mode || 'password');
     const password = String(req.body?.password || '');
     const otp = req.body?.otp;
+    const sessionId = req.body?.sessionId;
 
     if (!mobile) {
       res.status(400).json({ error: 'Please enter a valid 10-digit mobile number.' });
@@ -285,7 +369,7 @@ async function startServer() {
     }
 
     if (mode === 'otp') {
-      const otpCheck = verifyAndConsumeOtp(mobile, 'login', otp);
+      const otpCheck = await verifyAndConsumeOtp(mobile, 'login', otp, sessionId);
       if (!otpCheck.ok) {
         res.status(401).json({ error: otpCheck.error });
         return;
@@ -302,9 +386,10 @@ async function startServer() {
     res.json({ user: sanitizeUser(user), token });
   });
 
-  app.post('/api/auth/reset-password', (req, res) => {
+  app.post('/api/auth/reset-password', async (req, res) => {
     const mobile = normalizeMobile(req.body?.mobile);
     const otp = req.body?.otp;
+    const sessionId = req.body?.sessionId;
     const newPassword = String(req.body?.newPassword || '');
 
     if (!mobile) {
@@ -321,7 +406,7 @@ async function startServer() {
       return;
     }
 
-    const otpCheck = verifyAndConsumeOtp(mobile, 'reset', otp);
+    const otpCheck = await verifyAndConsumeOtp(mobile, 'reset', otp, sessionId);
     if (!otpCheck.ok) {
       res.status(400).json({ error: otpCheck.error });
       return;
@@ -345,13 +430,14 @@ async function startServer() {
   });
 
   // ==================== PROFILE ROUTES ====================
-  app.put('/api/profile', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.put('/api/profile', requireAuth, async (req: AuthenticatedRequest, res) => {
     const user = req.authUser!;
     const fullName = req.body?.fullName !== undefined ? String(req.body.fullName).trim() : user.full_name;
     const email = req.body?.email !== undefined ? String(req.body.email).trim().slice(0, 120) : user.email;
     let avatarUrl = req.body?.avatarUrl !== undefined ? String(req.body.avatarUrl).trim() : user.avatar_url;
     const newMobileRaw = req.body?.newMobile;
     const mobileOtp = req.body?.otp;
+    const sessionId = req.body?.sessionId;
 
     if (fullName.length < 2 || fullName.length > 80) {
       res.status(400).json({ error: 'Full name must be between 2 and 80 characters.' });
@@ -400,7 +486,7 @@ async function startServer() {
         res.status(409).json({ error: 'Mobile number is already in use.' });
         return;
       }
-      const otpCheck = verifyAndConsumeOtp(normalized, 'change_mobile', mobileOtp);
+      const otpCheck = await verifyAndConsumeOtp(normalized, 'change_mobile', mobileOtp, sessionId);
       if (!otpCheck.ok) {
         res.status(400).json({ error: otpCheck.error });
         return;

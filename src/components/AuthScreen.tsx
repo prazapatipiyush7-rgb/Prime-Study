@@ -20,7 +20,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess }) => {
   const [password, setPassword] = useState('');
   const [otp, setOtp] = useState('');
   const [otpSent, setOtpSent] = useState(false);
-  const [previewOtp, setPreviewOtp] = useState<string | null>(null);
+  const [sessionId, setSessionId] = useState('');
 
   const [adminBootstrap, setAdminBootstrap] = useState<{ hasAdmin: boolean; envPasscodeConfigured: boolean } | null>(
     null
@@ -44,11 +44,18 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess }) => {
     setInfoMsg(null);
   };
 
+  const handleMobileChange = (raw: string) => {
+    setMobile(raw.replace(/\D/g, ''));
+    setOtpSent(false);
+    setOtp('');
+    setSessionId('');
+  };
+
   const handleRequestOtp = async (purpose: 'signup' | 'login' | 'reset') => {
     resetMessages();
     setLoading(true);
     try {
-      const res = await apiRequest<{ success: boolean; message: string; previewOtp?: string }>(
+      const res = await apiRequest<{ success: boolean; message: string; sessionId?: string }>(
         '/api/auth/request-otp',
         {
           method: 'POST',
@@ -56,8 +63,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess }) => {
         }
       );
       setOtpSent(true);
+      setSessionId(res.sessionId || '');
       setInfoMsg(res.message);
-      setPreviewOtp(res.previewOtp || null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to send OTP.');
     } finally {
@@ -77,6 +84,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess }) => {
           mode: loginMode,
           password: loginMode === 'password' ? password : '',
           otp: loginMode === 'otp' ? otp : '',
+          ...(loginMode === 'otp' ? { sessionId } : {}),
         }),
       });
       setAuthToken(res.token);
@@ -99,7 +107,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess }) => {
     try {
       const res = await apiRequest<{ user: User; token: string }>('/api/auth/signup', {
         method: 'POST',
-        body: JSON.stringify({ fullName, mobile, email, password, otp }),
+        body: JSON.stringify({ fullName, mobile, email, password, otp, sessionId }),
       });
       setAuthToken(res.token);
       onSuccess(res.user);
@@ -121,13 +129,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess }) => {
     try {
       const res = await apiRequest<{ success: boolean; message: string }>('/api/auth/reset-password', {
         method: 'POST',
-        body: JSON.stringify({ mobile, otp, newPassword: password }),
+        body: JSON.stringify({ mobile, otp, sessionId, newPassword: password }),
       });
       setInfoMsg(res.message);
       setTab('login');
       setOtp('');
       setOtpSent(false);
-      setPreviewOtp(null);
+      setSessionId('');
       setPassword('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Password reset failed.');
@@ -165,7 +173,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess }) => {
     setTab(next);
     setOtp('');
     setOtpSent(false);
-    setPreviewOtp(null);
+    setSessionId('');
     resetMessages();
   };
 
@@ -256,18 +264,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess }) => {
                 <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 mt-0.5" />
                 <span className="min-w-0">{infoMsg}</span>
               </div>
-              {previewOtp && (
-                <div className="mt-2 pt-2 border-t border-emerald-200 flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-emerald-700">Verification OTP Code:</span>
-                  <button
-                    type="button"
-                    onClick={() => setOtp(previewOtp)}
-                    className="font-mono font-bold text-xs sm:text-sm text-[#0A192F] bg-amber-300/60 px-2.5 py-1 rounded-md hover:bg-amber-300"
-                  >
-                    {previewOtp} (Tap to fill)
-                  </button>
-                </div>
-              )}
             </div>
           )}
 
@@ -285,6 +281,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess }) => {
                   onClick={() => {
                     setLoginMode('password');
                     setOtpSent(false);
+                    setSessionId('');
                     resetMessages();
                   }}
                   className={`px-3 py-1.5 rounded-lg font-medium border ${
@@ -321,7 +318,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess }) => {
                     maxLength={10}
                     required
                     value={mobile}
-                    onChange={(e) => setMobile(e.target.value.replace(/\D/g, ''))}
+                    onChange={(e) => handleMobileChange(e.target.value)}
                     placeholder="10-digit mobile number"
                     className="w-full h-11 pl-10 pr-4 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-amber-400 focus:border-[#0A192F]"
                   />
@@ -426,7 +423,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess }) => {
                     maxLength={10}
                     required
                     value={mobile}
-                    onChange={(e) => setMobile(e.target.value.replace(/\D/g, ''))}
+                    onChange={(e) => handleMobileChange(e.target.value)}
                     placeholder="10-digit mobile number"
                     className="w-full h-11 pl-10 pr-4 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-amber-400"
                   />
@@ -506,7 +503,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess }) => {
                   maxLength={10}
                   required
                   value={mobile}
-                  onChange={(e) => setMobile(e.target.value.replace(/\D/g, ''))}
+                  onChange={(e) => handleMobileChange(e.target.value)}
                   placeholder="10-digit mobile number"
                   className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-amber-400"
                 />
