@@ -480,6 +480,28 @@ export default function App() {
     setScreen({ name: 'admin', initialTab });
   };
 
+  if (!isOnline) {
+    return (
+      <div className="min-h-screen bg-[#0A192F] text-white flex flex-col items-center justify-center gap-6 px-6 py-10 text-center select-none">
+        <BrandMark size="splash" />
+        <div className="space-y-2 max-w-md">
+          <h1 className="font-display text-2xl sm:text-3xl font-bold text-white">No Internet Connection</h1>
+          <p className="text-sm text-slate-300 leading-relaxed">
+            Please connect to a network to proceed. Prime Study requires an active internet connection to run.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => window.location.reload()}
+          className="min-h-[48px] px-8 rounded-2xl bg-amber-400 text-[#0A192F] font-bold text-sm flex items-center gap-2.5 hover:bg-amber-300 transition shadow-xl"
+        >
+          <RefreshCw className="w-4 h-4 shrink-0" />
+          <span>Try again and Restart</span>
+        </button>
+      </div>
+    );
+  }
+
   if (authChecking) {
     return (
       <div className="min-h-screen bg-[#0A192F] text-white flex flex-col items-center justify-center gap-5 px-6 py-8">
