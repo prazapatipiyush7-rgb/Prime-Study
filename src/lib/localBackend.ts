@@ -1453,11 +1453,16 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       return { classes: [], locked: true } as T;
     }
     await syncCloudToMemoryDb(db);
-    const classes = db.liveClasses.map((lc) => ({
-      ...lc,
-      effective_status: computeEffectiveStatus(lc),
-      has_reminder: db.reminders.some((r) => r.user_id === user.id && r.live_class_id === lc.id),
-    }));
+    const isAdmin = user.role === 'admin';
+    const classes = db.liveClasses.map((lc) => {
+      const effStatus = computeEffectiveStatus(lc);
+      return {
+        ...lc,
+        effective_status: effStatus,
+        has_reminder: db.reminders.some((r) => r.user_id === user.id && r.live_class_id === lc.id),
+        meeting_url: isAdmin || effStatus === 'live' ? lc.meeting_url : '',
+      };
+    });
     return { classes } as T;
   }
 

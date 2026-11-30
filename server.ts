@@ -1756,11 +1756,16 @@ async function startServer() {
         .all(req.authUser!.id) as Array<{ live_class_id: string }>;
       const reminderSet = new Set(reminders.map((r) => r.live_class_id));
 
-      const classes = rows.map((row) => ({
-        ...row,
-        effective_status: getEffectiveLiveStatus(row),
-        has_reminder: reminderSet.has(row.id),
-      }));
+      const isAdmin = req.authUser?.role === 'admin';
+      const classes = rows.map((row) => {
+        const effStatus = getEffectiveLiveStatus(row);
+        return {
+          ...row,
+          effective_status: effStatus,
+          has_reminder: reminderSet.has(row.id),
+          meeting_url: isAdmin || effStatus === 'live' ? row.meeting_url : '',
+        };
+      });
 
       res.json({ classes });
     } catch (err) {

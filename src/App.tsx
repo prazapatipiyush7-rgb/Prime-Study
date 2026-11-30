@@ -28,7 +28,7 @@ import { SideDrawer } from './components/SideDrawer';
 import { StudySectionScreen } from './components/StudySectionScreen';
 import { TestsView } from './components/TestsView';
 import { VideoLecturePlayer } from './components/VideoLecturePlayer';
-import { useOnlineStatus } from './hooks/usePWAInstall';
+import { requestNotificationPermission, sendBrowserNotification, useOnlineStatus } from './hooks/usePWAInstall';
 import { apiRequest, setAuthToken } from './lib/api';
 import {
   clearDeviceSessionToken,
@@ -87,6 +87,8 @@ export default function App() {
 
   const loggingOutRef = useRef(false);
   const isExitingRef = useRef(false);
+  const isInitialNotifLoad = useRef(true);
+  const seenNotificationIds = useRef<Set<string>>(new Set());
   const screenRef = useRef<ActiveScreen>(screen);
   const overlayStateRef = useRef({
     drawerOpen: false,
@@ -151,6 +153,24 @@ export default function App() {
       setUnreadCount(notifRes.unreadCount);
       setProgress(progRes.summary);
       setContinueLearning(progRes.continueLearning);
+
+      const newNotifs = notifRes.notifications || [];
+      if (isInitialNotifLoad.current) {
+        for (const n of newNotifs) {
+          seenNotificationIds.current.add(n.id);
+        }
+        isInitialNotifLoad.current = false;
+      } else {
+        for (const n of newNotifs) {
+          if (!seenNotificationIds.current.has(n.id)) {
+            seenNotificationIds.current.add(n.id);
+            if (n.is_read === 0) {
+              sendBrowserNotification(n.title, n.message);
+            }
+          }
+        }
+      }
+
       setSyncError(null);
     } catch (err) {
       setSyncError(
@@ -518,6 +538,7 @@ export default function App() {
         sessionNotice={sessionNotice}
         onDismissNotice={() => setSessionNotice(null)}
         onSuccess={(authenticatedUser, sessionToken) => {
+          void requestNotificationPermission().catch(() => {});
           const tokenToPersist = sessionToken || authenticatedUser.activeSessionToken;
           if (tokenToPersist) {
             void saveDeviceSessionToken(tokenToPersist).catch(() => {});
