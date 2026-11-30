@@ -17,7 +17,6 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { loadLocalVideoObjectUrl } from '../lib/idbVideoStore';
 import { resolveVideoSource } from '../lib/videoSource';
 
 interface SmartVideoPlayerProps {
@@ -165,41 +164,13 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
     };
   }, []);
 
-  // Resolve idb-video:// URLs or pass through standard stream URLs
+  // Pass through resolved stream URLs (direct video or HLS .m3u8)
   useEffect(() => {
     if (resolved.kind !== 'direct_video' && resolved.kind !== 'hls') {
       setResolvedStreamUrl('');
       return;
     }
-
-    let cancelled = false;
-    let objectUrlToRevoke: string | null = null;
-
-    if (resolved.streamUrl.startsWith('idb-video://')) {
-      const id = resolved.streamUrl.replace('idb-video://', '');
-      loadLocalVideoObjectUrl(id).then((objUrl) => {
-        if (cancelled) {
-          if (objUrl) URL.revokeObjectURL(objUrl);
-          return;
-        }
-        if (objUrl) {
-          objectUrlToRevoke = objUrl;
-          setResolvedStreamUrl(objUrl);
-        } else {
-          setStreamError('Local uploaded video could not be found on this device.');
-          setResolvedStreamUrl('');
-        }
-      });
-    } else {
-      setResolvedStreamUrl(resolved.streamUrl);
-    }
-
-    return () => {
-      cancelled = true;
-      if (objectUrlToRevoke) {
-        URL.revokeObjectURL(objectUrlToRevoke);
-      }
-    };
+    setResolvedStreamUrl(resolved.streamUrl);
   }, [resolved]);
 
   const effectiveStreamUrl = activeStreamOverride || resolvedStreamUrl;
@@ -337,12 +308,12 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
 
     document.addEventListener('fullscreenchange', syncFsState);
     document.addEventListener('webkitfullscreenchange', syncFsState);
-    window.addEventListener('abhay-exit-fullscreen', handleNativeBackExit);
+    window.addEventListener('prime-study-exit-fullscreen', handleNativeBackExit);
 
     return () => {
       document.removeEventListener('fullscreenchange', syncFsState);
       document.removeEventListener('webkitfullscreenchange', syncFsState);
-      window.removeEventListener('abhay-exit-fullscreen', handleNativeBackExit);
+      window.removeEventListener('prime-study-exit-fullscreen', handleNativeBackExit);
       try {
         window.AndroidBridge?.setFullscreen?.(false);
       } catch {
@@ -387,9 +358,16 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
 
     if (resolved.kind === 'hls') {
       if (Hls.isSupported()) {
+        let networkRecoveries = 0;
+        let mediaRecoveries = 0;
         hls = new Hls({
           enableWorker: true,
           lowLatencyMode: false,
+          backBufferLength: 60,
+          maxBufferLength: 30,
+          fragLoadingMaxRetry: 4,
+          manifestLoadingMaxRetry: 3,
+          levelLoadingMaxRetry: 3,
         });
         hlsRef.current = hls;
         hls.loadSource(effectiveStreamUrl);
@@ -417,10 +395,21 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
           }
         });
         hls.on(Hls.Events.ERROR, (_evt, data) => {
-          if (data.fatal) {
-            setBuffering(false);
-            setStreamError('Unable to load HLS (.m3u8) stream. Try opening the source link directly.');
+          if (!data.fatal || !hls) return;
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRecoveries < 2) {
+            networkRecoveries += 1;
+            hls.startLoad();
+            return;
           }
+          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveries < 2) {
+            mediaRecoveries += 1;
+            hls.recoverMediaError();
+            return;
+          }
+          setBuffering(false);
+          setStreamError(
+            `Unable to load HLS (.m3u8) stream (${data.details || 'network/CORS error'}). Try opening the source link directly.`
+          );
         });
       } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
         video.src = effectiveStreamUrl;

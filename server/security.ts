@@ -11,7 +11,7 @@ const SESSION_SECRET_KEY = (() => {
   return crypto.randomBytes(32).toString('hex');
 })();
 
-export const COOKIE_NAME = 'abhay_session';
+export const COOKIE_NAME = 'prime_study_session';
 
 export interface SessionPayload {
   userId: string;
@@ -128,7 +128,7 @@ export function extractSession(req: Request): SessionPayload | null {
     if (verified) return verified;
   }
   const cookies = parseCookies(req.headers.cookie);
-  return verifySessionToken(cookies[COOKIE_NAME]);
+  return verifySessionToken(cookies[COOKIE_NAME] || cookies['abhay_session']);
 }
 
 export function verifyCsrfIfCookieAuth(req: Request, res: Response, next: NextFunction): void {
@@ -143,7 +143,7 @@ export function verifyCsrfIfCookieAuth(req: Request, res: Response, next: NextFu
     return;
   }
   const customHeader = req.headers['x-requested-with'];
-  if (customHeader === 'ABHAY-BATCH-APP') {
+  if (customHeader === 'PRIME-STUDY-APP' || customHeader === 'ABHAY-BATCH-APP') {
     next();
     return;
   }
@@ -211,7 +211,7 @@ function escapePdfText(text: string): string {
 
 export function buildValidPdfBuffer(title: string, subtitle: string, sections: string[]): Buffer {
   const lines: string[] = [
-    'ABHAY BATCH - CLASS 10TH',
+    'PRIME STUDY - CLASS 10TH',
     title,
     subtitle,
     '------------------------------------------------------------------------',

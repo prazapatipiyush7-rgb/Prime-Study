@@ -30,41 +30,368 @@ import {
   type BatchEntityType,
 } from './src/lib/supabaseBatch.ts';
 
-async function safeUpsertBatchEntity(
-  passcode: string,
-  entity: BatchEntityType,
-  record: Record<string, unknown>
-): Promise<void> {
-  try {
-    await safeUpsertBatchEntity(passcode, entity, record);
-  } catch (err) {
-    console.warn(`[CloudSync] Upsert failed for ${entity}:`, err instanceof Error ? err.message : err);
-  }
-}
-
-async function safeDeleteBatchEntity(
-  passcode: string,
-  entity: BatchEntityType,
-  id: string
-): Promise<void> {
-  try {
-    await safeDeleteBatchEntity(passcode, entity, id);
-  } catch (err) {
-    console.warn(`[CloudSync] Delete failed for ${entity}:`, err instanceof Error ? err.message : err);
-  }
-}
-
 let activeCloudAdminPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
+let inflightSqliteSync: Promise<void> | null = null;
 
 function getServerCloudAdminPasscode(): string {
-  return process.env.ADMIN_PASSCODE?.trim() || activeCloudAdminPasscode || 'abhay_admin_passcode';
+  return process.env.ADMIN_PASSCODE?.trim() || activeCloudAdminPasscode;
+}
+
+function normalizeBrandText(value: unknown): string {
+  return String(value ?? '')
+    .replace(/ABHAY\s+BATCH/gi, 'Prime Study')
+    .replace(/Abhay\s+Batch/gi, 'Prime Study');
+}
+
+interface StudentActivitySnapshot {
+  student: {
+    id: string;
+    student_code: string;
+    full_name: string;
+    mobile: string;
+    email: string;
+    class_name: string;
+    batch_name: string;
+    is_active: number;
+    created_at: string;
+  };
+  watchedLectures: Array<{
+    material_id: string;
+    title: string;
+    subject: string;
+    teacher_name: string;
+    chapter_number: number;
+    watched_seconds: number;
+    duration_seconds: number;
+    progress_percent: number;
+    completed: boolean;
+    last_accessed_at: string;
+  }>;
+  testAttempts: Array<{
+    id: string;
+    test_id: string;
+    test_title: string;
+    subject: string;
+    score: number;
+    total_marks: number;
+    percentage: number;
+    correct_count: number;
+    wrong_count: number;
+    time_taken_seconds: number;
+    submitted_at: string;
+  }>;
+  completedDpps: Array<{
+    material_id: string;
+    title: string;
+    subject: string;
+    chapter_number: number;
+    completed_at: string;
+  }>;
+  syncedAt: string;
+}
+
+function buildStudentActivitySnapshot(userId: string): StudentActivitySnapshot | null {
+  const user = db
+    .prepare(
+      `SELECT id, student_code, full_name, mobile, email, class_name, batch_name, is_active, created_at
+       FROM users WHERE id = ? AND role = 'student'`
+    )
+    .get(userId) as StudentActivitySnapshot['student'] | undefined;
+  if (!user) return null;
+
+  const lectureRows = db
+    .prepare(
+      `SELECT sp.material_id, m.title, m.subject, m.teacher_name, m.chapter_number,
+        sp.watched_seconds,
+        CASE WHEN sp.duration_seconds > 0 THEN sp.duration_seconds ELSE m.duration_seconds END as duration_seconds,
+        sp.completed, sp.last_accessed_at
+       FROM student_progress sp
+       JOIN study_materials m ON m.id = sp.material_id
+       WHERE sp.user_id = ? AND m.category = 'lectures' AND (sp.watched_seconds > 0 OR sp.completed = 1)
+       ORDER BY sp.last_accessed_at DESC`
+    )
+    .all(userId) as Array<{
+    material_id: string;
+    title: string;
+    subject: string;
+    teacher_name: string;
+    chapter_number: number;
+    watched_seconds: number;
+    duration_seconds: number;
+    completed: number;
+    last_accessed_at: string;
+  }>;
+
+  const watchedLectures = lectureRows.map((r) => {
+    const dur = Number(r.duration_seconds || 0);
+    const watched = Number(r.watched_seconds || 0);
+    const pct = dur > 0 ? Math.min(100, Math.round((watched / dur) * 100)) : r.completed === 1 ? 100 : 0;
+    return {
+      material_id: r.material_id,
+      title: r.title,
+      subject: r.subject,
+      teacher_name: r.teacher_name || '',
+      chapter_number: Number(r.chapter_number || 1),
+      watched_seconds: watched,
+      duration_seconds: dur,
+      progress_percent: pct,
+      completed: r.completed === 1,
+      last_accessed_at: r.last_accessed_at,
+    };
+  });
+
+  const attemptRows = db
+    .prepare(
+      `SELECT ta.id, ta.test_id, COALESCE(t.title, 'Test') as test_title, COALESCE(t.subject, '') as subject,
+        ta.score, ta.total_marks, ta.correct_count, ta.wrong_count, ta.time_taken_seconds, ta.submitted_at
+       FROM test_attempts ta
+       LEFT JOIN tests t ON t.id = ta.test_id
+       WHERE ta.user_id = ?
+       ORDER BY ta.submitted_at DESC`
+    )
+    .all(userId) as Array<{
+    id: string;
+    test_id: string;
+    test_title: string;
+    subject: string;
+    score: number;
+    total_marks: number;
+    correct_count: number;
+    wrong_count: number;
+    time_taken_seconds: number;
+    submitted_at: string;
+  }>;
+
+  const testAttempts = attemptRows.map((a) => ({
+    id: a.id,
+    test_id: a.test_id,
+    test_title: a.test_title,
+    subject: a.subject,
+    score: Number(a.score || 0),
+    total_marks: Number(a.total_marks || 0),
+    percentage: a.total_marks > 0 ? Math.round((a.score / a.total_marks) * 100) : 0,
+    correct_count: Number(a.correct_count || 0),
+    wrong_count: Number(a.wrong_count || 0),
+    time_taken_seconds: Number(a.time_taken_seconds || 0),
+    submitted_at: a.submitted_at,
+  }));
+
+  const dppRows = db
+    .prepare(
+      `SELECT sp.material_id, m.title, m.subject, m.chapter_number, sp.last_accessed_at as completed_at
+       FROM student_progress sp
+       JOIN study_materials m ON m.id = sp.material_id
+       WHERE sp.user_id = ? AND m.category = 'dpps' AND sp.dpp_completed = 1
+       ORDER BY sp.last_accessed_at DESC`
+    )
+    .all(userId) as Array<{
+    material_id: string;
+    title: string;
+    subject: string;
+    chapter_number: number;
+    completed_at: string;
+  }>;
+
+  const completedDpps = dppRows.map((d) => ({
+    material_id: d.material_id,
+    title: d.title,
+    subject: d.subject,
+    chapter_number: Number(d.chapter_number || 1),
+    completed_at: d.completed_at,
+  }));
+
+  return {
+    student: {
+      ...user,
+      batch_name: normalizeBrandText(user.batch_name || 'Prime Study'),
+    },
+    watchedLectures,
+    testAttempts,
+    completedDpps,
+    syncedAt: new Date().toISOString(),
+  };
+}
+
+async function syncSingleStudentToSupabase(userId: string): Promise<boolean> {
+  const passcode = getServerCloudAdminPasscode();
+  if (!passcode) return false;
+  const snapshot = buildStudentActivitySnapshot(userId);
+  if (!snapshot) return false;
+  await upsertBatchEntity(passcode, 'notification', {
+    id: `stu_act_${userId}`,
+    user_id: '__student_activity__',
+    type: 'student_activity_sync',
+    title: snapshot.student.full_name,
+    message: JSON.stringify(snapshot),
+    target_screen: 'admin',
+    target_id: userId,
+    created_at: snapshot.syncedAt,
+  });
+  return true;
+}
+
+function mergeRemoteStudentSnapshotIntoSqlite(snapshot: StudentActivitySnapshot): void {
+  if (!snapshot?.student?.id || !snapshot?.student?.mobile) return;
+  const st = snapshot.student;
+  const nowIso = new Date().toISOString();
+
+  const existingById = db.prepare('SELECT id, updated_at FROM users WHERE id = ?').get(st.id) as
+    | { id: string; updated_at: string }
+    | undefined;
+  const existingByMobile = db.prepare("SELECT id FROM users WHERE mobile = ? AND role = 'student'").get(st.mobile) as
+    | { id: string }
+    | undefined;
+
+  const targetUserId = existingById?.id || existingByMobile?.id || st.id;
+
+  if (!existingById && !existingByMobile) {
+    db.prepare(`
+      INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'student', '', ?, ?, ?, ?, ?)
+    `).run(
+      targetUserId,
+      st.student_code || nextStudentCode(),
+      st.full_name || `Student ${st.mobile.slice(-4)}`,
+      st.mobile,
+      st.email || '',
+      hashPassword(crypto.randomBytes(16).toString('hex')),
+      st.class_name || '10th',
+      normalizeBrandText(st.batch_name || 'Prime Study'),
+      st.is_active === 0 ? 0 : 1,
+      st.created_at || nowIso,
+      nowIso
+    );
+  }
+
+  for (const lec of snapshot.watchedLectures || []) {
+    const matExists = db.prepare('SELECT id FROM study_materials WHERE id = ?').get(lec.material_id);
+    if (!matExists) continue;
+    const existingProg = db
+      .prepare('SELECT id, watched_seconds, duration_seconds, completed FROM student_progress WHERE user_id = ? AND material_id = ?')
+      .get(targetUserId, lec.material_id) as
+      | { id: string; watched_seconds: number; duration_seconds: number; completed: number }
+      | undefined;
+    if (existingProg) {
+      db.prepare(`
+        UPDATE student_progress
+        SET watched_seconds = ?, duration_seconds = ?, completed = ?, last_accessed_at = ?
+        WHERE id = ?
+      `).run(
+        Math.max(existingProg.watched_seconds, Number(lec.watched_seconds || 0)),
+        Math.max(existingProg.duration_seconds, Number(lec.duration_seconds || 0)),
+        existingProg.completed === 1 || lec.completed ? 1 : 0,
+        lec.last_accessed_at > '' ? lec.last_accessed_at : nowIso,
+        existingProg.id
+      );
+    } else {
+      db.prepare(`
+        INSERT INTO student_progress (id, user_id, material_id, watched_seconds, duration_seconds, completed, dpp_completed, last_accessed_at)
+        VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+      `).run(
+        generateId('prog'),
+        targetUserId,
+        lec.material_id,
+        Number(lec.watched_seconds || 0),
+        Number(lec.duration_seconds || 0),
+        lec.completed ? 1 : 0,
+        lec.last_accessed_at || nowIso
+      );
+    }
+  }
+
+  for (const dpp of snapshot.completedDpps || []) {
+    const matExists = db.prepare('SELECT id FROM study_materials WHERE id = ?').get(dpp.material_id);
+    if (!matExists) continue;
+    const existingProg = db
+      .prepare('SELECT id, dpp_completed FROM student_progress WHERE user_id = ? AND material_id = ?')
+      .get(targetUserId, dpp.material_id) as { id: string; dpp_completed: number } | undefined;
+    if (existingProg) {
+      db.prepare('UPDATE student_progress SET dpp_completed = 1 WHERE id = ?').run(existingProg.id);
+    } else {
+      db.prepare(`
+        INSERT INTO student_progress (id, user_id, material_id, watched_seconds, duration_seconds, completed, dpp_completed, last_accessed_at)
+        VALUES (?, ?, ?, 0, 0, 0, 1, ?)
+      `).run(generateId('prog'), targetUserId, dpp.material_id, dpp.completed_at || nowIso);
+    }
+  }
+
+  for (const att of snapshot.testAttempts || []) {
+    const existingAtt = db.prepare('SELECT id FROM test_attempts WHERE id = ?').get(att.id);
+    const testExists = db.prepare('SELECT id FROM tests WHERE id = ?').get(att.test_id);
+    if (!existingAtt && testExists) {
+      db.prepare(`
+        INSERT INTO test_attempts (id, test_id, user_id, answers_json, score, total_marks, correct_count, wrong_count, time_taken_seconds, submitted_at)
+        VALUES (?, ?, ?, '{}', ?, ?, ?, ?, ?, ?)
+      `).run(
+        att.id,
+        att.test_id,
+        targetUserId,
+        Number(att.score || 0),
+        Number(att.total_marks || 0),
+        Number(att.correct_count || 0),
+        Number(att.wrong_count || 0),
+        Number(att.time_taken_seconds || 0),
+        att.submitted_at || nowIso
+      );
+    }
+  }
+}
+
+async function syncAllStudentsWithSupabase(pushLocal = false): Promise<{
+  cloudSynced: boolean;
+  pushedCount: number;
+  pulledCount: number;
+  cloudSyncError?: string;
+}> {
+  let pulledCount = 0;
+  let pushedCount = 0;
+  try {
+    await syncBatchContentToSqlite(true);
+    const cloud = await pullBatchContent(true);
+    const syncRows = cloud.notifications.filter((n) => n.type === 'student_activity_sync');
+    for (const row of syncRows) {
+      try {
+        const parsed = JSON.parse(row.message) as StudentActivitySnapshot;
+        mergeRemoteStudentSnapshotIntoSqlite(parsed);
+        pulledCount += 1;
+      } catch {
+        // skip malformed sync record
+      }
+    }
+
+    const passcode = getServerCloudAdminPasscode();
+    if (pushLocal && passcode) {
+      const students = db.prepare("SELECT id FROM users WHERE role = 'student'").all() as Array<{ id: string }>;
+      for (const s of students) {
+        const pushed = await syncSingleStudentToSupabase(s.id);
+        if (pushed) pushedCount += 1;
+      }
+    }
+    return {
+      cloudSynced: Boolean(passcode),
+      pushedCount,
+      pulledCount,
+    };
+  } catch (err) {
+    return {
+      cloudSynced: false,
+      pushedCount,
+      pulledCount,
+      cloudSyncError: err instanceof Error ? err.message : 'Unable to sync student activity with Supabase.',
+    };
+  }
 }
 
 async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
-  try {
+  if (inflightSqliteSync && !forceRefresh) {
+    return inflightSqliteSync;
+  }
+
+  const runSync = async () => {
     const cloud = await pullBatchContent(forceRefresh);
     db.exec('BEGIN');
     try {
+      db.exec('DELETE FROM courses;');
       const upsertCourse = db.prepare(`
         INSERT OR REPLACE INTO courses (id, title, class_name, academic_session, description, banner_url, logo_url, price_label, is_active, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -72,10 +399,10 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
       for (const c of cloud.courses) {
         upsertCourse.run(
           String(c.id),
-          String(c.title || ''),
+          normalizeBrandText(c.title || ''),
           String(c.class_name || '10th'),
           String(c.academic_session || ''),
-          String(c.description || ''),
+          normalizeBrandText(c.description || ''),
           String(c.banner_url || ''),
           String(c.logo_url || ''),
           String(c.price_label || ''),
@@ -85,6 +412,7 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
         );
       }
 
+      db.exec('DELETE FROM study_materials;');
       const upsertMaterial = db.prepare(`
         INSERT OR REPLACE INTO study_materials (id, course_id, category, subject, title, description, teacher_name, file_url, video_url, thumbnail_url, duration_seconds, file_size_label, chapter_number, content_body, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -95,8 +423,8 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
           String(m.course_id || ''),
           String(m.category || 'notes'),
           String(m.subject || ''),
-          String(m.title || ''),
-          String(m.description || ''),
+          normalizeBrandText(m.title || ''),
+          normalizeBrandText(m.description || ''),
           String(m.teacher_name || ''),
           String(m.file_url || ''),
           String(m.video_url || ''),
@@ -104,11 +432,12 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
           Number(m.duration_seconds || 0),
           String(m.file_size_label || ''),
           Number(m.chapter_number || 1),
-          String(m.content_body || ''),
+          normalizeBrandText(m.content_body || ''),
           String(m.created_at || new Date().toISOString())
         );
       }
 
+      db.exec('DELETE FROM live_classes;');
       const upsertLive = db.prepare(`
         INSERT OR REPLACE INTO live_classes (id, course_id, title, subject, teacher_name, thumbnail_url, scheduled_start, scheduled_end, status_override, meeting_url, recording_url, duration_label, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -117,7 +446,7 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
         upsertLive.run(
           String(lc.id),
           String(lc.course_id || ''),
-          String(lc.title || ''),
+          normalizeBrandText(lc.title || ''),
           String(lc.subject || ''),
           String(lc.teacher_name || ''),
           String(lc.thumbnail_url || ''),
@@ -131,6 +460,7 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
         );
       }
 
+      db.exec('DELETE FROM tests;');
       const upsertTest = db.prepare(`
         INSERT OR REPLACE INTO tests (id, course_id, title, subject, description, duration_minutes, total_marks, scheduled_date, questions_json, is_published, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -140,9 +470,9 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
         upsertTest.run(
           String(t.id),
           String(t.course_id || ''),
-          String(t.title || ''),
+          normalizeBrandText(t.title || ''),
           String(t.subject || ''),
-          String(t.description || ''),
+          normalizeBrandText(t.description || ''),
           Number(t.duration_minutes || 30),
           Number(t.total_marks || 0),
           String(t.scheduled_date || ''),
@@ -152,7 +482,10 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
         );
       }
 
-      const broadcastNotifs = cloud.notifications.filter((n) => !n.user_id);
+      db.exec('DELETE FROM notifications WHERE user_id IS NULL;');
+      const broadcastNotifs = cloud.notifications.filter(
+        (n) => !n.user_id && n.type !== 'student_activity_sync'
+      );
       const upsertNotif = db.prepare(`
         INSERT OR REPLACE INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
         VALUES (?, NULL, ?, ?, ?, ?, ?, ?)
@@ -161,8 +494,8 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
         upsertNotif.run(
           String(n.id),
           String(n.type || 'announcement'),
-          String(n.title || ''),
-          String(n.message || ''),
+          normalizeBrandText(n.title || ''),
+          normalizeBrandText(n.message || ''),
           String(n.target_screen || 'home'),
           String(n.target_id || ''),
           String(n.created_at || new Date().toISOString())
@@ -174,9 +507,15 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
       db.exec('ROLLBACK');
       throw txErr;
     }
-  } catch {
-    // Fall back to existing SQLite cache if cloud sync is temporarily unreachable
-  }
+  };
+
+  const promise = runSync().finally(() => {
+    if (inflightSqliteSync === promise) {
+      inflightSqliteSync = null;
+    }
+  });
+  inflightSqliteSync = promise;
+  return promise;
 }
 
 interface AuthenticatedRequest extends express.Request {
@@ -514,7 +853,7 @@ async function startServer() {
 
     db.prepare(`
       INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 'student', '', '10th', 'ABHAY BATCH', 1, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, 'student', '', '10th', 'Prime Study', 1, ?, ?)
     `).run(userId, studentCode, fullName, mobile, email, passwordHash, nowIso, nowIso);
 
     const firstCourse = db.prepare('SELECT id FROM courses WHERE is_active = 1 ORDER BY created_at ASC LIMIT 1').get() as
@@ -534,10 +873,12 @@ async function startServer() {
     `).run(
       generateId('ntf'),
       userId,
-      'Welcome to ABHAY BATCH',
+      'Welcome to Prime Study',
       `Hello ${fullName}! Your student account (${studentCode}) is active.`,
       nowIso
     );
+
+    syncSingleStudentToSupabase(userId).catch(() => {});
 
     const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as AuthenticatedRequest['authUser'];
     const token = signSessionToken({ userId, role: 'student' });
@@ -575,7 +916,7 @@ async function startServer() {
 
         db.prepare(`
           INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, created_at, updated_at)
-          VALUES (?, ?, ?, ?, '', ?, 'student', '', '10th', 'ABHAY BATCH', 1, ?, ?)
+          VALUES (?, ?, ?, ?, '', ?, 'student', '', '10th', 'Prime Study', 1, ?, ?)
         `).run(userId, studentCode, fullName, mobile, passwordHash, nowIso, nowIso);
 
         const firstCourse = db.prepare('SELECT id FROM courses WHERE is_active = 1 ORDER BY created_at ASC LIMIT 1').get() as
@@ -587,6 +928,8 @@ async function startServer() {
             VALUES (?, ?, ?, ?, 0, 'Active', ?)
           `).run(generateId('pur'), userId, firstCourse.id, `ORD-${studentCode}`, nowIso);
         }
+
+        syncSingleStudentToSupabase(userId).catch(() => {});
 
         user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as AuthenticatedRequest['authUser'] & {
           password_hash: string;
@@ -727,6 +1070,10 @@ async function startServer() {
     db.prepare(`
       UPDATE users SET full_name = ?, email = ?, avatar_url = ?, mobile = ?, updated_at = ? WHERE id = ?
     `).run(fullName, email, avatarUrl, finalMobile, nowIso, user.id);
+
+    if (user.role === 'student') {
+      syncSingleStudentToSupabase(user.id).catch(() => {});
+    }
 
     const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id) as AuthenticatedRequest['authUser'];
     res.json({ user: sanitizeUser(updated) });
@@ -984,61 +1331,68 @@ async function startServer() {
     }
   });
 
-  app.get('/api/tests/:id', requireAuth, (req: AuthenticatedRequest, res) => {
-    const row = db.prepare('SELECT * FROM tests WHERE id = ?').get(req.params.id) as
-      | {
-          id: string;
-          title: string;
-          subject: string;
-          description: string;
-          duration_minutes: number;
-          total_marks: number;
-          scheduled_date: string;
-          questions_json: string;
-        }
-      | undefined;
+  app.get('/api/tests/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      await syncBatchContentToSqlite();
+      const row = db.prepare('SELECT * FROM tests WHERE id = ?').get(req.params.id) as
+        | {
+            id: string;
+            course_id: string;
+            title: string;
+            subject: string;
+            description: string;
+            duration_minutes: number;
+            total_marks: number;
+            scheduled_date: string;
+            questions_json: string;
+          }
+        | undefined;
 
-    if (!row) {
-      res.status(404).json({ error: 'Test not found.' });
-      return;
+      if (!row) {
+        res.status(404).json({ error: 'Test not found.' });
+        return;
+      }
+
+      const rawQuestions = JSON.parse(row.questions_json) as Array<{
+        id: string;
+        question: string;
+        options: string[];
+        correctIndex: number;
+        marks: number;
+        explanation?: string;
+      }>;
+
+      // Strip correctIndex for active student attempt unless admin
+      const isAdmin = req.authUser?.role === 'admin';
+      const questions = rawQuestions.map((q) => ({
+        id: q.id,
+        question: q.question,
+        options: q.options,
+        marks: q.marks,
+        ...(isAdmin ? { correctIndex: q.correctIndex, explanation: q.explanation } : {}),
+      }));
+
+      const attempts = db
+        .prepare('SELECT * FROM test_attempts WHERE test_id = ? AND user_id = ? ORDER BY submitted_at DESC')
+        .all(row.id, req.authUser!.id);
+
+      res.json({
+        test: {
+          id: row.id,
+          course_id: row.course_id,
+          title: row.title,
+          subject: row.subject,
+          description: row.description,
+          duration_minutes: row.duration_minutes,
+          total_marks: row.total_marks,
+          scheduled_date: row.scheduled_date,
+          questions,
+        },
+        attempts,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load test.' });
     }
-
-    const rawQuestions = JSON.parse(row.questions_json) as Array<{
-      id: string;
-      question: string;
-      options: string[];
-      correctIndex: number;
-      marks: number;
-      explanation?: string;
-    }>;
-
-    // Strip correctIndex for active student attempt unless admin
-    const isAdmin = req.authUser?.role === 'admin';
-    const questions = rawQuestions.map((q) => ({
-      id: q.id,
-      question: q.question,
-      options: q.options,
-      marks: q.marks,
-      ...(isAdmin ? { correctIndex: q.correctIndex, explanation: q.explanation } : {}),
-    }));
-
-    const attempts = db
-      .prepare('SELECT * FROM test_attempts WHERE test_id = ? AND user_id = ? ORDER BY submitted_at DESC')
-      .all(row.id, req.authUser!.id);
-
-    res.json({
-      test: {
-        id: row.id,
-        title: row.title,
-        subject: row.subject,
-        description: row.description,
-        duration_minutes: row.duration_minutes,
-        total_marks: row.total_marks,
-        scheduled_date: row.scheduled_date,
-        questions,
-      },
-      attempts,
-    });
   });
 
   app.post('/api/tests/:id/submit', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -1124,13 +1478,17 @@ async function startServer() {
         .get(req.authUser!.id, certTitle);
       if (!existingCert) {
         const certId = generateId('cert');
-        const certCode = `ABH-CERT-${Date.now().toString().slice(-6)}`;
+        const certCode = `PRM-CERT-${Date.now().toString().slice(-6)}`;
         db.prepare(`
           INSERT INTO certificates (id, user_id, course_id, title, certificate_code, issued_at)
           VALUES (?, ?, ?, ?, ?, ?)
         `).run(certId, req.authUser!.id, row.course_id, certTitle, certCode, nowIso);
         newCertificate = { id: certId, title: certTitle, certificate_code: certCode, issued_at: nowIso };
       }
+    }
+
+    if (req.authUser!.role === 'student') {
+      syncSingleStudentToSupabase(req.authUser!.id).catch(() => {});
     }
 
     res.json({
@@ -1228,84 +1586,88 @@ async function startServer() {
 
   // ==================== PROGRESS & DOWNLOADS ====================
   app.get('/api/progress', requireAuth, async (req: AuthenticatedRequest, res) => {
-    await syncBatchContentToSqlite();
-    const userId = req.authUser!.id;
-    const totalLecturesRow = db
-      .prepare("SELECT COUNT(*) as cnt FROM study_materials WHERE category = 'lectures'")
-      .get() as { cnt: number };
-    const totalDppsRow = db
-      .prepare("SELECT COUNT(*) as cnt FROM study_materials WHERE category = 'dpps'")
-      .get() as { cnt: number };
-    const totalTestsRow = db.prepare('SELECT COUNT(*) as cnt FROM tests WHERE is_published = 1').get() as {
-      cnt: number;
-    };
+    try {
+      await syncBatchContentToSqlite();
+      const userId = req.authUser!.id;
+      const totalLecturesRow = db
+        .prepare("SELECT COUNT(*) as cnt FROM study_materials WHERE category = 'lectures'")
+        .get() as { cnt: number };
+      const totalDppsRow = db
+        .prepare("SELECT COUNT(*) as cnt FROM study_materials WHERE category = 'dpps'")
+        .get() as { cnt: number };
+      const totalTestsRow = db.prepare('SELECT COUNT(*) as cnt FROM tests WHERE is_published = 1').get() as {
+        cnt: number;
+      };
 
-    const completedLecturesRow = db
-      .prepare(
-        `SELECT COUNT(*) as cnt FROM student_progress sp
-         JOIN study_materials m ON m.id = sp.material_id
-         WHERE sp.user_id = ? AND m.category = 'lectures' AND sp.completed = 1`
-      )
-      .get(userId) as { cnt: number };
+      const completedLecturesRow = db
+        .prepare(
+          `SELECT COUNT(*) as cnt FROM student_progress sp
+           JOIN study_materials m ON m.id = sp.material_id
+           WHERE sp.user_id = ? AND m.category = 'lectures' AND sp.completed = 1`
+        )
+        .get(userId) as { cnt: number };
 
-    const completedDppsRow = db
-      .prepare(
-        `SELECT COUNT(*) as cnt FROM student_progress sp
-         JOIN study_materials m ON m.id = sp.material_id
-         WHERE sp.user_id = ? AND m.category = 'dpps' AND sp.dpp_completed = 1`
-      )
-      .get(userId) as { cnt: number };
+      const completedDppsRow = db
+        .prepare(
+          `SELECT COUNT(*) as cnt FROM student_progress sp
+           JOIN study_materials m ON m.id = sp.material_id
+           WHERE sp.user_id = ? AND m.category = 'dpps' AND sp.dpp_completed = 1`
+        )
+        .get(userId) as { cnt: number };
 
-    const attempts = db
-      .prepare(
-        `SELECT ta.*, t.title as test_title, t.subject
-         FROM test_attempts ta
-         JOIN tests t ON t.id = ta.test_id
-         WHERE ta.user_id = ?
-         ORDER BY ta.submitted_at DESC`
-      )
-      .all(userId) as Array<{
-      id: string;
-      test_id: string;
-      test_title: string;
-      subject: string;
-      score: number;
-      total_marks: number;
-      submitted_at: string;
-    }>;
+      const attempts = db
+        .prepare(
+          `SELECT ta.*, t.title as test_title, t.subject
+           FROM test_attempts ta
+           JOIN tests t ON t.id = ta.test_id
+           WHERE ta.user_id = ?
+           ORDER BY ta.submitted_at DESC`
+        )
+        .all(userId) as Array<{
+        id: string;
+        test_id: string;
+        test_title: string;
+        subject: string;
+        score: number;
+        total_marks: number;
+        submitted_at: string;
+      }>;
 
-    const continueLearning = db
-      .prepare(
-        `SELECT m.*, sp.watched_seconds, sp.duration_seconds as tracked_duration, sp.completed, sp.last_accessed_at
-         FROM student_progress sp
-         JOIN study_materials m ON m.id = sp.material_id
-         WHERE sp.user_id = ? AND m.category = 'lectures'
-         ORDER BY sp.last_accessed_at DESC
-         LIMIT 4`
-      )
-      .all(userId);
+      const continueLearning = db
+        .prepare(
+          `SELECT m.*, sp.watched_seconds, sp.duration_seconds as tracked_duration, sp.completed, sp.last_accessed_at
+           FROM student_progress sp
+           JOIN study_materials m ON m.id = sp.material_id
+           WHERE sp.user_id = ? AND m.category = 'lectures'
+           ORDER BY sp.last_accessed_at DESC
+           LIMIT 4`
+        )
+        .all(userId);
 
-    const avgScorePercent =
-      attempts.length > 0
-        ? Math.round(
-            attempts.reduce((acc, a) => acc + (a.total_marks > 0 ? (a.score / a.total_marks) * 100 : 0), 0) /
-              attempts.length
-          )
-        : 0;
+      const avgScorePercent =
+        attempts.length > 0
+          ? Math.round(
+              attempts.reduce((acc, a) => acc + (a.total_marks > 0 ? (a.score / a.total_marks) * 100 : 0), 0) /
+                attempts.length
+            )
+          : 0;
 
-    res.json({
-      summary: {
-        totalLectures: totalLecturesRow.cnt,
-        completedLectures: completedLecturesRow.cnt,
-        totalDpps: totalDppsRow.cnt,
-        completedDpps: completedDppsRow.cnt,
-        totalTests: totalTestsRow.cnt,
-        attemptedTests: new Set(attempts.map((a) => a.test_id)).size,
-        avgScorePercent,
-      },
-      recentAttempts: attempts.slice(0, 5),
-      continueLearning,
-    });
+      res.json({
+        summary: {
+          totalLectures: totalLecturesRow.cnt,
+          completedLectures: completedLecturesRow.cnt,
+          totalDpps: totalDppsRow.cnt,
+          completedDpps: completedDppsRow.cnt,
+          totalTests: totalTestsRow.cnt,
+          attemptedTests: new Set(attempts.map((a) => a.test_id)).size,
+          avgScorePercent,
+        },
+        recentAttempts: attempts.slice(0, 5),
+        continueLearning,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load learning progress.' });
+    }
   });
 
   app.post('/api/progress/lecture', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -1339,6 +1701,10 @@ async function startServer() {
       `).run(generateId('prog'), req.authUser!.id, materialId, watchedSeconds, durationSeconds, completed ? 1 : 0, nowIso);
     }
 
+    if (req.authUser!.role === 'student') {
+      syncSingleStudentToSupabase(req.authUser!.id).catch(() => {});
+    }
+
     res.json({ success: true });
   });
 
@@ -1368,6 +1734,10 @@ async function startServer() {
         INSERT INTO student_progress (id, user_id, material_id, watched_seconds, duration_seconds, completed, dpp_completed, last_accessed_at)
         VALUES (?, ?, ?, 0, 0, 0, ?, ?)
       `).run(generateId('prog'), req.authUser!.id, materialId, completed ? 1 : 0, nowIso);
+    }
+
+    if (req.authUser!.role === 'student') {
+      syncSingleStudentToSupabase(req.authUser!.id).catch(() => {});
     }
 
     res.json({ success: true, dppCompleted: completed });
@@ -1427,7 +1797,7 @@ async function startServer() {
             CASE WHEN nr.notification_id IS NOT NULL THEN 1 ELSE 0 END as is_read
            FROM notifications n
            LEFT JOIN notification_reads nr ON nr.notification_id = n.id AND nr.user_id = ?
-           WHERE n.user_id IS NULL OR n.user_id = ?
+           WHERE (n.user_id IS NULL OR n.user_id = ?) AND n.type != 'student_activity_sync'
            ORDER BY n.created_at DESC
            LIMIT 50`
         )
@@ -1498,7 +1868,7 @@ async function startServer() {
   });
 
   app.post('/api/admin/claim', (req, res) => {
-    const fullName = String(req.body?.fullName || 'ABHAY Admin').trim();
+    const fullName = String(req.body?.fullName || 'Prime Study Admin').trim();
     const mobile = normalizeMobile(req.body?.mobile);
     const password = String(req.body?.password || '');
     const passcode = String(req.body?.passcode || '');
@@ -1542,7 +1912,7 @@ async function startServer() {
       adminId = generateId('adm');
       db.prepare(`
         INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, created_at, updated_at)
-        VALUES (?, ?, ?, ?, '', ?, 'admin', '', '10th', 'ABHAY BATCH', 1, ?, ?)
+        VALUES (?, ?, ?, ?, '', ?, 'admin', '', '10th', 'Prime Study', 1, ?, ?)
       `).run(adminId, nextStudentCode(), fullName, mobile, passwordHash, nowIso, nowIso);
     }
 
@@ -1567,8 +1937,6 @@ async function startServer() {
             res.status(401).json({ error: 'Invalid Server Admin Passcode.' });
             return;
           }
-        } else if (passcode === 'abhay_admin_passcode' || passcode === 'admin' || passcode === 'admin123') {
-          // Allow default preview passcode
         } else {
           try {
             await verifyBatchAdminPasscode(passcode);
@@ -1587,10 +1955,38 @@ async function startServer() {
           const adminId = generateId('adm');
           db.prepare(`
             INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, created_at, updated_at)
-            VALUES (?, ?, 'ABHAY Administrator', '9999999999', '', ?, 'admin', '', '10th', 'ABHAY BATCH', 1, ?, ?)
+            VALUES (?, ?, 'Prime Study Administrator', '9999999999', '', ?, 'admin', '', '10th', 'Prime Study', 1, ?, ?)
           `).run(adminId, nextStudentCode(), hashPassword(passcode), nowIso, nowIso);
           adminUser = db.prepare('SELECT * FROM users WHERE id = ?').get(adminId) as AuthenticatedRequest['authUser'];
+        } else {
+          db.prepare("UPDATE users SET full_name = 'Prime Study Administrator', batch_name = 'Prime Study' WHERE id = ?").run(
+            adminUser.id
+          );
+          adminUser = db.prepare('SELECT * FROM users WHERE id = ?').get(adminUser.id) as AuthenticatedRequest['authUser'];
         }
+
+        // Normalize legacy cloud course branding and pull/push student activity in background
+        (async () => {
+          try {
+            const cloud = await pullBatchContent(true);
+            for (const c of cloud.courses) {
+              const nextTitle = normalizeBrandText(c.title || '');
+              const nextDesc = normalizeBrandText(c.description || '');
+              if (nextTitle !== c.title || nextDesc !== c.description) {
+                await upsertBatchEntity(passcode, 'course', {
+                  ...c,
+                  title: nextTitle,
+                  description: nextDesc,
+                  updated_at: new Date().toISOString(),
+                });
+              }
+            }
+            await syncAllStudentsWithSupabase(true);
+          } catch {
+            // Non-blocking background normalization
+          }
+        })();
+
         const token = signSessionToken({ userId: adminUser!.id, role: 'admin' });
         setSessionCookie(res, token);
         res.json({ user: sanitizeUser(adminUser), token });
@@ -1621,7 +2017,7 @@ async function startServer() {
 
   app.get('/api/admin/overview', requireAdmin, async (_req, res) => {
     try {
-      await syncBatchContentToSqlite(true);
+      await syncAllStudentsWithSupabase(false);
       const students = (db.prepare("SELECT COUNT(*) as cnt FROM users WHERE role = 'student'").get() as { cnt: number }).cnt;
       const materials = (db.prepare('SELECT COUNT(*) as cnt FROM study_materials').get() as { cnt: number }).cnt;
       const tests = (db.prepare('SELECT COUNT(*) as cnt FROM tests').get() as { cnt: number }).cnt;
@@ -1633,12 +2029,26 @@ async function startServer() {
     }
   });
 
-  app.get('/api/admin/students', requireAdmin, (req, res) => {
-    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  function queryAdminStudentsList(q: string, cloudSynced: boolean) {
     let sql = `
       SELECT u.id, u.student_code, u.full_name, u.mobile, u.email, u.class_name, u.batch_name, u.is_active, u.created_at,
-        (SELECT COUNT(*) FROM student_progress sp WHERE sp.user_id = u.id AND sp.completed = 1) as completed_lectures,
-        (SELECT COUNT(*) FROM test_attempts ta WHERE ta.user_id = u.id) as test_attempts_count
+        (SELECT COUNT(*) FROM student_progress sp
+          JOIN study_materials m ON m.id = sp.material_id
+          WHERE sp.user_id = u.id AND m.category = 'lectures' AND (sp.watched_seconds > 0 OR sp.completed = 1)) as watched_lectures_count,
+        (SELECT COUNT(*) FROM student_progress sp
+          JOIN study_materials m ON m.id = sp.material_id
+          WHERE sp.user_id = u.id AND m.category = 'lectures' AND sp.completed = 1) as completed_lectures,
+        (SELECT COUNT(*) FROM student_progress sp
+          JOIN study_materials m ON m.id = sp.material_id
+          WHERE sp.user_id = u.id AND m.category = 'dpps' AND sp.dpp_completed = 1) as completed_dpps_count,
+        (SELECT COUNT(*) FROM test_attempts ta WHERE ta.user_id = u.id) as test_attempts_count,
+        COALESCE((SELECT ROUND(AVG(CASE WHEN ta.total_marks > 0 THEN (ta.score * 100.0 / ta.total_marks) ELSE 0 END))
+          FROM test_attempts ta WHERE ta.user_id = u.id), 0) as avg_test_score_percent,
+        (SELECT MAX(ts) FROM (
+          SELECT MAX(sp.last_accessed_at) as ts FROM student_progress sp WHERE sp.user_id = u.id
+          UNION ALL
+          SELECT MAX(ta.submitted_at) as ts FROM test_attempts ta WHERE ta.user_id = u.id
+        )) as last_activity_at
       FROM users u
       WHERE u.role = 'student'
     `;
@@ -1649,11 +2059,80 @@ async function startServer() {
       params.push(like, like, like);
     }
     sql += ' ORDER BY u.created_at DESC';
-    const students = db.prepare(sql).all(...params);
-    res.json({ students });
+    const rows = db.prepare(sql).all(...params) as Array<Record<string, unknown> & { id: string }>;
+    return rows.map((row) => ({
+      ...row,
+      batch_name: normalizeBrandText(row.batch_name || 'Prime Study'),
+      cloud_synced: cloudSynced,
+    }));
+  }
+
+  app.get('/api/admin/students', requireAdmin, async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const syncInfo = await syncAllStudentsWithSupabase(true);
+    const students = queryAdminStudentsList(q, syncInfo.cloudSynced);
+    res.json({
+      students,
+      cloudSynced: syncInfo.cloudSynced,
+      cloudSyncError: syncInfo.cloudSyncError || null,
+    });
   });
 
-  app.patch('/api/admin/students/:id', requireAdmin, (req, res) => {
+  app.post('/api/admin/students/sync', requireAdmin, async (_req, res) => {
+    const passcode = getServerCloudAdminPasscode();
+    if (!passcode) {
+      res.status(401).json({
+        error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+      });
+      return;
+    }
+    const syncInfo = await syncAllStudentsWithSupabase(true);
+    if (syncInfo.cloudSyncError) {
+      res.status(502).json({ error: syncInfo.cloudSyncError });
+      return;
+    }
+    const students = queryAdminStudentsList('', true);
+    res.json({
+      success: true,
+      pushedCount: syncInfo.pushedCount,
+      pulledCount: syncInfo.pulledCount,
+      students,
+    });
+  });
+
+  app.get('/api/admin/students/:id/activity', requireAdmin, async (req, res) => {
+    const syncInfo = await syncAllStudentsWithSupabase(true);
+    const snapshot = buildStudentActivitySnapshot(req.params.id);
+    if (!snapshot) {
+      res.status(404).json({ error: 'Student not found.' });
+      return;
+    }
+    const summaryRow = queryAdminStudentsList('', syncInfo.cloudSynced).find((s) => s.id === req.params.id);
+    res.json({
+      student: summaryRow || {
+        ...snapshot.student,
+        watched_lectures_count: snapshot.watchedLectures.length,
+        completed_lectures: snapshot.watchedLectures.filter((l) => l.completed).length,
+        completed_dpps_count: snapshot.completedDpps.length,
+        test_attempts_count: snapshot.testAttempts.length,
+        avg_test_score_percent:
+          snapshot.testAttempts.length > 0
+            ? Math.round(
+                snapshot.testAttempts.reduce((acc, a) => acc + a.percentage, 0) / snapshot.testAttempts.length
+              )
+            : 0,
+        last_activity_at: snapshot.syncedAt,
+        cloud_synced: syncInfo.cloudSynced,
+      },
+      watchedLectures: snapshot.watchedLectures,
+      testAttempts: snapshot.testAttempts,
+      completedDpps: snapshot.completedDpps,
+      cloudSynced: syncInfo.cloudSynced,
+      syncNote: syncInfo.cloudSyncError || (syncInfo.cloudSynced ? 'Synced with Supabase cloud' : 'Local SQLite view'),
+    });
+  });
+
+  app.patch('/api/admin/students/:id', requireAdmin, async (req, res) => {
     const target = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'student'").get(req.params.id) as
       | AuthenticatedRequest['authUser']
       | undefined;
@@ -1671,6 +2150,11 @@ async function startServer() {
       new Date().toISOString(),
       target.id
     );
+    try {
+      await syncSingleStudentToSupabase(target.id);
+    } catch {
+      // ignore non-blocking cloud sync warning on status toggle
+    }
     res.json({ success: true });
   });
 
@@ -1709,7 +2193,7 @@ async function startServer() {
       }
 
       const nowIso = new Date().toISOString();
-      await safeUpsertBatchEntity(cloudPasscode, 'course', {
+      await upsertBatchEntity(cloudPasscode, 'course', {
         id,
         title,
         class_name: className,
@@ -1776,7 +2260,7 @@ async function startServer() {
       }
 
       const nowIso = new Date().toISOString();
-      await safeUpsertBatchEntity(cloudPasscode, 'course', {
+      await upsertBatchEntity(cloudPasscode, 'course', {
         id: course.id,
         title,
         class_name: className,
@@ -1809,7 +2293,7 @@ async function startServer() {
         });
         return;
       }
-      await safeDeleteBatchEntity(cloudPasscode, 'course', req.params.id);
+      await deleteBatchEntity(cloudPasscode, 'course', req.params.id);
       db.prepare('DELETE FROM courses WHERE id = ?').run(req.params.id);
       invalidateBatchPullCache();
       res.json({ success: true });
@@ -1853,11 +2337,24 @@ async function startServer() {
           courseId = firstC.id;
         } else {
           courseId = generateId('crs');
-          const nowIso = new Date().toISOString();
+          const courseIso = new Date().toISOString();
+          await upsertBatchEntity(cloudPasscode, 'course', {
+            id: courseId,
+            title: 'Prime Study Class 10th',
+            class_name: '10th',
+            academic_session: '2026-27',
+            description: 'Default Class 10th Course',
+            banner_url: '',
+            logo_url: '',
+            price_label: 'Included',
+            is_active: 1,
+            created_at: courseIso,
+            updated_at: courseIso,
+          });
           db.prepare(`
             INSERT INTO courses (id, title, class_name, academic_session, description, banner_url, logo_url, price_label, is_active, created_at, updated_at)
-            VALUES (?, 'ABHAY BATCH Class 10th', '10th', '2026-27', 'Default Class 10th Course', '', '', 'Included', 1, ?, ?)
-          `).run(courseId, nowIso, nowIso);
+            VALUES (?, 'Prime Study Class 10th', '10th', '2026-27', 'Default Class 10th Course', '', '', 'Included', 1, ?, ?)
+          `).run(courseId, courseIso, courseIso);
         }
       }
       const title = String(req.body?.title || '').trim().slice(0, 160);
@@ -1896,38 +2393,22 @@ async function startServer() {
       const uploadedThumbBase64 =
         typeof req.body?.uploadedThumbnailBase64 === 'string' ? req.body.uploadedThumbnailBase64 : '';
       if (uploadedThumbBase64.startsWith('data:image/')) {
-        try {
-          const uploadedThumb = await uploadBatchFile(cloudPasscode, uploadedThumbBase64, `${id}_thumb`);
-          thumbnailUrl = uploadedThumb.publicUrl;
-        } catch (thumbErr) {
-          console.warn('[AdminMaterials] Thumbnail cloud upload skipped:', thumbErr);
-        }
+        const uploadedThumb = await uploadBatchFile(cloudPasscode, uploadedThumbBase64, `${id}_thumb`);
+        thumbnailUrl = uploadedThumb.publicUrl;
       }
 
       const uploadedBase64 = typeof req.body?.uploadedFileBase64 === 'string' ? req.body.uploadedFileBase64 : '';
       if (uploadedBase64.startsWith('data:application/pdf')) {
-        try {
-          const uploadedPdf = await uploadBatchFile(cloudPasscode, uploadedBase64, id);
-          fileUrl = uploadedPdf.publicUrl;
-          if (!fileSizeLabel) {
-            fileSizeLabel = `${Math.max(0.1, Number((uploadedPdf.sizeBytes / (1024 * 1024)).toFixed(1)))} MB PDF`;
-          }
-        } catch (pdfErr) {
-          console.warn('[AdminMaterials] PDF cloud upload skipped:', pdfErr);
-          if (!fileUrl) fileUrl = `/api/files/pdf/${id}`;
-          if (!fileSizeLabel) fileSizeLabel = 'PDF';
+        const uploadedPdf = await uploadBatchFile(cloudPasscode, uploadedBase64, id);
+        fileUrl = uploadedPdf.publicUrl;
+        if (!fileSizeLabel) {
+          fileSizeLabel = `${Math.max(0.1, Number((uploadedPdf.sizeBytes / (1024 * 1024)).toFixed(1)))} MB PDF`;
         }
       } else if (uploadedBase64.startsWith('data:video/')) {
-        try {
-          const uploadedVid = await uploadBatchFile(cloudPasscode, uploadedBase64, id);
-          videoUrl = uploadedVid.publicUrl;
-          if (!fileSizeLabel) {
-            fileSizeLabel = `${Math.max(0.1, Number((uploadedVid.sizeBytes / (1024 * 1024)).toFixed(1)))} MB Video`;
-          }
-        } catch (vidErr) {
-          console.warn('[AdminMaterials] Video cloud upload skipped:', vidErr);
-          if (!videoUrl) videoUrl = `internal-lesson://${id}`;
-          if (!fileSizeLabel) fileSizeLabel = 'Lecture';
+        const uploadedVid = await uploadBatchFile(cloudPasscode, uploadedBase64, id);
+        videoUrl = uploadedVid.publicUrl;
+        if (!fileSizeLabel) {
+          fileSizeLabel = `${Math.max(0.1, Number((uploadedVid.sizeBytes / (1024 * 1024)).toFixed(1)))} MB Video`;
         }
       }
 
@@ -1958,7 +2439,7 @@ async function startServer() {
       const nowIso = new Date().toISOString();
       const storedDuration = category === 'lectures' ? durationSeconds : 0;
 
-      await safeUpsertBatchEntity(cloudPasscode, 'material', {
+      await upsertBatchEntity(cloudPasscode, 'material', {
         id,
         course_id: courseId,
         category,
@@ -2003,7 +2484,7 @@ async function startServer() {
         const ntfTitle = category === 'lectures' ? `New Lecture: ${title}` : `New DPP: ${title}`;
         const ntfMsg = `${subject}${teacherName ? ` — ${teacherName}` : ''}`;
 
-        await safeUpsertBatchEntity(cloudPasscode, 'notification', {
+        await upsertBatchEntity(cloudPasscode, 'notification', {
           id: ntfId,
           user_id: null,
           type: ntfType,
@@ -2044,6 +2525,162 @@ async function startServer() {
     }
   });
 
+  app.put('/api/admin/materials/:id', requireAdmin, async (req, res) => {
+    try {
+      const cloudPasscode = getServerCloudAdminPasscode();
+      if (!cloudPasscode) {
+        res.status(401).json({
+          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+        });
+        return;
+      }
+
+      const existing = db.prepare('SELECT * FROM study_materials WHERE id = ?').get(req.params.id) as
+        | {
+            id: string;
+            course_id: string;
+            category: string;
+            subject: string;
+            title: string;
+            description: string;
+            teacher_name: string;
+            file_url: string;
+            video_url: string;
+            thumbnail_url: string;
+            duration_seconds: number;
+            file_size_label: string;
+            chapter_number: number;
+            content_body: string;
+            created_at: string;
+          }
+        | undefined;
+      if (!existing) {
+        res.status(404).json({ error: 'Study material not found.' });
+        return;
+      }
+
+      const category = String(req.body?.category || existing.category).trim();
+      const courseId = req.body?.courseId !== undefined ? String(req.body.courseId).trim().slice(0, 80) : existing.course_id;
+      const title = String(req.body?.title ?? existing.title).trim().slice(0, 160);
+      const subject = String(req.body?.subject ?? existing.subject).trim().slice(0, 60);
+      const description = String(req.body?.description ?? existing.description).trim().slice(0, 1000);
+      const teacherName = String(req.body?.teacherName ?? existing.teacher_name).trim().slice(0, 80);
+      const contentBody = String(req.body?.contentBody ?? existing.content_body).trim().slice(0, 10000);
+      const chapterNumber = Math.max(1, Math.min(30, Number(req.body?.chapterNumber ?? existing.chapter_number ?? 1)));
+      const durationSeconds = Math.max(
+        0,
+        Math.min(36000, Number(req.body?.durationSeconds ?? existing.duration_seconds ?? 0))
+      );
+
+      if (title.length < 3 || subject.length < 2) {
+        res.status(400).json({ error: 'Title and subject are required.' });
+        return;
+      }
+
+      const normalizeProvidedUrl = (raw: string): string => {
+        const trimmed = raw.trim();
+        if (!trimmed) return '';
+        if (
+          trimmed.startsWith('/') ||
+          trimmed.startsWith('http://') ||
+          trimmed.startsWith('https://') ||
+          trimmed.startsWith('internal-lesson://')
+        ) {
+          return trimmed;
+        }
+        return `https://${trimmed}`;
+      };
+
+      let fileUrl =
+        req.body?.fileUrl !== undefined ? normalizeProvidedUrl(String(req.body.fileUrl)) : existing.file_url;
+      let videoUrl =
+        req.body?.videoUrl !== undefined ? normalizeProvidedUrl(String(req.body.videoUrl)) : existing.video_url;
+      let thumbnailUrl =
+        req.body?.thumbnailUrl !== undefined
+          ? normalizeProvidedUrl(String(req.body.thumbnailUrl))
+          : existing.thumbnail_url;
+      let fileSizeLabel = String(req.body?.fileSizeLabel ?? existing.file_size_label).trim();
+
+      const uploadedThumbBase64 =
+        typeof req.body?.uploadedThumbnailBase64 === 'string' ? req.body.uploadedThumbnailBase64 : '';
+      if (uploadedThumbBase64.startsWith('data:image/')) {
+        const uploadedThumb = await uploadBatchFile(cloudPasscode, uploadedThumbBase64, `${existing.id}_thumb`);
+        thumbnailUrl = uploadedThumb.publicUrl;
+      }
+
+      const uploadedBase64 = typeof req.body?.uploadedFileBase64 === 'string' ? req.body.uploadedFileBase64 : '';
+      if (uploadedBase64.startsWith('data:application/pdf')) {
+        const uploadedPdf = await uploadBatchFile(cloudPasscode, uploadedBase64, existing.id);
+        fileUrl = uploadedPdf.publicUrl;
+        fileSizeLabel = `${Math.max(0.1, Number((uploadedPdf.sizeBytes / (1024 * 1024)).toFixed(1)))} MB PDF`;
+      } else if (uploadedBase64.startsWith('data:video/')) {
+        const uploadedVid = await uploadBatchFile(cloudPasscode, uploadedBase64, existing.id);
+        videoUrl = uploadedVid.publicUrl;
+        fileSizeLabel = `${Math.max(0.1, Number((uploadedVid.sizeBytes / (1024 * 1024)).toFixed(1)))} MB Video`;
+      }
+
+      if (fileUrl && !isValidHttpOrLocalUrl(fileUrl)) {
+        res.status(400).json({ error: 'Invalid file URL.' });
+        return;
+      }
+      if (videoUrl && !videoUrl.startsWith('internal-lesson://') && !isValidHttpOrLocalUrl(videoUrl)) {
+        res.status(400).json({ error: 'Invalid video URL.' });
+        return;
+      }
+      if (thumbnailUrl && !isValidHttpOrLocalUrl(thumbnailUrl)) {
+        res.status(400).json({ error: 'Invalid thumbnail URL.' });
+        return;
+      }
+
+      const storedDuration = category === 'lectures' ? durationSeconds : 0;
+      const updated = {
+        id: existing.id,
+        course_id: courseId,
+        category,
+        subject,
+        title,
+        description,
+        teacher_name: teacherName,
+        file_url: fileUrl,
+        video_url: videoUrl,
+        thumbnail_url: thumbnailUrl,
+        duration_seconds: storedDuration,
+        file_size_label: fileSizeLabel,
+        chapter_number: chapterNumber,
+        content_body: contentBody,
+        created_at: existing.created_at,
+      };
+
+      await upsertBatchEntity(cloudPasscode, 'material', updated);
+
+      db.prepare(`
+        UPDATE study_materials
+        SET course_id = ?, category = ?, subject = ?, title = ?, description = ?, teacher_name = ?, file_url = ?, video_url = ?, thumbnail_url = ?, duration_seconds = ?, file_size_label = ?, chapter_number = ?, content_body = ?
+        WHERE id = ?
+      `).run(
+        courseId,
+        category,
+        subject,
+        title,
+        description,
+        teacherName,
+        fileUrl,
+        videoUrl,
+        thumbnailUrl,
+        storedDuration,
+        fileSizeLabel,
+        chapterNumber,
+        contentBody,
+        existing.id
+      );
+
+      invalidateBatchPullCache();
+      res.json({ success: true, material: updated });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update material.' });
+    }
+  });
+
   app.delete('/api/admin/materials/:id', requireAdmin, async (req, res) => {
     try {
       const cloudPasscode = getServerCloudAdminPasscode();
@@ -2053,7 +2690,7 @@ async function startServer() {
         });
         return;
       }
-      await safeDeleteBatchEntity(cloudPasscode, 'material', req.params.id);
+      await deleteBatchEntity(cloudPasscode, 'material', req.params.id);
       db.prepare('DELETE FROM study_materials WHERE id = ?').run(req.params.id);
       invalidateBatchPullCache();
       res.json({ success: true });
@@ -2099,7 +2736,7 @@ async function startServer() {
       const nowIso = new Date().toISOString();
       const questionsJson = JSON.stringify(sanitizedQuestions);
 
-      await safeUpsertBatchEntity(cloudPasscode, 'test', {
+      await upsertBatchEntity(cloudPasscode, 'test', {
         id,
         course_id: courseId,
         title,
@@ -2117,7 +2754,7 @@ async function startServer() {
       const ntfTitle = `New Test Published: ${title}`;
       const ntfMsg = `${subject} (${totalMarks} Marks · ${durationMinutes} mins) is now available in Tests.`;
 
-      await safeUpsertBatchEntity(cloudPasscode, 'notification', {
+      await upsertBatchEntity(cloudPasscode, 'notification', {
         id: ntfId,
         user_id: null,
         type: 'new_test',
@@ -2145,6 +2782,90 @@ async function startServer() {
     }
   });
 
+  app.put('/api/admin/tests/:id', requireAdmin, async (req, res) => {
+    try {
+      const cloudPasscode = getServerCloudAdminPasscode();
+      if (!cloudPasscode) {
+        res.status(401).json({
+          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+        });
+        return;
+      }
+
+      const existing = db.prepare('SELECT * FROM tests WHERE id = ?').get(req.params.id) as
+        | {
+            id: string;
+            course_id: string;
+            title: string;
+            subject: string;
+            description: string;
+            duration_minutes: number;
+            total_marks: number;
+            scheduled_date: string;
+            questions_json: string;
+            is_published: number;
+            created_at: string;
+          }
+        | undefined;
+      if (!existing) {
+        res.status(404).json({ error: 'Test not found.' });
+        return;
+      }
+
+      const courseId = req.body?.courseId !== undefined ? String(req.body.courseId).trim().slice(0, 80) : existing.course_id;
+      const title = String(req.body?.title ?? existing.title).trim().slice(0, 140);
+      const subject = String(req.body?.subject ?? existing.subject).trim().slice(0, 60);
+      const description = String(req.body?.description ?? existing.description).trim().slice(0, 500);
+      const durationMinutes = Math.max(5, Math.min(180, Number(req.body?.durationMinutes ?? existing.duration_minutes)));
+      const scheduledDate = String(req.body?.scheduledDate ?? existing.scheduled_date);
+      const rawQuestions = Array.isArray(req.body?.questions)
+        ? req.body.questions
+        : JSON.parse(existing.questions_json);
+
+      if (title.length < 3 || subject.length < 2 || rawQuestions.length === 0) {
+        res.status(400).json({ error: 'Test title, subject, and at least one question are required.' });
+        return;
+      }
+
+      const sanitizedQuestions = rawQuestions.map((q: Record<string, unknown>, idx: number) => ({
+        id: typeof q.id === 'string' && q.id ? q.id : `q_${idx + 1}_${crypto.randomBytes(2).toString('hex')}`,
+        question: String(q.question || '').trim(),
+        options: Array.isArray(q.options) ? q.options.map((o) => String(o).trim()).slice(0, 4) : ['A', 'B', 'C', 'D'],
+        correctIndex: Math.max(0, Math.min(3, Number(q.correctIndex || 0))),
+        marks: Math.max(1, Math.min(20, Number(q.marks || 4))),
+        explanation: String(q.explanation || '').trim(),
+      }));
+
+      const totalMarks = sanitizedQuestions.reduce((acc: number, q: { marks: number }) => acc + q.marks, 0);
+      const questionsJson = JSON.stringify(sanitizedQuestions);
+
+      await upsertBatchEntity(cloudPasscode, 'test', {
+        id: existing.id,
+        course_id: courseId,
+        title,
+        subject,
+        description,
+        duration_minutes: durationMinutes,
+        total_marks: totalMarks,
+        scheduled_date: scheduledDate,
+        questions_json: questionsJson,
+        is_published: 1,
+        created_at: existing.created_at,
+      });
+
+      db.prepare(`
+        UPDATE tests
+        SET course_id = ?, title = ?, subject = ?, description = ?, duration_minutes = ?, total_marks = ?, scheduled_date = ?, questions_json = ?
+        WHERE id = ?
+      `).run(courseId, title, subject, description, durationMinutes, totalMarks, scheduledDate, questionsJson, existing.id);
+
+      invalidateBatchPullCache();
+      res.json({ success: true, id: existing.id });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update test.' });
+    }
+  });
+
   app.delete('/api/admin/tests/:id', requireAdmin, async (req, res) => {
     try {
       const cloudPasscode = getServerCloudAdminPasscode();
@@ -2154,7 +2875,7 @@ async function startServer() {
         });
         return;
       }
-      await safeDeleteBatchEntity(cloudPasscode, 'test', req.params.id);
+      await deleteBatchEntity(cloudPasscode, 'test', req.params.id);
       db.prepare('DELETE FROM tests WHERE id = ?').run(req.params.id);
       invalidateBatchPullCache();
       res.json({ success: true });
@@ -2230,7 +2951,7 @@ async function startServer() {
       const endIso = new Date(scheduledEnd).toISOString();
       const validOverride = ['auto', 'live', 'upcoming', 'completed'].includes(statusOverride) ? statusOverride : 'auto';
 
-      await safeUpsertBatchEntity(cloudPasscode, 'live_class', {
+      await upsertBatchEntity(cloudPasscode, 'live_class', {
         id,
         course_id: courseId,
         title,
@@ -2257,7 +2978,7 @@ async function startServer() {
       const ntfTitle = effStatus === 'live' ? `Live Now: ${title}` : `Scheduled Live Class: ${title}`;
       const ntfMsg = `${subject}${teacherName ? ` by ${teacherName}` : ''}. Tap to open Live Classes.`;
 
-      await safeUpsertBatchEntity(cloudPasscode, 'notification', {
+      await upsertBatchEntity(cloudPasscode, 'notification', {
         id: ntfId,
         user_id: null,
         type: ntfType,
@@ -2340,6 +3061,19 @@ async function startServer() {
         return `https://${t}`;
       };
 
+      const nextCourseId =
+        req.body?.courseId !== undefined ? String(req.body.courseId).trim().slice(0, 80) : existing.course_id;
+      const nextTitle =
+        req.body?.title !== undefined ? String(req.body.title).trim().slice(0, 140) : existing.title;
+      const nextSubject =
+        req.body?.subject !== undefined ? String(req.body.subject).trim().slice(0, 60) : existing.subject;
+      const nextTeacher =
+        req.body?.teacherName !== undefined ? String(req.body.teacherName).trim().slice(0, 80) : existing.teacher_name;
+      const nextStart =
+        req.body?.scheduledStart !== undefined ? new Date(String(req.body.scheduledStart)).toISOString() : existing.scheduled_start;
+      const nextEnd =
+        req.body?.scheduledEnd !== undefined ? new Date(String(req.body.scheduledEnd)).toISOString() : existing.scheduled_end;
+
       const statusOverride =
         req.body?.statusOverride !== undefined ? String(req.body.statusOverride) : existing.status_override;
       const recordingUrl =
@@ -2347,6 +3081,10 @@ async function startServer() {
       const meetingUrl =
         req.body?.meetingUrl !== undefined ? normalizeLink(String(req.body.meetingUrl)) : existing.meeting_url;
 
+      if (nextTitle.length < 3 || !nextSubject) {
+        res.status(400).json({ error: 'Title and subject are required.' });
+        return;
+      }
       if (!['auto', 'live', 'upcoming', 'completed'].includes(statusOverride)) {
         res.status(400).json({ error: 'Invalid status override.' });
         return;
@@ -2360,15 +3098,15 @@ async function startServer() {
         return;
       }
 
-      await safeUpsertBatchEntity(cloudPasscode, 'live_class', {
+      await upsertBatchEntity(cloudPasscode, 'live_class', {
         id: existing.id,
-        course_id: existing.course_id,
-        title: existing.title,
-        subject: existing.subject,
-        teacher_name: existing.teacher_name,
+        course_id: nextCourseId,
+        title: nextTitle,
+        subject: nextSubject,
+        teacher_name: nextTeacher,
         thumbnail_url: existing.thumbnail_url,
-        scheduled_start: existing.scheduled_start,
-        scheduled_end: existing.scheduled_end,
+        scheduled_start: nextStart,
+        scheduled_end: nextEnd,
         status_override: statusOverride,
         meeting_url: meetingUrl,
         recording_url: recordingUrl,
@@ -2376,19 +3114,29 @@ async function startServer() {
         created_at: existing.created_at,
       });
 
-      db.prepare('UPDATE live_classes SET status_override = ?, meeting_url = ?, recording_url = ? WHERE id = ?').run(
+      db.prepare(`
+        UPDATE live_classes
+        SET course_id = ?, title = ?, subject = ?, teacher_name = ?, scheduled_start = ?, scheduled_end = ?, status_override = ?, meeting_url = ?, recording_url = ?
+        WHERE id = ?
+      `).run(
+        nextCourseId,
+        nextTitle,
+        nextSubject,
+        nextTeacher,
+        nextStart,
+        nextEnd,
         statusOverride,
         meetingUrl,
         recordingUrl,
         existing.id
       );
 
-      if (statusOverride === 'live') {
+      if (req.body?.statusOverride === 'live') {
         const ntfId = generateId('ntf');
         const nowIso = new Date().toISOString();
-        const ntfTitle = `Live Class Starting Now: ${existing.title}`;
-        const ntfMsg = `${existing.subject} with ${existing.teacher_name} has started! Join now.`;
-        await safeUpsertBatchEntity(cloudPasscode, 'notification', {
+        const ntfTitle = `Live Class Starting Now: ${nextTitle}`;
+        const ntfMsg = `${nextSubject}${nextTeacher ? ` with ${nextTeacher}` : ''} has started! Join now.`;
+        await upsertBatchEntity(cloudPasscode, 'notification', {
           id: ntfId,
           user_id: null,
           type: 'live_starting',
@@ -2420,7 +3168,7 @@ async function startServer() {
         });
         return;
       }
-      await safeDeleteBatchEntity(cloudPasscode, 'live_class', req.params.id);
+      await deleteBatchEntity(cloudPasscode, 'live_class', req.params.id);
       db.prepare('DELETE FROM live_classes WHERE id = ?').run(req.params.id);
       invalidateBatchPullCache();
       res.json({ success: true });
@@ -2452,7 +3200,7 @@ async function startServer() {
       const id = generateId('ntf');
       const nowIso = new Date().toISOString();
 
-      await safeUpsertBatchEntity(cloudPasscode, 'notification', {
+      await upsertBatchEntity(cloudPasscode, 'notification', {
         id,
         user_id: null,
         type,
@@ -2475,6 +3223,24 @@ async function startServer() {
     }
   });
 
+  app.delete('/api/admin/notifications/:id', requireAdmin, async (req, res) => {
+    try {
+      const cloudPasscode = getServerCloudAdminPasscode();
+      if (!cloudPasscode) {
+        res.status(401).json({
+          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+        });
+        return;
+      }
+      await deleteBatchEntity(cloudPasscode, 'notification', req.params.id);
+      db.prepare('DELETE FROM notifications WHERE id = ?').run(req.params.id);
+      invalidateBatchPullCache();
+      res.json({ success: true });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to delete notification.' });
+    }
+  });
+
   // ==================== ANDROID APK BUILDER EXPORT ====================
   app.get('/api/export/android-project.zip', requireAuth, (req, res) => {
     const host = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host || 'localhost:3000';
@@ -2483,7 +3249,7 @@ async function startServer() {
 
     const packageJson = JSON.stringify(
       {
-        name: 'abhay-batch-android',
+        name: 'prime-study-android',
         version: '1.0.0',
         private: true,
         scripts: {
@@ -2504,8 +3270,8 @@ async function startServer() {
 
     const capacitorConfig = JSON.stringify(
       {
-        appId: 'edu.abhaybatch.class10',
-        appName: 'ABHAY BATCH',
+        appId: 'edu.primestudy.class10',
+        appName: 'Prime Study',
         webDir: 'www',
         server: {
           androidScheme: 'https',
@@ -2522,10 +3288,10 @@ async function startServer() {
     const fallbackManifest = JSON.stringify(
       {
         id: '/',
-        name: 'ABHAY BATCH',
-        short_name: 'ABHAY BATCH',
+        name: 'Prime Study',
+        short_name: 'Prime Study',
         description:
-          'ABHAY BATCH – Class 10th online learning platform featuring live classes, recorded lectures, notes, DPPs, PYQs, mock tests, e-books, offline study downloads, and progress tracking.',
+          'Prime Study – Class 10th online learning platform featuring live classes, recorded lectures, notes, DPPs, PYQs, mock tests, e-books, offline study downloads, and progress tracking.',
         start_url: '/',
         scope: '/',
         display: 'standalone',
@@ -2569,19 +3335,19 @@ async function startServer() {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ABHAY BATCH</title>
-  <meta name="description" content="ABHAY BATCH – Class 10th Online Learning Platform" />
+  <title>Prime Study</title>
+  <meta name="description" content="Prime Study – Class 10th Online Learning Platform" />
   <link rel="manifest" href="manifest.webmanifest" />
 </head>
 <body style="margin:0;background:#0A192F;color:#fff;font-family:sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;">
   <div style="text-align:center;padding:24px;">
-    <h1 style="color:#FBBF24;margin-bottom:8px;">ABHAY BATCH</h1>
+    <h1 style="color:#FBBF24;margin-bottom:8px;">Prime Study</h1>
     <p style="color:#cbd5e1;font-size:14px;">Loading Class 10th Learning Portal...</p>
   </div>
 </body>
 </html>`;
 
-    const workflowYaml = `name: Build ABHAY BATCH Android APK
+    const workflowYaml = `name: Build Prime Study Android APK
 on:
   workflow_dispatch:
   push:
@@ -2627,26 +3393,26 @@ jobs:
           TAG="debug-apk-build-\${GITHUB_RUN_NUMBER}-\${GITHUB_RUN_ATTEMPT}"
           gh release create "\$TAG" android/app/build/outputs/apk/debug/app-debug.apk \\
             --title "Debug APK Build #\${GITHUB_RUN_NUMBER}" \\
-            --notes "Automatically generated ABHAY BATCH debug APK for testing." \\
+            --notes "Automatically generated Prime Study debug APK for testing." \\
             --target "\${GITHUB_SHA}" \\
             --latest
 `;
 
-    const readmeMd = `# ABHAY BATCH — Android APK Build Instructions
+    const readmeMd = `# Prime Study — Android APK Build Instructions
 
 Because AI Studio runs in a web container without the Android SDK / Gradle installed, use either of these two methods to generate your installable \`.apk\` file in minutes:
 
 ## Option 1: Zero-Code Online APK Builder (Fastest, 1 Minute)
 1. Open **https://www.pwabuilder.com/** in your browser.
-2. Paste your live ABHAY BATCH URL:
+2. Paste your live Prime Study URL:
    \`${appUrl}\`
 3. Click **Start** -> **Package for Stores** -> **Android** -> **Generate Package**.
 4. Download the generated \`.zip\`, extract it, and install the included signed \`.apk\` directly on any Android device.
 
 ## Option 2: Automated Cloud APK Build via GitHub Actions (No Android Studio Needed)
 1. Create a new GitHub repository and upload the files from this ZIP.
-2. Open the **Actions** tab on GitHub and run **Build ABHAY BATCH Android APK**.
-3. Download **ABHAY-BATCH-Class10-APK** (\`app-debug.apk\`) from the workflow artifacts.
+2. Open the **Actions** tab on GitHub and run **Build Prime Study Android APK**.
+3. Download **Prime-Study-Class10-APK** (\`app-debug.apk\`) from the workflow artifacts.
 
 ## Option 3: Local Build with Android Studio
 \`\`\`bash
@@ -2685,7 +3451,7 @@ The compiled APK will be output at:
 
     const zipBuf = createZipBuffer(entries);
     res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', 'attachment; filename="abhay-batch-android-apk-builder.zip"');
+    res.setHeader('Content-Disposition', 'attachment; filename="prime-study-android-apk-builder.zip"');
     res.send(zipBuf);
   });
 
@@ -2759,7 +3525,7 @@ The compiled APK will be output at:
 
   const PORT = 3000;
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`ABHAY BATCH server listening on http://0.0.0.0:${PORT}`);
+    console.log(`Prime Study server listening on http://0.0.0.0:${PORT}`);
   });
 }
 

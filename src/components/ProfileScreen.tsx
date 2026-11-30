@@ -27,7 +27,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
     { label: 'Mobile Number', value: `+91 ${user.mobile}` },
     ...(user.email ? [{ label: 'Email Address', value: user.email }] : []),
     { label: 'Class', value: user.className || '10th' },
-    { label: 'Batch Name', value: user.batchName || 'ABHAY BATCH' },
+    { label: 'Batch Name', value: user.batchName || 'Prime Study' },
     { label: 'Member Since', value: memberSince },
     { label: 'Student ID', value: user.studentCode },
   ];

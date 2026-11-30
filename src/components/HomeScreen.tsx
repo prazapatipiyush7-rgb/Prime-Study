@@ -3,9 +3,6 @@ import {
   ArrowRight,
   Bell,
   BookOpen,
-  CheckCircle2,
-  ClipboardList,
-  FileCheck2,
   Megaphone,
   Menu,
   Play,
@@ -19,7 +16,6 @@ import {
   NotificationItem,
   ProgressSummary,
   StudyMaterial,
-  TestSummary,
   User,
 } from '../types';
 import { BrandMark } from './BrandMark';
@@ -29,16 +25,12 @@ interface HomeScreenProps {
   course: Course | null;
   progress: ProgressSummary | null;
   continueLearning: StudyMaterial[];
-  recentLectures: StudyMaterial[];
-  upcomingTests: TestSummary[];
-  dppUpdates: StudyMaterial[];
   announcements: NotificationItem[];
   unreadCount: number;
   onOpenNotifications: () => void;
   onOpenDrawer: () => void;
   onNavigate: (screen: ActiveScreen) => void;
   onPlayLecture: (lecture: StudyMaterial) => void;
-  onOpenMaterial: (material: StudyMaterial) => void;
   onAddContent?: (tab: AdminTab) => void;
 }
 
@@ -54,16 +46,12 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   course,
   progress,
   continueLearning,
-  recentLectures,
-  upcomingTests,
-  dppUpdates,
   announcements,
   unreadCount,
   onOpenNotifications,
   onOpenDrawer,
   onNavigate,
   onPlayLecture,
-  onOpenMaterial,
   onAddContent,
 }) => {
   const firstName = user.fullName.trim().split(/\s+/)[0] || user.fullName;
@@ -83,7 +71,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           <div className="flex items-center gap-3 min-w-0 flex-1">
             <BrandMark size="sm" />
             <div className="min-w-0 flex-1">
-              <div className="text-[11px] font-semibold text-amber-400 tracking-wide truncate">ABHAY BATCH</div>
+              <div className="text-[11px] font-semibold text-amber-400 tracking-wide truncate">Prime Study</div>
               <h1 className="font-display text-base sm:text-lg font-bold text-white truncate">
                 {greeting}, {firstName}!
               </h1>
@@ -137,7 +125,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               </>
             ) : (
               <>
-                <div className="text-xs font-semibold text-amber-400">ABHAY BATCH</div>
+                <div className="text-xs font-semibold text-amber-400">Prime Study</div>
                 <h2 className="font-display text-2xl sm:text-3xl font-bold text-white mt-1.5 [text-wrap:balance] break-words">
                   No courses available yet
                 </h2>
@@ -280,194 +268,6 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           )}
         </section>
 
-        {/* Recently Uploaded Lectures */}
-        <section className="space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="font-display text-lg font-bold text-[#0A192F] min-w-0 truncate">Recently Uploaded Lectures</h3>
-            <button
-              type="button"
-              onClick={() => onNavigate({ name: 'study_category', category: 'lectures', title: 'Lectures' })}
-              className="text-xs font-semibold text-[#0A192F] hover:text-amber-600 shrink-0"
-            >
-              View All
-            </button>
-          </div>
-          {recentLectures.length === 0 ? (
-            <div className="bg-white rounded-2xl border border-slate-200 p-5 text-xs text-slate-500 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <span>No lectures available yet.</span>
-              {isAdmin && onAddContent && (
-                <button
-                  type="button"
-                  onClick={() => onAddContent('content')}
-                  className="min-h-[38px] px-3.5 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 self-start sm:self-auto"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Add Lecture</span>
-                </button>
-              )}
-            </div>
-          ) : (
-            <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
-              {recentLectures.slice(0, 3).map((lec) => (
-                <button
-                  key={lec.id}
-                  type="button"
-                  onClick={() => onPlayLecture(lec)}
-                  className="min-w-0 w-full text-left bg-white rounded-2xl border border-slate-200 overflow-hidden hover:border-[#0A192F] transition flex flex-col"
-                >
-                  <div className="relative aspect-video bg-[#0A192F]">
-                    {lec.thumbnail_url ? (
-                      <img
-                        src={lec.thumbnail_url}
-                        alt={lec.title}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <div className="w-full h-full bg-gradient-to-br from-[#061021] via-[#0A192F] to-[#112240] flex items-center justify-center">
-                        <Video className="w-9 h-9 text-amber-400/75" />
-                      </div>
-                    )}
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/20 to-transparent flex items-end justify-between gap-2 p-3 text-white">
-                      <span className="text-xs font-semibold text-amber-400 truncate">{lec.subject}</span>
-                      {lec.file_size_label && (
-                        <span className="text-xs font-mono tabular-nums shrink-0">{lec.file_size_label}</span>
-                      )}
-                    </div>
-                  </div>
-                  <div className="p-4 flex-1 flex flex-col justify-between">
-                    <div className="min-w-0">
-                      <h4 className="font-display text-sm font-bold text-[#0A192F] line-clamp-2 break-words">{lec.title}</h4>
-                      {lec.teacher_name && <p className="text-xs text-slate-500 mt-1 truncate">{lec.teacher_name}</p>}
-                    </div>
-                    <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center justify-between text-xs font-semibold text-[#0A192F]">
-                      <span>Watch Lecture</span>
-                      <Play className="w-4 h-4 text-amber-500" />
-                    </div>
-                  </div>
-                </button>
-              ))}
-            </div>
-          )}
-        </section>
-
-        {/* Two-Column Row: Upcoming Tests & DPP Updates */}
-        <div className="grid lg:grid-cols-2 gap-6">
-          {/* Upcoming Tests */}
-          <section className="min-w-0 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3.5">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <ClipboardList className="w-5 h-5 text-[#0A192F] shrink-0" />
-                <h3 className="font-display text-base font-bold text-[#0A192F] truncate">Upcoming Tests</h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => onNavigate({ name: 'tests' })}
-                className="text-xs font-semibold text-[#0A192F] hover:text-amber-600 shrink-0"
-              >
-                Open Tests
-              </button>
-            </div>
-            {upcomingTests.length === 0 ? (
-              <div className="flex flex-wrap items-center justify-between gap-2 py-2">
-                <p className="text-xs text-slate-500">No tests available yet.</p>
-                {isAdmin && onAddContent && (
-                  <button
-                    type="button"
-                    onClick={() => onAddContent('tests')}
-                    className="text-xs font-semibold text-[#0A192F] hover:text-amber-600 inline-flex items-center gap-1"
-                  >
-                    <Plus className="w-3.5 h-3.5" /> Add Test
-                  </button>
-                )}
-              </div>
-            ) : (
-              <div className="divide-y divide-slate-100">
-                {upcomingTests.slice(0, 3).map((t) => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => onNavigate({ name: 'tests', initialTestId: t.id })}
-                    className="w-full py-3 text-left flex items-center justify-between gap-3 hover:bg-slate-50 rounded-xl px-2 transition"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="text-xs font-semibold text-amber-600 truncate">
-                        {t.subject} · {t.total_marks} Marks · {t.duration_minutes} mins
-                      </div>
-                      <div className="text-sm font-semibold text-[#0A192F] truncate mt-0.5">{t.title}</div>
-                      <div className="text-[11px] text-slate-500 tabular-nums mt-0.5 truncate">
-                        Scheduled: {t.scheduled_date}
-                      </div>
-                    </div>
-                    <span className="px-3 py-1.5 rounded-lg bg-[#0A192F] text-white text-xs font-semibold shrink-0">
-                      Attempt
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
-          </section>
-
-          {/* DPP Updates */}
-          <section className="min-w-0 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3.5">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <FileCheck2 className="w-5 h-5 text-[#0A192F] shrink-0" />
-                <h3 className="font-display text-base font-bold text-[#0A192F] truncate">DPP Updates</h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => onNavigate({ name: 'study_category', category: 'dpps', title: 'DPPs' })}
-                className="text-xs font-semibold text-[#0A192F] hover:text-amber-600 shrink-0"
-              >
-                All DPPs
-              </button>
-            </div>
-            {dppUpdates.length === 0 ? (
-              <div className="flex flex-wrap items-center justify-between gap-2 py-2">
-                <p className="text-xs text-slate-500">No DPPs available yet.</p>
-                {isAdmin && onAddContent && (
-                  <button
-                    type="button"
-                    onClick={() => onAddContent('content')}
-                    className="text-xs font-semibold text-[#0A192F] hover:text-amber-600 inline-flex items-center gap-1"
-                  >
-                    <Plus className="w-3.5 h-3.5" /> Add DPP
-                  </button>
-                )}
-              </div>
-            ) : (
-              <div className="divide-y divide-slate-100">
-                {dppUpdates.slice(0, 3).map((dpp) => (
-                  <button
-                    key={dpp.id}
-                    type="button"
-                    onClick={() => onOpenMaterial(dpp)}
-                    className="w-full py-3 text-left flex items-center justify-between gap-3 hover:bg-slate-50 rounded-xl px-2 transition"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="text-xs font-semibold text-amber-600 truncate">
-                        {dpp.subject}
-                        {dpp.file_size_label ? ` · ${dpp.file_size_label}` : ''}
-                      </div>
-                      <div className="text-sm font-semibold text-[#0A192F] truncate mt-0.5">{dpp.title}</div>
-                    </div>
-                    {dpp.is_dpp_completed === 1 ? (
-                      <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 shrink-0">
-                        <CheckCircle2 className="w-4 h-4" /> Done
-                      </span>
-                    ) : (
-                      <span className="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold text-[#0A192F] shrink-0">
-                        Solve
-                      </span>
-                    )}
-                  </button>
-                ))}
-              </div>
-            )}
-          </section>
-        </div>
-
         {/* Important Announcements */}
         <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3">
           <div className="flex items-center justify-between gap-2">
@@ -499,6 +299,12 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             </div>
           )}
         </section>
+
+        {/* Warm Footer */}
+        <footer className="pt-2 pb-4 text-center space-y-1">
+          <p className="text-xs font-semibold text-slate-600">Made with ❤️ from Prime Study</p>
+          <p className="text-[11px] font-medium text-slate-500">Created by One &amp; Only Piyush❤️❤️</p>
+        </footer>
       </main>
     </div>
   );

@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "ABHAY BATCH",
-  "short_name": "ABHAY BATCH",
-  "description": "ABHAY BATCH – Class 10th online learning platform featuring live classes, recorded lectures, notes, DPPs, PYQs, mock tests, e-books, offline study downloads, and progress tracking.",
+  "name": "Prime Study",
+  "short_name": "Prime Study",
+  "description": "Prime Study – Class 10th online learning platform featuring live classes, recorded lectures, notes, DPPs, PYQs, mock tests, e-books, offline study downloads, and progress tracking.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

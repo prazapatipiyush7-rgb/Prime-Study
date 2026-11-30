@@ -148,7 +148,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess }) => {
             <BrandMark size="md" />
             <div className="min-w-0">
               <h1 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-white truncate">
-                ABHAY BATCH
+                Prime Study
               </h1>
               <p className="text-xs text-amber-400 font-medium">Class 10th Board Preparation</p>
             </div>
@@ -226,7 +226,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess }) => {
               <div>
                 <h3 className="font-display text-xl font-bold text-[#0A192F]">Student Access</h3>
                 <p className="text-xs text-slate-500 mt-1">
-                  Enter your mobile number to sign up or continue with your existing ABHAY BATCH account securely via OTP.
+                  Enter your mobile number to sign up or continue with your existing Prime Study account securely via OTP.
                 </p>
               </div>
 
@@ -320,7 +320,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess }) => {
                 </div>
                 <div>
                   <h3 className="font-display text-lg font-bold text-[#0A192F]">Administrator Sign In</h3>
-                  <p className="text-xs text-slate-500 mt-0.5">Restricted access for ABHAY BATCH faculty & administrators.</p>
+                  <p className="text-xs text-slate-500 mt-0.5">Restricted access for Prime Study faculty &amp; administrators.</p>
                 </div>
               </div>
 

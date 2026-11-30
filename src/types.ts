@@ -87,6 +87,7 @@ export interface TestQuestion {
 
 export interface TestDetail {
   id: string;
+  course_id?: string;
   title: string;
   subject: string;
   description: string;
@@ -181,3 +182,67 @@ export type ActiveScreen =
   | { name: 'privacy_policy' }
   | { name: 'terms' }
   | { name: 'admin'; initialTab?: AdminTab };
+
+export interface AdminStudent {
+  id: string;
+  student_code: string;
+  full_name: string;
+  mobile: string;
+  email: string;
+  class_name: string;
+  batch_name: string;
+  is_active: number;
+  created_at: string;
+  watched_lectures_count: number;
+  completed_lectures: number;
+  completed_dpps_count: number;
+  test_attempts_count: number;
+  avg_test_score_percent: number;
+  last_activity_at: string | null;
+  cloud_synced?: boolean;
+}
+
+export interface StudentWatchedLecture {
+  material_id: string;
+  title: string;
+  subject: string;
+  teacher_name: string;
+  chapter_number: number;
+  watched_seconds: number;
+  duration_seconds: number;
+  progress_percent: number;
+  completed: boolean;
+  last_accessed_at: string;
+}
+
+export interface StudentTestAttempt {
+  id: string;
+  test_id: string;
+  test_title: string;
+  subject: string;
+  score: number;
+  total_marks: number;
+  percentage: number;
+  correct_count: number;
+  wrong_count: number;
+  time_taken_seconds: number;
+  submitted_at: string;
+}
+
+export interface StudentCompletedDpp {
+  material_id: string;
+  title: string;
+  subject: string;
+  chapter_number: number;
+  completed_at: string;
+}
+
+export interface StudentActivityDetail {
+  student: AdminStudent;
+  watchedLectures: StudentWatchedLecture[];
+  testAttempts: StudentTestAttempt[];
+  completedDpps: StudentCompletedDpp[];
+  cloudSynced: boolean;
+  syncNote?: string;
+}
+

@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
@@ -8,7 +9,15 @@ export const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
 ensureDir(DATA_DIR);
 ensureDir(UPLOADS_DIR);
 
-const DB_PATH = path.resolve(DATA_DIR, 'abhay_batch.db');
+const LEGACY_DB_PATH = path.resolve(DATA_DIR, 'abhay_batch.db');
+const DB_PATH = path.resolve(DATA_DIR, 'prime_study.db');
+if (fs.existsSync(LEGACY_DB_PATH) && !fs.existsSync(DB_PATH)) {
+  try {
+    fs.renameSync(LEGACY_DB_PATH, DB_PATH);
+  } catch {
+    fs.copyFileSync(LEGACY_DB_PATH, DB_PATH);
+  }
+}
 export const db = new DatabaseSync(DB_PATH);
 
 db.exec('PRAGMA journal_mode = WAL;');
@@ -25,7 +34,7 @@ db.exec(`
     role TEXT NOT NULL DEFAULT 'student',
     avatar_url TEXT DEFAULT '',
     class_name TEXT NOT NULL DEFAULT '10th',
-    batch_name TEXT NOT NULL DEFAULT 'ABHAY BATCH',
+    batch_name TEXT NOT NULL DEFAULT 'Prime Study',
     is_active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -192,6 +201,11 @@ db.exec(`
   );
 `);
 
+db.prepare("UPDATE users SET batch_name = 'Prime Study' WHERE UPPER(batch_name) = 'ABHAY BATCH'").run();
+db.prepare("UPDATE users SET full_name = 'Prime Study Administrator' WHERE full_name IN ('ABHAY Administrator', 'ABHAY Admin')").run();
+db.prepare("UPDATE courses SET title = REPLACE(title, 'ABHAY BATCH', 'Prime Study') WHERE title LIKE '%ABHAY BATCH%'").run();
+db.prepare("UPDATE notifications SET title = REPLACE(title, 'ABHAY BATCH', 'Prime Study'), message = REPLACE(message, 'ABHAY BATCH', 'Prime Study') WHERE title LIKE '%ABHAY BATCH%' OR message LIKE '%ABHAY BATCH%'").run();
+
 export function generateId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(8).toString('hex')}`;
 }
@@ -199,6 +213,6 @@ export function generateId(prefix: string): string {
 export function nextStudentCode(): string {
   const row = db.prepare('SELECT COUNT(*) as cnt FROM users').get() as { cnt: number };
   const num = (row?.cnt ?? 0) + 1;
-  return `ABH-10-${String(num).padStart(4, '0')}`;
+  return `PRM-10-${String(num).padStart(4, '0')}`;
 }
 

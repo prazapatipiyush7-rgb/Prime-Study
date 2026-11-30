@@ -1,6 +1,6 @@
 import { generateLocalPdfBlob, isNativeStandalone } from './localBackend';
 
-const OFFLINE_CACHE_NAME = 'abhay-batch-offline-files-v1';
+const OFFLINE_CACHE_NAME = 'prime-study-offline-files-v1';
 
 function extractLocalMaterialId(pdfUrl: string): string | null {
   if (!pdfUrl.startsWith('/api/files/pdf/')) return null;

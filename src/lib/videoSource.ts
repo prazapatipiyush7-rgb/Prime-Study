@@ -17,7 +17,6 @@ export function normalizeExternalOrLocalUrl(raw: string): string {
     trimmed.startsWith('https://') ||
     trimmed.startsWith('data:') ||
     trimmed.startsWith('blob:') ||
-    trimmed.startsWith('idb-video://') ||
     trimmed.startsWith('internal-lesson://')
   ) {
     return trimmed;
@@ -83,17 +82,16 @@ export function resolveVideoSource(rawUrl?: string | null): ResolvedVideoSource 
 
   const normalized = normalizeExternalOrLocalUrl(cleaned);
 
-  // Locally stored or uploaded server streams
+  // Locally uploaded server streams or data/blob URLs
   if (normalized.startsWith('data:application/vnd.apple.mpegurl') || normalized.startsWith('data:application/x-mpegurl')) {
     return { kind: 'hls', streamUrl: normalized, sourceUrl: normalized };
   }
   if (
     normalized.startsWith('data:video/') ||
     normalized.startsWith('blob:') ||
-    normalized.startsWith('idb-video://') ||
     normalized.startsWith('/api/files/upload/')
   ) {
-    if (/\.m3u8(?:$|[?#])/i.test(normalized)) {
+    if (/\.m3u8(?:$|[/?#])/i.test(normalized)) {
       return { kind: 'hls', streamUrl: normalized, sourceUrl: normalized };
     }
     return { kind: 'direct_video', streamUrl: normalized, sourceUrl: normalized };
@@ -114,7 +112,7 @@ export function resolveVideoSource(rawUrl?: string | null): ResolvedVideoSource 
       return { kind: 'gdrive', embedUrl: driveEmbed, sourceUrl: parsed.toString() };
     }
 
-    if (/\.m3u8$/i.test(pathname)) {
+    if (/\.m3u8(?:$|[/?#])/i.test(pathname) || /\.m3u8(?:$|[&#])/i.test(parsed.search)) {
       return { kind: 'hls', streamUrl: parsed.toString(), sourceUrl: parsed.toString() };
     }
 
@@ -126,7 +124,7 @@ export function resolveVideoSource(rawUrl?: string | null): ResolvedVideoSource 
       return { kind: 'external_iframe', embedUrl: parsed.toString(), sourceUrl: parsed.toString() };
     }
   } catch {
-    if (/\.m3u8(?:$|[?#])/i.test(normalized)) {
+    if (/\.m3u8(?:$|[/?#])/i.test(normalized)) {
       return { kind: 'hls', streamUrl: normalized, sourceUrl: normalized };
     }
     if (DIRECT_VIDEO_EXT_RE.test(normalized.split(/[?#]/)[0])) {

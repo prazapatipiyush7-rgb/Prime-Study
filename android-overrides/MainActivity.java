@@ -1,4 +1,4 @@
-package edu.abhaybatch.class10;
+package edu.primestudy.class10;
 
 import android.content.pm.ActivityInfo;
 import android.graphics.Color;
@@ -50,7 +50,7 @@ public class MainActivity extends BridgeActivity {
           applyImmersiveFullscreen(false);
           if (getBridge() != null && getBridge().getWebView() != null) {
             getBridge().getWebView().evaluateJavascript(
-              "window.dispatchEvent(new Event('abhay-exit-fullscreen'));",
+              "window.dispatchEvent(new Event('prime-study-exit-fullscreen'));",
               null
             );
           }

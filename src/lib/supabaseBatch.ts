@@ -85,6 +85,8 @@ interface BatchApiResponse {
   ok?: boolean;
   error?: string;
   message?: string;
+  details?: string;
+  hint?: string;
   publicUrl?: string;
   courses?: CloudCourseRow[];
   materials?: CloudMaterialRow[];
@@ -139,7 +141,7 @@ async function callBatchApi(
   options: { adminPasscode?: string; timeoutMs?: number } = {}
 ): Promise<BatchApiResponse> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? 12000);
+  const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? 15000);
   try {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -167,7 +169,7 @@ async function callBatchApi(
     try {
       parsed = JSON.parse(rawText) as BatchApiResponse;
     } catch {
-      throw new Error(`Cloud sync service returned an invalid response (HTTP ${response.status}).`);
+      throw new Error(`Supabase sync returned an invalid response (HTTP ${response.status}).`);
     }
 
     if (!response.ok || parsed.ok === false) {
@@ -176,13 +178,16 @@ async function callBatchApi(
           'Uploaded file is too large for direct cloud upload (max ~4 MB). Please paste a direct File/Video URL instead.'
         );
       }
-      throw new Error(parsed.error || parsed.message || `Cloud sync request failed (${response.status}).`);
+      const errMsg = [parsed.error, parsed.message, parsed.details, parsed.hint]
+        .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
+        .join(' — ');
+      throw new Error(errMsg || `Supabase request failed (HTTP ${response.status}).`);
     }
 
     return parsed;
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
-      throw new Error('Cloud sync request timed out. Please check your internet connection.');
+      throw new Error('Supabase request timed out. Please check your internet connection.');
     }
     throw err;
   } finally {
@@ -192,10 +197,11 @@ async function callBatchApi(
 
 let cachedPull: { data: BatchPullPayload; timestamp: number } | null = null;
 let inflightPull: Promise<BatchPullPayload> | null = null;
-const PULL_CACHE_TTL_MS = 2000;
+const PULL_CACHE_TTL_MS = 1000;
 
 export function invalidateBatchPullCache(): void {
   cachedPull = null;
+  inflightPull = null;
 }
 
 export async function pullBatchContent(forceRefresh = false): Promise<BatchPullPayload> {
@@ -203,12 +209,12 @@ export async function pullBatchContent(forceRefresh = false): Promise<BatchPullP
   if (!forceRefresh && cachedPull && now - cachedPull.timestamp < PULL_CACHE_TTL_MS) {
     return cachedPull.data;
   }
-  if (inflightPull && !forceRefresh) {
+  if (inflightPull) {
     return inflightPull;
   }
 
   const run = (async (): Promise<BatchPullPayload> => {
-    const res = await callBatchApi({ action: 'pull' }, { timeoutMs: 12000 });
+    const res = await callBatchApi({ action: 'pull' }, { timeoutMs: 15000 });
     const data: BatchPullPayload = {
       courses: Array.isArray(res.courses) ? res.courses : [],
       materials: Array.isArray(res.materials) ? res.materials : [],

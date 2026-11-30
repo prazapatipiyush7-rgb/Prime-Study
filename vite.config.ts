@@ -16,11 +16,11 @@ export default defineConfig(() => {
         includeAssets: [
           'manifest.webmanifest',
           'offline.html',
-          'icon.svg',
           'apple-touch-icon.png',
           'pwa-192x192.png',
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
+          'assets/aistudio/IMG_20261130_150159_fd398ca7.jpg',
         ],
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,woff,woff2,webmanifest}'],

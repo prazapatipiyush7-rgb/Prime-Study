@@ -151,7 +151,7 @@ export const PurchaseHistoryPage: React.FC<{ onBack: () => void }> = ({ onBack }
                 </div>
                 <div className="min-w-0">
                   <div className="font-display text-base font-bold text-[#0A192F] break-words">
-                    {p.course_title || 'ABHAY BATCH'} (Class {p.class_name || '10th'})
+                    {p.course_title || 'Prime Study'} (Class {p.class_name || '10th'})
                   </div>
                   <div className="text-xs text-slate-500 mt-0.5 tabular-nums break-words">
                     Order: {p.order_code} · Session {p.academic_session} · {new Date(p.purchased_at).toLocaleDateString()}
@@ -191,7 +191,7 @@ export const CertificatesPage: React.FC<{ onBack: () => void }> = ({ onBack }) =
           <Award className="w-9 h-9 text-amber-500 mx-auto" />
           <h2 className="font-display text-base font-bold text-[#0A192F] mt-2">Earn Your First Merit Certificate</h2>
           <p className="text-xs text-slate-500 mt-1">
-            Score 60% or above in any ABHAY BATCH Major Test to automatically unlock an official certificate.
+            Score 60% or above in any Prime Study Major Test to automatically unlock an official certificate.
           </p>
         </div>
       ) : (
@@ -206,7 +206,7 @@ export const CertificatesPage: React.FC<{ onBack: () => void }> = ({ onBack }) =
                 <span className="font-mono text-xs text-amber-400 break-all">{c.certificate_code}</span>
               </div>
               <div className="min-w-0">
-                <div className="text-xs text-slate-300">ABHAY BATCH · Class 10th</div>
+                <div className="text-xs text-slate-300">Prime Study · Class 10th</div>
                 <h3 className="font-display text-lg font-bold text-white mt-0.5 break-words">{c.title}</h3>
               </div>
               <div className="text-xs text-slate-400 tabular-nums">
@@ -303,7 +303,7 @@ export const HelpSupportPage: React.FC<{ onBack: () => void }> = ({ onBack }) =>
       });
       setSubject('');
       setMessage('');
-      setFeedback('Your support request has been submitted to ABHAY BATCH Student Support.');
+      setFeedback('Your support request has been submitted to Prime Study Student Support.');
       loadTickets();
     } finally {
       setSubmitting(false);
@@ -374,7 +374,7 @@ export const ContactUsPage: React.FC<{ onBack: () => void; onOpenSupport?: () =>
       <div className="flex items-center gap-3.5">
         <BrandMark size="md" />
         <div className="min-w-0">
-          <h2 className="font-display text-lg font-bold text-[#0A192F] break-words">ABHAY BATCH Academic Desk</h2>
+          <h2 className="font-display text-lg font-bold text-[#0A192F] break-words">Prime Study Academic Desk</h2>
           <p className="text-xs text-slate-500">Student Support &amp; Mentorship</p>
         </div>
       </div>
@@ -399,17 +399,17 @@ export const ContactUsPage: React.FC<{ onBack: () => void; onOpenSupport?: () =>
 );
 
 export const AboutPage: React.FC<{ onBack: () => void }> = ({ onBack }) => (
-  <PageFrame title="About ABHAY BATCH" onBack={onBack}>
+  <PageFrame title="About Prime Study" onBack={onBack}>
     <div className="bg-white rounded-2xl border border-slate-200 p-6 space-y-4">
       <div className="flex items-center gap-4">
         <BrandMark size="lg" />
         <div>
-          <h2 className="font-display text-xl font-bold text-[#0A192F]">ABHAY BATCH</h2>
+          <h2 className="font-display text-xl font-bold text-[#0A192F]">Prime Study</h2>
           <p className="text-xs text-amber-600 font-semibold">Dedicated Class 10th Board Excellence Program</p>
         </div>
       </div>
       <p className="text-sm text-slate-700 leading-relaxed">
-        ABHAY BATCH is built exclusively for Class 10th students preparing for Board Examinations. Every student gets
+        Prime Study is built exclusively for Class 10th students preparing for Board Examinations. Every student gets
         structured Live Classes, HD Recorded Video Lectures with progress resume, chapter-wise Notes, Daily Practice
         Problems (DPPs), Previous Year Questions (PYQs), timed Tests, Sample Papers, and Digital E-Books.
       </p>
@@ -464,7 +464,7 @@ export const SettingsPage: React.FC<{
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = 'abhay-batch-android-apk-builder.zip';
+      a.download = 'prime-study-android-apk-builder.zip';
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -494,12 +494,12 @@ export const SettingsPage: React.FC<{
           <div className="flex items-start gap-3.5">
             <BrandMark size="md" />
             <div className="min-w-0">
-              <div className="text-[11px] font-semibold text-amber-400 tracking-wide">ABHAY BATCH · Class 10th</div>
+              <div className="text-[11px] font-semibold text-amber-400 tracking-wide">Prime Study · Class 10th</div>
               <h2 id="download-app-heading" className="font-display text-lg font-bold text-white">
                 Download App
               </h2>
               <p className="text-xs text-slate-300 mt-1 leading-relaxed break-words">
-                Download the Android APK builder package for ABHAY BATCH or install the app directly on your mobile device.
+                Download the Android APK builder package for Prime Study or install the app directly on your mobile device.
               </p>
             </div>
           </div>
@@ -518,7 +518,7 @@ export const SettingsPage: React.FC<{
               className="min-h-[46px] px-4 sm:px-5 rounded-xl bg-amber-400 text-[#0A192F] text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2.5 shadow-md hover:bg-amber-300 active:scale-[0.98] transition disabled:opacity-50"
             >
               <Download className="w-4 h-4 stroke-[2.5] shrink-0" />
-              <span>{downloadingZip ? 'Preparing Download...' : 'Download ABHAY BATCH APK'}</span>
+              <span>{downloadingZip ? 'Preparing Download...' : 'Download Prime Study APK'}</span>
             </button>
 
             {!isInstalled && (
@@ -549,7 +549,7 @@ export const SettingsPage: React.FC<{
           {showApkGuide && (
             <div className="rounded-xl bg-[#112240] border border-amber-400/30 p-4 text-xs text-slate-200 space-y-2.5">
               <div className="font-semibold text-amber-400 break-words">
-                Downloaded abhay-batch-android-apk-builder.zip — How to get your .apk:
+                Downloaded prime-study-android-apk-builder.zip — How to get your .apk:
               </div>
               <p className="leading-relaxed break-words">
                 This web server cannot compile native Gradle binaries directly. For a 1-minute signed{' '}
@@ -605,7 +605,7 @@ export const SettingsPage: React.FC<{
             <div className="flex items-center gap-3 min-w-0">
               <ShieldCheck className="w-5 h-5 text-amber-400 shrink-0" />
               <div className="min-w-0">
-                <div className="font-semibold text-sm">ABHAY BATCH Admin Panel</div>
+                <div className="font-semibold text-sm">Prime Study Admin Panel</div>
                 <div className="text-xs text-slate-300 break-words">
                   Manage students, lectures, PDFs, tests, live classes &amp; alerts
                 </div>
@@ -630,7 +630,7 @@ export const PrivacyPolicyPage: React.FC<{ onBack: () => void }> = ({ onBack }) 
     <div className="bg-white rounded-2xl border border-slate-200 p-6 space-y-3 text-sm text-slate-700 leading-relaxed">
       <h2 className="font-display text-lg font-bold text-[#0A192F]">Student Data &amp; Privacy</h2>
       <p>
-        ABHAY BATCH collects only the information necessary to maintain your Class 10th student account, including your
+        Prime Study collects only the information necessary to maintain your Class 10th student account, including your
         name, verified mobile number, optional email address, lecture watch progress, test scores, and downloaded files.
       </p>
       <p>
@@ -646,7 +646,7 @@ export const TermsPage: React.FC<{ onBack: () => void }> = ({ onBack }) => (
     <div className="bg-white rounded-2xl border border-slate-200 p-6 space-y-3 text-sm text-slate-700 leading-relaxed">
       <h2 className="font-display text-lg font-bold text-[#0A192F]">Terms of Learning Access</h2>
       <p>
-        All ABHAY BATCH Class 10th lectures, PDFs, DPPs, PYQs, sample papers, and e-books are provided for personal
+        All Prime Study Class 10th lectures, PDFs, DPPs, PYQs, sample papers, and e-books are provided for personal
         academic preparation. Account sharing or unauthorized commercial redistribution of course material is prohibited.
       </p>
     </div>

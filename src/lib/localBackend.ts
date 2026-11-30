@@ -1,4 +1,5 @@
 import {
+  AdminStudent,
   CertificateItem,
   Course,
   LiveClassItem,
@@ -6,13 +7,16 @@ import {
   NotificationItem,
   ProgressSummary,
   PurchaseItem,
+  StudentActivityDetail,
+  StudentCompletedDpp,
+  StudentTestAttempt,
+  StudentWatchedLecture,
   StudyMaterial,
   TestDetail,
   TestQuestion,
   TestSummary,
   User,
 } from '../types';
-import { deleteLocalVideo, saveLocalVideoDataUrl } from './idbVideoStore';
 import { sendOtpViaSupabase, verifyOtpViaSupabase } from './supabaseOtp';
 import {
   deleteBatchEntity,
@@ -21,34 +25,13 @@ import {
   uploadBatchFile,
   upsertBatchEntity,
   verifyBatchAdminPasscode,
-  type BatchEntityType,
 } from './supabaseBatch';
 
-async function safeBatchUpsert(
-  passcode: string,
-  entity: BatchEntityType,
-  record: Record<string, unknown>
-): Promise<void> {
-  try {
-    await upsertBatchEntity(passcode, entity, record);
-  } catch (err) {
-    console.warn(`[LocalBackend] Remote cloud upsert skipped for ${entity}:`, err instanceof Error ? err.message : err);
-  }
+function normalizeBrandText(value: unknown): string {
+  return String(value ?? '')
+    .replace(/ABHAY\s+BATCH/gi, 'Prime Study')
+    .replace(/Abhay\s+Batch/gi, 'Prime Study');
 }
-
-async function safeBatchDelete(
-  passcode: string,
-  entity: BatchEntityType,
-  id: string
-): Promise<void> {
-  try {
-    await deleteBatchEntity(passcode, entity, id);
-  } catch (err) {
-    console.warn(`[LocalBackend] Remote cloud delete skipped for ${entity}:`, err instanceof Error ? err.message : err);
-  }
-}
-
-const DB_KEY = 'abhay_batch_native_db_v1';
 
 interface StoredUser extends User {
   password: string;
@@ -112,8 +95,7 @@ interface StoredSupportTicket {
   created_at: string;
 }
 
-interface LocalDatabase {
-  cleanedDummySeedV2?: boolean;
+interface MemoryDatabase {
   users: StoredUser[];
   currentUserId: string | null;
   otps: StoredOtp[];
@@ -175,31 +157,8 @@ function computeEffectiveStatus(row: {
   return 'upcoming';
 }
 
-const LEGACY_DUMMY_COURSE_IDS = new Set(['abhay_batch_10']);
-const LEGACY_DUMMY_MATERIAL_IDS = new Set([
-  'mat_lec_1',
-  'mat_lec_2',
-  'mat_lec_3',
-  'mat_note_1',
-  'mat_note_2',
-  'mat_dpp_1',
-  'mat_dpp_2',
-  'mat_pyq_1',
-  'mat_assign_1',
-  'mat_imp_1',
-  'mat_rev_1',
-  'mat_sam_1',
-  'mat_syl_1',
-  'mat_ebook_1',
-  'mat_ebook_2',
-]);
-const LEGACY_DUMMY_TEST_IDS = new Set(['test_sci_01', 'test_math_01']);
-const LEGACY_DUMMY_LIVE_IDS = new Set(['live_1', 'live_2', 'live_3', 'live_4', 'live_5']);
-const LEGACY_DUMMY_NOTIF_IDS = new Set(['notif_1', 'notif_2', 'notif_3', 'notif_4', 'notif_5']);
-
-function createInitialDb(): LocalDatabase {
+function createInitialDb(): MemoryDatabase {
   return {
-    cleanedDummySeedV2: true,
     users: [],
     currentUserId: null,
     otps: [],
@@ -219,62 +178,11 @@ function createInitialDb(): LocalDatabase {
   };
 }
 
-function loadDb(): LocalDatabase {
-  try {
-    const raw = window.localStorage.getItem(DB_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as LocalDatabase;
-      if (parsed && Array.isArray(parsed.courses) && Array.isArray(parsed.materials)) {
-        if (!parsed.cleanedDummySeedV2) {
-          parsed.courses = parsed.courses.filter((c) => !LEGACY_DUMMY_COURSE_IDS.has(c.id));
-          parsed.materials = parsed.materials.filter((m) => !LEGACY_DUMMY_MATERIAL_IDS.has(m.id));
-          parsed.tests = (parsed.tests || []).filter((t) => !LEGACY_DUMMY_TEST_IDS.has(t.id));
-          parsed.liveClasses = (parsed.liveClasses || []).filter((lc) => !LEGACY_DUMMY_LIVE_IDS.has(lc.id));
-          parsed.notifications = (parsed.notifications || []).filter((n) => !LEGACY_DUMMY_NOTIF_IDS.has(n.id));
-          parsed.purchases = (parsed.purchases || []).filter((p) => !LEGACY_DUMMY_COURSE_IDS.has(p.course_id));
-          parsed.cleanedDummySeedV2 = true;
-          saveDb(parsed);
-        }
-        return parsed;
-      }
-    }
-  } catch {
-    // ignore corrupted local storage and reset cleanly
-  }
-  const initial = createInitialDb();
-  saveDb(initial);
-  return initial;
-}
+// Pure in-memory session state — zero localStorage / sessionStorage usage
+const memoryDb: MemoryDatabase = createInitialDb();
+let activeAdminPasscodeMemory = '';
 
-function saveDb(db: LocalDatabase): void {
-  try {
-    window.localStorage.setItem(DB_KEY, JSON.stringify(db));
-  } catch (err) {
-    console.warn('[LocalBackend] LocalStorage quota limit reached, pruning large base64 fields:', err);
-    try {
-      const sanitizedMaterials = db.materials.map((m) => ({
-        ...m,
-        video_url: m.video_url.startsWith('data:') ? `internal-lesson://${m.id}` : m.video_url,
-        file_url: m.file_url.startsWith('data:') ? `/api/files/pdf/${m.id}` : m.file_url,
-        thumbnail_url: m.thumbnail_url.startsWith('data:') ? '' : m.thumbnail_url,
-        content_body: m.content_body && m.content_body.length > 5000 ? m.content_body.slice(0, 5000) : m.content_body,
-      }));
-      const prunedDb: LocalDatabase = {
-        ...db,
-        materials: sanitizedMaterials,
-        courses: db.courses.map((c) => ({
-          ...c,
-          banner_url: c.banner_url.startsWith('data:') ? '' : c.banner_url,
-        })),
-      };
-      window.localStorage.setItem(DB_KEY, JSON.stringify(prunedDb));
-    } catch (fallbackErr) {
-      console.error('[LocalBackend] Critical: unable to persist to localStorage even after sanitizing:', fallbackErr);
-    }
-  }
-}
-
-function requireCurrentUser(db: LocalDatabase): StoredUser {
+function requireCurrentUser(db: MemoryDatabase): StoredUser {
   const user = db.users.find((u) => u.id === db.currentUserId && u.isActive);
   if (!user) {
     throw new Error('Authentication required');
@@ -282,7 +190,7 @@ function requireCurrentUser(db: LocalDatabase): StoredUser {
   return user;
 }
 
-function requireAdminUser(db: LocalDatabase): StoredUser {
+function requireAdminUser(db: MemoryDatabase): StoredUser {
   const user = requireCurrentUser(db);
   if (user.role !== 'admin') {
     throw new Error('Administrator access required');
@@ -290,44 +198,12 @@ function requireAdminUser(db: LocalDatabase): StoredUser {
   return user;
 }
 
-const ADMIN_PASSCODE_SESSION_KEY = 'abhay_admin_passcode_session';
-let activeAdminPasscodeMemory = '';
-
-function getAdminPasscode(): string {
-  if (activeAdminPasscodeMemory) return activeAdminPasscodeMemory;
-  try {
-    const stored = window.sessionStorage.getItem(ADMIN_PASSCODE_SESSION_KEY) || '';
-    if (stored) {
-      activeAdminPasscodeMemory = stored;
-      return stored;
-    }
-  } catch {
-    // ignore sessionStorage error
-  }
-  return '';
-}
-
-function setAdminPasscode(passcode: string): void {
-  activeAdminPasscodeMemory = passcode;
-  try {
-    window.sessionStorage.setItem(ADMIN_PASSCODE_SESSION_KEY, passcode);
-  } catch {
-    // ignore
-  }
-}
-
-function clearAdminPasscode(): void {
-  activeAdminPasscodeMemory = '';
-  try {
-    window.sessionStorage.removeItem(ADMIN_PASSCODE_SESSION_KEY);
-  } catch {
-    // ignore
-  }
-}
-
-function requireCloudAdminPasscode(db: LocalDatabase): string {
+function requireCloudAdminPasscode(db: MemoryDatabase): string {
   requireAdminUser(db);
-  const passcode = getAdminPasscode() || 'abhay_admin_passcode';
+  const passcode = activeAdminPasscodeMemory.trim();
+  if (!passcode) {
+    throw new Error('Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.');
+  }
   return passcode;
 }
 
@@ -345,123 +221,339 @@ function normalizeProvidedUrl(raw: string): string {
   return `https://${trimmed}`;
 }
 
-async function syncCloudToLocalDb(db: LocalDatabase, forceRefresh = false): Promise<void> {
-  try {
-    const cloud = await pullBatchContent(forceRefresh);
+interface LocalStudentActivitySnapshot {
+  student: {
+    id: string;
+    student_code: string;
+    full_name: string;
+    mobile: string;
+    email: string;
+    class_name: string;
+    batch_name: string;
+    is_active: number;
+    created_at: string;
+  };
+  watchedLectures: StudentWatchedLecture[];
+  testAttempts: StudentTestAttempt[];
+  completedDpps: StudentCompletedDpp[];
+  syncedAt: string;
+}
 
-    const mappedCloudCourses = cloud.courses
-      .filter((c) => c.is_active === undefined || c.is_active === 1 || c.is_active === true)
-      .map((c) => ({
-        id: String(c.id),
-        title: String(c.title || ''),
-        class_name: String(c.class_name || '10th'),
-        academic_session: String(c.academic_session || ''),
-        description: String(c.description || ''),
-        banner_url: String(c.banner_url || ''),
-        logo_url: String(c.logo_url || ''),
-        price_label: String(c.price_label || ''),
-      }));
-    const cloudCourseIds = new Set(mappedCloudCourses.map((c) => c.id));
-    db.courses = [...mappedCloudCourses, ...db.courses.filter((c) => !cloudCourseIds.has(c.id))];
+function buildLocalStudentSnapshot(db: MemoryDatabase, userId: string): LocalStudentActivitySnapshot | null {
+  const user = db.users.find((u) => u.id === userId && u.role === 'student');
+  if (!user) return null;
 
-    const mappedCloudMaterials = cloud.materials.map((m) => ({
-      id: String(m.id),
-      course_id: String(m.course_id || ''),
-      category: (m.category as MaterialCategory) || 'notes',
-      subject: String(m.subject || ''),
-      title: String(m.title || ''),
-      description: String(m.description || ''),
-      teacher_name: String(m.teacher_name || ''),
-      file_url: String(m.file_url || ''),
-      video_url: String(m.video_url || ''),
-      thumbnail_url: String(m.thumbnail_url || ''),
-      duration_seconds: Number(m.duration_seconds || 0),
-      file_size_label: String(m.file_size_label || ''),
-      chapter_number: Number(m.chapter_number || 1),
-      content_body: String(m.content_body || ''),
-      created_at: String(m.created_at || new Date().toISOString()),
-    }));
-    const cloudMatIds = new Set(mappedCloudMaterials.map((m) => m.id));
-    db.materials = [...mappedCloudMaterials, ...db.materials.filter((m) => !cloudMatIds.has(m.id))];
-
-    const mappedCloudLive = cloud.liveClasses.map((lc) => {
-      const row: LiveClassItem = {
-        id: String(lc.id),
-        course_id: String(lc.course_id || ''),
-        title: String(lc.title || ''),
-        subject: String(lc.subject || ''),
-        teacher_name: String(lc.teacher_name || ''),
-        thumbnail_url: String(lc.thumbnail_url || ''),
-        scheduled_start: String(lc.scheduled_start || ''),
-        scheduled_end: String(lc.scheduled_end || ''),
-        status_override: String(lc.status_override || 'auto'),
-        effective_status: 'upcoming',
-        meeting_url: String(lc.meeting_url || ''),
-        recording_url: String(lc.recording_url || ''),
-        duration_label: String(lc.duration_label || ''),
-        has_reminder: false,
-        created_at: String(lc.created_at || new Date().toISOString()),
-      };
-      row.effective_status = computeEffectiveStatus(row);
-      return row;
-    });
-    const cloudLiveIds = new Set(mappedCloudLive.map((lc) => lc.id));
-    db.liveClasses = [...mappedCloudLive, ...db.liveClasses.filter((lc) => !cloudLiveIds.has(lc.id))];
-
-    const mappedCloudTests = cloud.tests.map((t) => {
-      let parsedQuestions: TestQuestion[] = [];
-      try {
-        const raw = typeof t.questions_json === 'string' ? JSON.parse(t.questions_json) : t.questions_json;
-        if (Array.isArray(raw)) {
-          parsedQuestions = raw as TestQuestion[];
-        }
-      } catch {
-        parsedQuestions = [];
-      }
+  const watchedLectures: StudentWatchedLecture[] = db.progress
+    .filter((p) => p.user_id === user.id)
+    .map((p) => {
+      const mat = db.materials.find((m) => m.id === p.material_id && m.category === 'lectures');
+      if (!mat) return null;
+      if (p.watched_seconds <= 0 && p.completed !== 1) return null;
+      const dur = p.duration_seconds > 0 ? p.duration_seconds : mat.duration_seconds;
+      const pct = dur > 0 ? Math.min(100, Math.round((p.watched_seconds / dur) * 100)) : p.completed === 1 ? 100 : 0;
       return {
-        id: String(t.id),
-        course_id: String(t.course_id || ''),
-        title: String(t.title || ''),
-        subject: String(t.subject || ''),
-        description: String(t.description || ''),
-        duration_minutes: Number(t.duration_minutes || 30),
-        total_marks: Number(t.total_marks || 0),
-        scheduled_date: String(t.scheduled_date || ''),
-        questions: parsedQuestions,
-        is_published: t.is_published === undefined ? true : Boolean(t.is_published),
-        created_at: String(t.created_at || new Date().toISOString()),
+        material_id: mat.id,
+        title: mat.title,
+        subject: mat.subject,
+        teacher_name: mat.teacher_name || '',
+        chapter_number: mat.chapter_number || 1,
+        watched_seconds: p.watched_seconds,
+        duration_seconds: dur,
+        progress_percent: pct,
+        completed: p.completed === 1,
+        last_accessed_at: p.last_accessed_at,
       };
-    });
-    const cloudTestIds = new Set(mappedCloudTests.map((t) => t.id));
-    db.tests = [...mappedCloudTests, ...db.tests.filter((t) => !cloudTestIds.has(t.id))];
+    })
+    .filter((x): x is StudentWatchedLecture => x !== null)
+    .sort((a, b) => b.last_accessed_at.localeCompare(a.last_accessed_at));
 
-    const personalNotifications = db.notifications.filter((n) => Boolean(n.user_id));
-    const cloudBroadcasts = cloud.notifications
-      .filter((n) => !n.user_id)
-      .map((n) => ({
-        id: String(n.id),
-        user_id: null,
-        type: String(n.type || 'announcement'),
-        title: String(n.title || ''),
-        message: String(n.message || ''),
-        target_screen: String(n.target_screen || 'home'),
-        target_id: String(n.target_id || ''),
-        created_at: String(n.created_at || new Date().toISOString()),
-      }));
-    const mergedMap = new Map<string, Omit<NotificationItem, 'is_read'>>();
-    for (const item of [...cloudBroadcasts, ...personalNotifications]) {
-      if (!mergedMap.has(item.id)) {
-        mergedMap.set(item.id, item);
+  const testAttempts: StudentTestAttempt[] = db.attempts
+    .filter((a) => a.user_id === user.id)
+    .map((a) => {
+      const t = db.tests.find((x) => x.id === a.test_id);
+      const wrong = Math.max(0, a.total_questions - a.correct_count);
+      return {
+        id: a.id,
+        test_id: a.test_id,
+        test_title: t?.title || 'Test',
+        subject: t?.subject || '',
+        score: a.score,
+        total_marks: a.total_marks,
+        percentage: a.total_marks > 0 ? Math.round((a.score / a.total_marks) * 100) : 0,
+        correct_count: a.correct_count,
+        wrong_count: wrong,
+        time_taken_seconds: a.time_taken_seconds,
+        submitted_at: a.submitted_at,
+      };
+    })
+    .sort((a, b) => b.submitted_at.localeCompare(a.submitted_at));
+
+  const completedDpps: StudentCompletedDpp[] = db.progress
+    .filter((p) => p.user_id === user.id && p.dpp_completed === 1)
+    .map((p) => {
+      const mat = db.materials.find((m) => m.id === p.material_id && m.category === 'dpps');
+      if (!mat) return null;
+      return {
+        material_id: mat.id,
+        title: mat.title,
+        subject: mat.subject,
+        chapter_number: mat.chapter_number || 1,
+        completed_at: p.last_accessed_at,
+      };
+    })
+    .filter((x): x is StudentCompletedDpp => x !== null)
+    .sort((a, b) => b.completed_at.localeCompare(a.completed_at));
+
+  return {
+    student: {
+      id: user.id,
+      student_code: user.studentCode,
+      full_name: user.fullName,
+      mobile: user.mobile,
+      email: user.email,
+      class_name: user.className,
+      batch_name: normalizeBrandText(user.batchName || 'Prime Study'),
+      is_active: user.isActive ? 1 : 0,
+      created_at: user.createdAt,
+    },
+    watchedLectures,
+    testAttempts,
+    completedDpps,
+    syncedAt: new Date().toISOString(),
+  };
+}
+
+async function syncSingleStudentToCloud(db: MemoryDatabase, userId: string): Promise<boolean> {
+  const passcode = activeAdminPasscodeMemory.trim();
+  if (!passcode) return false;
+  const snapshot = buildLocalStudentSnapshot(db, userId);
+  if (!snapshot) return false;
+  await upsertBatchEntity(passcode, 'notification', {
+    id: `stu_act_${userId}`,
+    user_id: '__student_activity__',
+    type: 'student_activity_sync',
+    title: snapshot.student.full_name,
+    message: JSON.stringify(snapshot),
+    target_screen: 'admin',
+    target_id: userId,
+    created_at: snapshot.syncedAt,
+  });
+  return true;
+}
+
+function mergeRemoteSnapshotIntoMemory(db: MemoryDatabase, snapshot: LocalStudentActivitySnapshot): void {
+  if (!snapshot?.student?.id || !snapshot?.student?.mobile) return;
+  const st = snapshot.student;
+  let user = db.users.find((u) => u.id === st.id || (u.mobile === st.mobile && u.role === 'student'));
+  if (!user) {
+    user = {
+      id: st.id,
+      studentCode: st.student_code,
+      fullName: st.full_name,
+      mobile: st.mobile,
+      email: st.email || '',
+      password: '',
+      role: 'student',
+      avatarUrl: '',
+      className: st.class_name || '10th',
+      batchName: normalizeBrandText(st.batch_name || 'Prime Study'),
+      isActive: st.is_active !== 0,
+      createdAt: st.created_at || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    db.users.push(user);
+  }
+  const targetUserId = user.id;
+
+  for (const lec of snapshot.watchedLectures || []) {
+    const existing = db.progress.find((p) => p.user_id === targetUserId && p.material_id === lec.material_id);
+    if (existing) {
+      existing.watched_seconds = Math.max(existing.watched_seconds, lec.watched_seconds);
+      existing.duration_seconds = Math.max(existing.duration_seconds, lec.duration_seconds);
+      existing.completed = existing.completed === 1 || lec.completed ? 1 : 0;
+    } else {
+      db.progress.push({
+        user_id: targetUserId,
+        material_id: lec.material_id,
+        watched_seconds: lec.watched_seconds,
+        duration_seconds: lec.duration_seconds,
+        completed: lec.completed ? 1 : 0,
+        dpp_completed: 0,
+        last_accessed_at: lec.last_accessed_at,
+      });
+    }
+  }
+
+  for (const dpp of snapshot.completedDpps || []) {
+    const existing = db.progress.find((p) => p.user_id === targetUserId && p.material_id === dpp.material_id);
+    if (existing) {
+      existing.dpp_completed = 1;
+    } else {
+      db.progress.push({
+        user_id: targetUserId,
+        material_id: dpp.material_id,
+        watched_seconds: 0,
+        duration_seconds: 0,
+        completed: 0,
+        dpp_completed: 1,
+        last_accessed_at: dpp.completed_at,
+      });
+    }
+  }
+
+  for (const att of snapshot.testAttempts || []) {
+    if (!db.attempts.some((a) => a.id === att.id)) {
+      db.attempts.push({
+        id: att.id,
+        test_id: att.test_id,
+        user_id: targetUserId,
+        score: att.score,
+        total_marks: att.total_marks,
+        correct_count: att.correct_count,
+        total_questions: att.correct_count + att.wrong_count,
+        time_taken_seconds: att.time_taken_seconds,
+        submitted_at: att.submitted_at,
+      });
+    }
+  }
+}
+
+async function syncAllStudentsWithCloud(
+  db: MemoryDatabase,
+  pushLocal = false
+): Promise<{ cloudSynced: boolean; pushedCount: number; pulledCount: number; cloudSyncError?: string }> {
+  let pulledCount = 0;
+  let pushedCount = 0;
+  try {
+    await syncCloudToMemoryDb(db, true);
+    const cloud = await pullBatchContent(true);
+    for (const row of cloud.notifications.filter((n) => n.type === 'student_activity_sync')) {
+      try {
+        const parsed = JSON.parse(row.message) as LocalStudentActivitySnapshot;
+        mergeRemoteSnapshotIntoMemory(db, parsed);
+        pulledCount += 1;
+      } catch {
+        // skip invalid entry
       }
     }
-    db.notifications = Array.from(mergedMap.values()).sort((a, b) =>
-      b.created_at.localeCompare(a.created_at)
-    );
-
-    saveDb(db);
-  } catch {
-    // Fall back to existing local cache if offline
+    const passcode = activeAdminPasscodeMemory.trim();
+    if (pushLocal && passcode) {
+      for (const u of db.users.filter((x) => x.role === 'student')) {
+        if (await syncSingleStudentToCloud(db, u.id)) pushedCount += 1;
+      }
+    }
+    return { cloudSynced: Boolean(passcode), pushedCount, pulledCount };
+  } catch (err) {
+    return {
+      cloudSynced: false,
+      pushedCount,
+      pulledCount,
+      cloudSyncError: err instanceof Error ? err.message : 'Unable to sync student activity with Supabase.',
+    };
   }
+}
+
+async function syncCloudToMemoryDb(db: MemoryDatabase, forceRefresh = false): Promise<void> {
+  const cloud = await pullBatchContent(forceRefresh);
+
+  db.courses = cloud.courses
+    .filter((c) => c.is_active === undefined || c.is_active === 1 || c.is_active === true)
+    .map((c) => ({
+      id: String(c.id),
+      title: normalizeBrandText(c.title || ''),
+      class_name: String(c.class_name || '10th'),
+      academic_session: String(c.academic_session || ''),
+      description: normalizeBrandText(c.description || ''),
+      banner_url: String(c.banner_url || ''),
+      logo_url: String(c.logo_url || ''),
+      price_label: String(c.price_label || ''),
+      is_active: c.is_active ?? 1,
+      created_at: String(c.created_at || ''),
+      updated_at: String(c.updated_at || ''),
+    }));
+
+  db.materials = cloud.materials.map((m) => ({
+    id: String(m.id),
+    course_id: String(m.course_id || ''),
+    category: (m.category as MaterialCategory) || 'notes',
+    subject: String(m.subject || ''),
+    title: normalizeBrandText(m.title || ''),
+    description: normalizeBrandText(m.description || ''),
+    teacher_name: String(m.teacher_name || ''),
+    file_url: String(m.file_url || ''),
+    video_url: String(m.video_url || ''),
+    thumbnail_url: String(m.thumbnail_url || ''),
+    duration_seconds: Number(m.duration_seconds || 0),
+    file_size_label: String(m.file_size_label || ''),
+    chapter_number: Number(m.chapter_number || 1),
+    content_body: normalizeBrandText(m.content_body || ''),
+    created_at: String(m.created_at || new Date().toISOString()),
+  }));
+
+  db.liveClasses = cloud.liveClasses.map((lc) => {
+    const row: LiveClassItem = {
+      id: String(lc.id),
+      course_id: String(lc.course_id || ''),
+      title: normalizeBrandText(lc.title || ''),
+      subject: String(lc.subject || ''),
+      teacher_name: String(lc.teacher_name || ''),
+      thumbnail_url: String(lc.thumbnail_url || ''),
+      scheduled_start: String(lc.scheduled_start || ''),
+      scheduled_end: String(lc.scheduled_end || ''),
+      status_override: String(lc.status_override || 'auto'),
+      effective_status: 'upcoming',
+      meeting_url: String(lc.meeting_url || ''),
+      recording_url: String(lc.recording_url || ''),
+      duration_label: String(lc.duration_label || ''),
+      has_reminder: false,
+      created_at: String(lc.created_at || new Date().toISOString()),
+    };
+    row.effective_status = computeEffectiveStatus(row);
+    return row;
+  });
+
+  db.tests = cloud.tests.map((t) => {
+    let parsedQuestions: TestQuestion[] = [];
+    try {
+      const raw = typeof t.questions_json === 'string' ? JSON.parse(t.questions_json) : t.questions_json;
+      if (Array.isArray(raw)) {
+        parsedQuestions = raw as TestQuestion[];
+      }
+    } catch {
+      parsedQuestions = [];
+    }
+    return {
+      id: String(t.id),
+      course_id: String(t.course_id || ''),
+      title: normalizeBrandText(t.title || ''),
+      subject: String(t.subject || ''),
+      description: normalizeBrandText(t.description || ''),
+      duration_minutes: Number(t.duration_minutes || 30),
+      total_marks: Number(t.total_marks || 0),
+      scheduled_date: String(t.scheduled_date || ''),
+      questions: parsedQuestions,
+      is_published: t.is_published === undefined ? true : Boolean(t.is_published),
+      created_at: String(t.created_at || new Date().toISOString()),
+    };
+  });
+
+  const personalNotifications = db.notifications.filter((n) => Boolean(n.user_id));
+  const cloudBroadcasts = cloud.notifications
+    .filter((n) => !n.user_id && n.type !== 'student_activity_sync')
+    .map((n) => ({
+      id: String(n.id),
+      user_id: null,
+      type: String(n.type || 'announcement'),
+      title: normalizeBrandText(n.title || ''),
+      message: normalizeBrandText(n.message || ''),
+      target_screen: String(n.target_screen || 'home'),
+      target_id: String(n.target_id || ''),
+      created_at: String(n.created_at || new Date().toISOString()),
+    }));
+
+  db.notifications = [...cloudBroadcasts, ...personalNotifications].sort((a, b) =>
+    b.created_at.localeCompare(a.created_at)
+  );
 }
 
 function parseJsonBody(options: RequestInit): Record<string, unknown> {
@@ -474,16 +566,15 @@ function parseJsonBody(options: RequestInit): Record<string, unknown> {
 }
 
 export function generateLocalPdfBlob(materialId: string): Blob {
-  const db = loadDb();
-  const mat = db.materials.find((m) => m.id === materialId);
-  const title = mat?.title || 'ABHAY BATCH Study Document';
+  const mat = memoryDb.materials.find((m) => m.id === materialId);
+  const title = mat?.title || 'Prime Study Document';
   const subject = mat?.subject || 'Class 10th';
   const teacher = mat?.teacher_name || '';
   const rawBody = `${mat?.description || ''}\n\n${mat?.content_body || ''}`.trim();
 
   const escapePdfText = (s: string) => s.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
   const lines = [
-    `ABHAY BATCH - Class 10th (${subject})`,
+    `Prime Study - Class 10th (${subject})`,
     title.slice(0, 72),
     ...(teacher ? [`Educator: ${teacher}`] : []),
     '----------------------------------------------------------------',
@@ -525,7 +616,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
   const [pathname, queryStr] = rawPath.split('?');
   const params = new URLSearchParams(queryStr || '');
   const body = parseJsonBody(options);
-  const db = loadDb();
+  const db = memoryDb;
   const nowIso = new Date().toISOString();
 
   // ==================== AUTH & ADMIN BOOTSTRAP ====================
@@ -552,7 +643,6 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     const { sessionId } = await sendOtpViaSupabase(mobile);
     db.otps = db.otps.filter((o) => !(o.mobile === mobile && o.purpose === purpose));
     db.otps.push({ mobile, purpose, code: sessionId, expiresAt: Date.now() + 10 * 60 * 1000 });
-    saveDb(db);
 
     return {
       success: true,
@@ -588,7 +678,6 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
 
     if (idx !== -1) {
       db.otps.splice(idx, 1);
-      saveDb(db);
     }
   };
 
@@ -609,7 +698,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
 
     const newUser: StoredUser = {
       id: genId('usr'),
-      studentCode: `ABH-10-${String(db.users.length + 1).padStart(4, '0')}`,
+      studentCode: `PRM-10-${String(db.users.length + 1).padStart(4, '0')}`,
       fullName,
       mobile,
       email,
@@ -617,15 +706,17 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       role: 'student',
       avatarUrl: '',
       className: '10th',
-      batchName: 'ABHAY BATCH',
+      batchName: 'Prime Study',
       isActive: true,
       createdAt: nowIso,
       updatedAt: nowIso,
     };
     db.users.push(newUser);
     db.currentUserId = newUser.id;
-    if (db.courses.length === 0) {
-      await syncCloudToLocalDb(db);
+    try {
+      await syncCloudToMemoryDb(db);
+    } catch {
+      // Allow signup to complete; dashboard sync will surface any Supabase read error visibly
     }
     const firstCourse = db.courses[0];
     if (firstCourse) {
@@ -642,8 +733,8 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         purchased_at: nowIso,
       });
     }
-    saveDb(db);
-    return { user: sanitizeUser(newUser), token: `local_${newUser.id}` } as T;
+    syncSingleStudentToCloud(db, newUser.id).catch(() => {});
+    return { user: sanitizeUser(newUser), token: `mem_${newUser.id}` } as T;
   }
 
   if (pathname === '/api/auth/login' && method === 'POST') {
@@ -658,7 +749,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       if (!user) {
         user = {
           id: genId('usr'),
-          studentCode: `ABH-10-${String(db.users.length + 1).padStart(4, '0')}`,
+          studentCode: `PRM-10-${String(db.users.length + 1).padStart(4, '0')}`,
           fullName: `Student ${mobile.slice(-4)}`,
           mobile,
           email: '',
@@ -666,14 +757,16 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
           role: 'student',
           avatarUrl: '',
           className: '10th',
-          batchName: 'ABHAY BATCH',
+          batchName: 'Prime Study',
           isActive: true,
           createdAt: nowIso,
           updatedAt: nowIso,
         };
         db.users.push(user);
-        if (db.courses.length === 0) {
-          await syncCloudToLocalDb(db);
+        try {
+          await syncCloudToMemoryDb(db);
+        } catch {
+          // Dashboard sync will surface any Supabase read error visibly
         }
         const firstCourse = db.courses[0];
         if (firstCourse) {
@@ -690,6 +783,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
             purchased_at: nowIso,
           });
         }
+        syncSingleStudentToCloud(db, user.id).catch(() => {});
       } else if (!user.isActive) {
         throw new Error('Account is inactive.');
       }
@@ -701,8 +795,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       }
     }
     db.currentUserId = user.id;
-    saveDb(db);
-    return { user: sanitizeUser(user), token: `local_${user.id}` } as T;
+    return { user: sanitizeUser(user), token: `mem_${user.id}` } as T;
   }
 
   if (pathname === '/api/auth/reset-password' && method === 'POST') {
@@ -716,14 +809,12 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     await verifyAndConsumeOtp(mobile, 'reset', otp, sessionId);
     user.password = newPassword;
     user.updatedAt = nowIso;
-    saveDb(db);
     return { success: true, message: 'Password updated! You can now sign in.' } as T;
   }
 
   if (pathname === '/api/auth/logout' && method === 'POST') {
     db.currentUserId = null;
-    clearAdminPasscode();
-    saveDb(db);
+    activeAdminPasscodeMemory = '';
     return { success: true } as T;
   }
 
@@ -741,39 +832,56 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     if (!passcode) {
       throw new Error('Enter the Server Admin Passcode.');
     }
-    if (passcode !== 'abhay_admin_passcode' && passcode !== 'admin' && passcode !== 'admin123') {
-      try {
-        await verifyBatchAdminPasscode(passcode);
-      } catch (err) {
-        console.warn('[LocalBackend] Passcode verify warning:', err);
-      }
-    }
-    setAdminPasscode(passcode);
+    await verifyBatchAdminPasscode(passcode);
+    activeAdminPasscodeMemory = passcode;
 
     let admin = db.users.find((u) => u.role === 'admin');
     if (!admin) {
       admin = {
         id: 'adm_cloud_admin',
-        studentCode: `ABH-ADM-${String(db.users.length + 1).padStart(3, '0')}`,
-        fullName: 'ABHAY Administrator',
+        studentCode: `PRM-ADM-${String(db.users.length + 1).padStart(3, '0')}`,
+        fullName: 'Prime Study Administrator',
         mobile: '9999999999',
         email: '',
         password: '',
         role: 'admin',
         avatarUrl: '',
         className: '10th',
-        batchName: 'ABHAY BATCH',
+        batchName: 'Prime Study',
         isActive: true,
         createdAt: nowIso,
         updatedAt: nowIso,
       };
       db.users.push(admin);
     } else {
+      admin.fullName = 'Prime Study Administrator';
+      admin.batchName = 'Prime Study';
       admin.updatedAt = nowIso;
     }
+
+    (async () => {
+      try {
+        const cloud = await pullBatchContent(true);
+        for (const c of cloud.courses) {
+          const nextTitle = normalizeBrandText(c.title || '');
+          const nextDesc = normalizeBrandText(c.description || '');
+          if (nextTitle !== c.title || nextDesc !== c.description) {
+            await upsertBatchEntity(passcode, 'course', {
+              ...c,
+              title: nextTitle,
+              description: nextDesc,
+              updated_at: new Date().toISOString(),
+            });
+          }
+        }
+        await syncAllStudentsWithCloud(db, true);
+      } catch {
+        // Non-blocking background normalization
+      }
+    })();
+
     db.currentUserId = admin.id;
-    saveDb(db);
-    return { user: sanitizeUser(admin), token: `local_${admin.id}` } as T;
+    return { user: sanitizeUser(admin), token: `mem_${admin.id}` } as T;
   }
 
   // ==================== PROFILE ====================
@@ -796,7 +904,9 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     user.email = email;
     user.avatarUrl = avatarUrl;
     user.updatedAt = nowIso;
-    saveDb(db);
+    if (user.role === 'student') {
+      syncSingleStudentToCloud(db, user.id).catch(() => {});
+    }
     return { user: sanitizeUser(user) } as T;
   }
 
@@ -812,19 +922,20 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     return { certificates } as T;
   }
 
-  // ==================== COURSES & MATERIALS ====================
+  // ==================== COURSES & MATERIALS (SUPABASE CLOUD) ====================
   if (pathname === '/api/courses' && method === 'GET') {
     requireCurrentUser(db);
-    await syncCloudToLocalDb(db);
+    await syncCloudToMemoryDb(db);
     return { courses: db.courses } as T;
   }
 
   if (pathname === '/api/materials' && method === 'GET') {
     const user = requireCurrentUser(db);
-    await syncCloudToLocalDb(db);
+    await syncCloudToMemoryDb(db);
     const cat = params.get('category');
+    const subj = params.get('subject');
     const list = db.materials
-      .filter((m) => (!cat ? true : m.category === cat))
+      .filter((m) => (!cat ? true : m.category === cat) && (!subj || subj === 'All' ? true : m.subject === subj))
       .map((m) => {
         const prog = db.progress.find((p) => p.user_id === user.id && p.material_id === m.id);
         const dl = db.downloads.find((d) => d.user_id === user.id && d.material_id === m.id);
@@ -843,11 +954,8 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
   if (pathname.startsWith('/api/materials/') && method === 'GET') {
     const user = requireCurrentUser(db);
     const id = pathname.split('/').pop()!;
-    let mat = db.materials.find((m) => m.id === id);
-    if (!mat) {
-      await syncCloudToLocalDb(db, true);
-      mat = db.materials.find((m) => m.id === id);
-    }
+    await syncCloudToMemoryDb(db, true);
+    const mat = db.materials.find((m) => m.id === id);
     if (!mat) throw new Error('Material not found');
     const prog = db.progress.find((p) => p.user_id === user.id && p.material_id === mat.id);
     const dl = db.downloads.find((d) => d.user_id === user.id && d.material_id === mat.id);
@@ -862,10 +970,10 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     } as T;
   }
 
-  // ==================== TESTS ====================
+  // ==================== TESTS (SUPABASE CLOUD) ====================
   if (pathname === '/api/tests' && method === 'GET') {
     const user = requireCurrentUser(db);
-    await syncCloudToLocalDb(db);
+    await syncCloudToMemoryDb(db);
     const tests: TestSummary[] = db.tests
       .filter((t) => t.is_published)
       .map((t) => {
@@ -891,6 +999,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
   if (pathname.startsWith('/api/tests/') && pathname.endsWith('/submit') && method === 'POST') {
     const user = requireCurrentUser(db);
     const testId = pathname.split('/')[3];
+    await syncCloudToMemoryDb(db);
     const test = db.tests.find((t) => t.id === testId);
     if (!test) throw new Error('Test not found');
 
@@ -940,12 +1049,12 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     if (pct >= 60) {
       const certTitle = `Merit Achievement — ${test.title}`;
       if (!db.certificates.some((c) => c.user_id === user.id && c.title === certTitle)) {
-        const certCode = `ABH-CERT-${Date.now().toString().slice(-6)}`;
+        const certCode = `PRM-CERT-${Date.now().toString().slice(-6)}`;
         db.certificates.push({
           id: genId('cert'),
           user_id: user.id,
           course_id: test.course_id,
-          course_title: 'ABHAY BATCH',
+          course_title: 'Prime Study',
           title: certTitle,
           certificate_code: certCode,
           issued_at: nowIso,
@@ -954,7 +1063,10 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       }
     }
 
-    saveDb(db);
+    if (user.role === 'student') {
+      syncSingleStudentToCloud(db, user.id).catch(() => {});
+    }
+
     return {
       attempt: {
         id: attemptId,
@@ -971,14 +1083,12 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
   }
 
   if (pathname.startsWith('/api/tests/') && method === 'GET') {
-    requireCurrentUser(db);
+    const user = requireCurrentUser(db);
     const testId = pathname.split('/').pop()!;
-    let test = db.tests.find((t) => t.id === testId);
-    if (!test) {
-      await syncCloudToLocalDb(db, true);
-      test = db.tests.find((t) => t.id === testId);
-    }
+    await syncCloudToMemoryDb(db, true);
+    const test = db.tests.find((t) => t.id === testId);
     if (!test) throw new Error('Test not found');
+    const isAdmin = user.role === 'admin';
     const detail: TestDetail = {
       id: test.id,
       title: test.title,
@@ -992,15 +1102,16 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         question: q.question,
         options: q.options,
         marks: q.marks,
+        ...(isAdmin ? { correctIndex: q.correctIndex ?? 0, explanation: q.explanation || '' } : {}),
       })),
     };
     return { test: detail } as T;
   }
 
-  // ==================== LIVE CLASSES ====================
+  // ==================== LIVE CLASSES (SUPABASE CLOUD) ====================
   if (pathname === '/api/live-classes' && method === 'GET') {
     const user = requireCurrentUser(db);
-    await syncCloudToLocalDb(db);
+    await syncCloudToMemoryDb(db);
     const classes = db.liveClasses.map((lc) => ({
       ...lc,
       effective_status: computeEffectiveStatus(lc),
@@ -1020,14 +1131,13 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       db.reminders.push({ user_id: user.id, live_class_id: lcId });
       hasReminder = true;
     }
-    saveDb(db);
     return { hasReminder } as T;
   }
 
   // ==================== PROGRESS & DOWNLOADS ====================
   if (pathname === '/api/progress' && method === 'GET') {
     const user = requireCurrentUser(db);
-    await syncCloudToLocalDb(db);
+    await syncCloudToMemoryDb(db);
     const lectures = db.materials.filter((m) => m.category === 'lectures');
     const dpps = db.materials.filter((m) => m.category === 'dpps');
     const userProg = db.progress.filter((p) => p.user_id === user.id);
@@ -1086,7 +1196,9 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         last_accessed_at: nowIso,
       });
     }
-    saveDb(db);
+    if (user.role === 'student') {
+      syncSingleStudentToCloud(db, user.id).catch(() => {});
+    }
     return { success: true } as T;
   }
 
@@ -1109,7 +1221,9 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         last_accessed_at: nowIso,
       });
     }
-    saveDb(db);
+    if (user.role === 'student') {
+      syncSingleStudentToCloud(db, user.id).catch(() => {});
+    }
     return { success: true } as T;
   }
 
@@ -1130,7 +1244,6 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     const materialId = String(body.materialId || '');
     if (!db.downloads.some((d) => d.user_id === user.id && d.material_id === materialId)) {
       db.downloads.push({ user_id: user.id, material_id: materialId, downloaded_at: nowIso });
-      saveDb(db);
     }
     return { success: true } as T;
   }
@@ -1139,14 +1252,13 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     const user = requireCurrentUser(db);
     const matId = pathname.split('/').pop()!;
     db.downloads = db.downloads.filter((d) => !(d.user_id === user.id && d.material_id === matId));
-    saveDb(db);
     return { success: true } as T;
   }
 
   // ==================== NOTIFICATIONS & SUPPORT ====================
   if (pathname === '/api/notifications' && method === 'GET') {
     const user = requireCurrentUser(db);
-    await syncCloudToLocalDb(db);
+    await syncCloudToMemoryDb(db);
     const items: NotificationItem[] = db.notifications
       .filter((n) => !n.user_id || n.user_id === user.id)
       .map((n) => ({
@@ -1164,7 +1276,6 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         db.notificationReads.push({ user_id: user.id, notification_id: n.id });
       }
     }
-    saveDb(db);
     return { success: true } as T;
   }
 
@@ -1173,7 +1284,6 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     const notifId = pathname.split('/')[3];
     if (!db.notificationReads.some((r) => r.user_id === user.id && r.notification_id === notifId)) {
       db.notificationReads.push({ user_id: user.id, notification_id: notifId });
-      saveDb(db);
     }
     return { success: true } as T;
   }
@@ -1194,14 +1304,13 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       created_at: nowIso,
     };
     db.tickets.unshift(ticket);
-    saveDb(db);
     return { ticket } as T;
   }
 
-  // ==================== ADMIN ====================
+  // ==================== ADMIN (DIRECT SUPABASE CLOUD MUTATIONS) ====================
   if (pathname === '/api/admin/overview' && method === 'GET') {
     requireAdminUser(db);
-    await syncCloudToLocalDb(db, true);
+    await syncAllStudentsWithCloud(db, false);
     return {
       students: db.users.filter((u) => u.role === 'student').length,
       materials: db.materials.length,
@@ -1211,10 +1320,8 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     } as T;
   }
 
-  if (pathname === '/api/admin/students' && method === 'GET') {
-    requireAdminUser(db);
-    const q = (params.get('q') || '').toLowerCase();
-    const students = db.users
+  const buildLocalAdminStudentsList = (q: string, cloudSynced: boolean): AdminStudent[] =>
+    db.users
       .filter(
         (u) =>
           u.role === 'student' &&
@@ -1223,20 +1330,93 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
             u.mobile.includes(q) ||
             u.studentCode.toLowerCase().includes(q))
       )
-      .map((u) => ({
-        id: u.id,
-        student_code: u.studentCode,
-        full_name: u.fullName,
-        mobile: u.mobile,
-        email: u.email,
-        class_name: u.className,
-        batch_name: u.batchName,
-        is_active: u.isActive ? 1 : 0,
-        created_at: u.createdAt,
-        completed_lectures: db.progress.filter((p) => p.user_id === u.id && p.completed === 1).length,
-        test_attempts_count: db.attempts.filter((a) => a.user_id === u.id).length,
-      }));
-    return { students } as T;
+      .map((u) => {
+        const snap = buildLocalStudentSnapshot(db, u.id);
+        const watchedLectures = snap?.watchedLectures || [];
+        const testAttempts = snap?.testAttempts || [];
+        const completedDpps = snap?.completedDpps || [];
+        const avgScore =
+          testAttempts.length > 0
+            ? Math.round(testAttempts.reduce((acc, a) => acc + a.percentage, 0) / testAttempts.length)
+            : 0;
+        const timestamps = [
+          ...watchedLectures.map((l) => l.last_accessed_at),
+          ...testAttempts.map((a) => a.submitted_at),
+          ...completedDpps.map((d) => d.completed_at),
+        ]
+          .filter(Boolean)
+          .sort();
+        return {
+          id: u.id,
+          student_code: u.studentCode,
+          full_name: u.fullName,
+          mobile: u.mobile,
+          email: u.email,
+          class_name: u.className,
+          batch_name: normalizeBrandText(u.batchName || 'Prime Study'),
+          is_active: u.isActive ? 1 : 0,
+          created_at: u.createdAt,
+          watched_lectures_count: watchedLectures.length,
+          completed_lectures: watchedLectures.filter((l) => l.completed).length,
+          completed_dpps_count: completedDpps.length,
+          test_attempts_count: testAttempts.length,
+          avg_test_score_percent: avgScore,
+          last_activity_at: timestamps.length > 0 ? timestamps[timestamps.length - 1] : null,
+          cloud_synced: cloudSynced,
+        };
+      });
+
+  if (pathname === '/api/admin/students' && method === 'GET') {
+    requireAdminUser(db);
+    const q = (params.get('q') || '').toLowerCase();
+    const syncInfo = await syncAllStudentsWithCloud(db, true);
+    const students = buildLocalAdminStudentsList(q, syncInfo.cloudSynced);
+    return {
+      students,
+      cloudSynced: syncInfo.cloudSynced,
+      cloudSyncError: syncInfo.cloudSyncError || null,
+    } as T;
+  }
+
+  if (pathname === '/api/admin/students/sync' && method === 'POST') {
+    requireCloudAdminPasscode(db);
+    const syncInfo = await syncAllStudentsWithCloud(db, true);
+    if (syncInfo.cloudSyncError) {
+      throw new Error(syncInfo.cloudSyncError);
+    }
+    return {
+      success: true,
+      pushedCount: syncInfo.pushedCount,
+      pulledCount: syncInfo.pulledCount,
+      students: buildLocalAdminStudentsList('', true),
+    } as T;
+  }
+
+  if (pathname.startsWith('/api/admin/students/') && pathname.endsWith('/activity') && method === 'GET') {
+    requireAdminUser(db);
+    const studentId = pathname.split('/')[4];
+    const syncInfo = await syncAllStudentsWithCloud(db, true);
+    const snap = buildLocalStudentSnapshot(db, studentId);
+    if (!snap) throw new Error('Student not found.');
+    const summary = buildLocalAdminStudentsList('', syncInfo.cloudSynced).find((s) => s.id === studentId);
+    const detail: StudentActivityDetail = {
+      student: summary || {
+        ...snap.student,
+        watched_lectures_count: snap.watchedLectures.length,
+        completed_lectures: snap.watchedLectures.filter((l) => l.completed).length,
+        completed_dpps_count: snap.completedDpps.length,
+        test_attempts_count: snap.testAttempts.length,
+        avg_test_score_percent: 0,
+        last_activity_at: null,
+        cloud_synced: syncInfo.cloudSynced,
+      },
+      watchedLectures: snap.watchedLectures,
+      testAttempts: snap.testAttempts,
+      completedDpps: snap.completedDpps,
+      cloudSynced: syncInfo.cloudSynced,
+      syncNote: syncInfo.cloudSyncError || (syncInfo.cloudSynced ? 'Synced with Supabase cloud' : 'Local memory view'),
+    };
+    return detail as T;
   }
 
   if (pathname.startsWith('/api/admin/students/') && method === 'PATCH') {
@@ -1246,7 +1426,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     if (st) {
       st.isActive = Boolean(body.isActive);
       st.updatedAt = nowIso;
-      saveDb(db);
+      syncSingleStudentToCloud(db, st.id).catch(() => {});
     }
     return { success: true } as T;
   }
@@ -1278,7 +1458,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       created_at: nowIso,
       updated_at: nowIso,
     };
-    await safeBatchUpsert(passcode, 'course', cloudRecord);
+    await upsertBatchEntity(passcode, 'course', cloudRecord);
 
     const course: Course = {
       id,
@@ -1292,7 +1472,6 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     };
     db.courses.push(course);
     invalidateBatchPullCache();
-    saveDb(db);
     return { success: true, id: course.id, course } as T;
   }
 
@@ -1324,10 +1503,10 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       logo_url: c.logo_url || '',
       price_label: c.price_label || '',
       is_active: 1,
-      created_at: nowIso,
+      created_at: c.created_at || nowIso,
       updated_at: nowIso,
     };
-    await safeBatchUpsert(passcode, 'course', cloudRecord);
+    await upsertBatchEntity(passcode, 'course', cloudRecord);
 
     c.title = cloudRecord.title;
     c.class_name = cloudRecord.class_name;
@@ -1335,17 +1514,15 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     c.description = cloudRecord.description;
     c.banner_url = cloudRecord.banner_url;
     invalidateBatchPullCache();
-    saveDb(db);
     return { success: true, course: c } as T;
   }
 
   if (pathname.startsWith('/api/admin/courses/') && method === 'DELETE') {
     const passcode = requireCloudAdminPasscode(db);
     const id = pathname.split('/').pop()!;
-    await safeBatchDelete(passcode, 'course', id);
+    await deleteBatchEntity(passcode, 'course', id);
     db.courses = db.courses.filter((x) => x.id !== id);
     invalidateBatchPullCache();
-    saveDb(db);
     return { success: true } as T;
   }
 
@@ -1360,23 +1537,8 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
 
     const id = genId('mat');
     let courseId = String(body.courseId ?? body.course_id ?? '').trim();
-    if (!courseId) {
-      if (db.courses.length > 0) {
-        courseId = db.courses[0].id;
-      } else {
-        courseId = genId('crs');
-        db.courses.push({
-          id: courseId,
-          title: 'ABHAY BATCH Class 10th',
-          class_name: '10th',
-          academic_session: '2026-27',
-          description: 'Default Class 10th Course',
-          banner_url: '',
-          logo_url: '',
-          price_label: 'Included',
-          is_active: 1,
-        });
-      }
+    if (!courseId && db.courses.length > 0) {
+      courseId = db.courses[0].id;
     }
 
     const uploadedFileBase64 = typeof body.uploadedFileBase64 === 'string' ? body.uploadedFileBase64 : '';
@@ -1387,52 +1549,21 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     let fileSizeLabel = String(body.fileSizeLabel ?? body.file_size_label ?? '').trim();
 
     if (uploadedThumbBase64.startsWith('data:image/')) {
-      try {
-        const uploadedThumb = await uploadBatchFile(passcode, uploadedThumbBase64, `${id}_thumb`);
-        thumbnailUrl = uploadedThumb.publicUrl;
-      } catch (err) {
-        console.warn('[LocalBackend] Thumbnail cloud upload skipped:', err);
-      }
+      const uploadedThumb = await uploadBatchFile(passcode, uploadedThumbBase64, `${id}_thumb`);
+      thumbnailUrl = uploadedThumb.publicUrl;
     }
 
     if (uploadedFileBase64.startsWith('data:application/pdf')) {
-      try {
-        const uploadedPdf = await uploadBatchFile(passcode, uploadedFileBase64, id);
-        fileUrl = uploadedPdf.publicUrl;
-        if (!fileSizeLabel) {
-          fileSizeLabel = `${Math.max(0.1, Number((uploadedPdf.sizeBytes / (1024 * 1024)).toFixed(1)))} MB PDF`;
-        }
-      } catch (err) {
-        console.warn('[LocalBackend] PDF cloud upload skipped, using internal fallback:', err);
-        if (!fileUrl) fileUrl = `/api/files/pdf/${id}`;
-        if (!fileSizeLabel) fileSizeLabel = 'PDF';
+      const uploadedPdf = await uploadBatchFile(passcode, uploadedFileBase64, id);
+      fileUrl = uploadedPdf.publicUrl;
+      if (!fileSizeLabel) {
+        fileSizeLabel = `${Math.max(0.1, Number((uploadedPdf.sizeBytes / (1024 * 1024)).toFixed(1)))} MB PDF`;
       }
     } else if (uploadedFileBase64.startsWith('data:video/')) {
-      try {
-        const uploadedVid = await uploadBatchFile(passcode, uploadedFileBase64, id);
-        videoUrl = uploadedVid.publicUrl;
-        if (!fileSizeLabel) {
-          fileSizeLabel = `${Math.max(0.1, Number((uploadedVid.sizeBytes / (1024 * 1024)).toFixed(1)))} MB Video`;
-        }
-      } catch (uploadErr) {
-        console.warn('[LocalBackend] Video cloud upload failed, storing in IndexedDB to avoid localStorage 5MB quota:', uploadErr);
-        try {
-          videoUrl = await saveLocalVideoDataUrl(id, uploadedFileBase64);
-          if (!fileSizeLabel) fileSizeLabel = 'Local Video';
-        } catch (idbErr) {
-          console.warn('[LocalBackend] IndexedDB video store failed:', idbErr);
-          if (!videoUrl) videoUrl = `internal-lesson://${id}`;
-          if (!fileSizeLabel) fileSizeLabel = 'Lecture';
-        }
-      }
-    }
-
-    if (videoUrl.startsWith('data:video/')) {
-      try {
-        videoUrl = await saveLocalVideoDataUrl(id, videoUrl);
-        if (!fileSizeLabel) fileSizeLabel = 'Local Video';
-      } catch {
-        videoUrl = `internal-lesson://${id}`;
+      const uploadedVid = await uploadBatchFile(passcode, uploadedFileBase64, id);
+      videoUrl = uploadedVid.publicUrl;
+      if (!fileSizeLabel) {
+        fileSizeLabel = `${Math.max(0.1, Number((uploadedVid.sizeBytes / (1024 * 1024)).toFixed(1)))} MB Video`;
       }
     }
 
@@ -1466,7 +1597,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       created_at: nowIso,
     };
 
-    await safeBatchUpsert(passcode, 'material', { ...mat });
+    await upsertBatchEntity(passcode, 'material', { ...mat });
 
     db.materials.unshift(mat);
     if (category === 'lectures' || category === 'dpps') {
@@ -1480,22 +1611,80 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         target_id: category,
         created_at: nowIso,
       };
-      await safeBatchUpsert(passcode, 'notification', notif);
+      await upsertBatchEntity(passcode, 'notification', notif);
       db.notifications.unshift(notif);
     }
     invalidateBatchPullCache();
-    saveDb(db);
     return { success: true, id, material: mat } as T;
+  }
+
+  if (pathname.startsWith('/api/admin/materials/') && method === 'PUT') {
+    const passcode = requireCloudAdminPasscode(db);
+    const id = pathname.split('/').pop()!;
+    const existing = db.materials.find((m) => m.id === id);
+    if (!existing) throw new Error('Study material not found.');
+
+    const category = (body.category as MaterialCategory) || existing.category;
+    const title = String(body.title ?? existing.title).trim();
+    const subject = String(body.subject ?? existing.subject).trim();
+    if (title.length < 3 || subject.length < 2) {
+      throw new Error('Title and subject are required.');
+    }
+
+    let fileUrl = body.fileUrl !== undefined ? normalizeProvidedUrl(String(body.fileUrl)) : existing.file_url;
+    let videoUrl = body.videoUrl !== undefined ? normalizeProvidedUrl(String(body.videoUrl)) : existing.video_url;
+    let thumbnailUrl =
+      body.thumbnailUrl !== undefined ? normalizeProvidedUrl(String(body.thumbnailUrl)) : existing.thumbnail_url;
+    let fileSizeLabel = String(body.fileSizeLabel ?? existing.file_size_label).trim();
+
+    const uploadedFileBase64 = typeof body.uploadedFileBase64 === 'string' ? body.uploadedFileBase64 : '';
+    const uploadedThumbBase64 = typeof body.uploadedThumbnailBase64 === 'string' ? body.uploadedThumbnailBase64 : '';
+
+    if (uploadedThumbBase64.startsWith('data:image/')) {
+      const uploadedThumb = await uploadBatchFile(passcode, uploadedThumbBase64, `${id}_thumb`);
+      thumbnailUrl = uploadedThumb.publicUrl;
+    }
+    if (uploadedFileBase64.startsWith('data:application/pdf')) {
+      const uploadedPdf = await uploadBatchFile(passcode, uploadedFileBase64, id);
+      fileUrl = uploadedPdf.publicUrl;
+      fileSizeLabel = `${Math.max(0.1, Number((uploadedPdf.sizeBytes / (1024 * 1024)).toFixed(1)))} MB PDF`;
+    } else if (uploadedFileBase64.startsWith('data:video/')) {
+      const uploadedVid = await uploadBatchFile(passcode, uploadedFileBase64, id);
+      videoUrl = uploadedVid.publicUrl;
+      fileSizeLabel = `${Math.max(0.1, Number((uploadedVid.sizeBytes / (1024 * 1024)).toFixed(1)))} MB Video`;
+    }
+
+    const durationSeconds = Number(body.durationSeconds ?? existing.duration_seconds ?? 0);
+    const updated: StudyMaterial = {
+      ...existing,
+      course_id: String(body.courseId ?? existing.course_id).trim(),
+      category,
+      subject,
+      title,
+      description: String(body.description ?? existing.description).trim(),
+      teacher_name: String(body.teacherName ?? existing.teacher_name).trim(),
+      file_url: fileUrl,
+      video_url: videoUrl,
+      thumbnail_url: thumbnailUrl,
+      duration_seconds: category === 'lectures' ? durationSeconds : 0,
+      file_size_label: fileSizeLabel,
+      chapter_number: Number(body.chapterNumber ?? existing.chapter_number ?? 1),
+      content_body: String(body.contentBody ?? existing.content_body).trim(),
+    };
+
+    await upsertBatchEntity(passcode, 'material', { ...updated });
+    const idx = db.materials.findIndex((m) => m.id === id);
+    if (idx !== -1) db.materials[idx] = updated;
+    invalidateBatchPullCache();
+    return { success: true, material: updated } as T;
   }
 
   if (pathname.startsWith('/api/admin/materials/') && method === 'DELETE') {
     const passcode = requireCloudAdminPasscode(db);
     const id = pathname.split('/').pop()!;
-    await safeBatchDelete(passcode, 'material', id);
+    await deleteBatchEntity(passcode, 'material', id);
     db.materials = db.materials.filter((m) => m.id !== id);
-    await deleteLocalVideo(id);
     invalidateBatchPullCache();
-    saveDb(db);
     return { success: true } as T;
   }
 
@@ -1542,7 +1731,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       created_at: nowIso,
     };
 
-    await safeBatchUpsert(passcode, 'test', {
+    await upsertBatchEntity(passcode, 'test', {
       id: test.id,
       course_id: test.course_id,
       title: test.title,
@@ -1555,22 +1744,75 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       is_published: 1,
       created_at: test.created_at,
     });
-    await safeBatchUpsert(passcode, 'notification', notif);
+    await upsertBatchEntity(passcode, 'notification', notif);
 
     db.tests.unshift(test);
     db.notifications.unshift(notif);
     invalidateBatchPullCache();
-    saveDb(db);
     return { success: true, id: test.id, test } as T;
+  }
+
+  if (pathname.startsWith('/api/admin/tests/') && method === 'PUT') {
+    const passcode = requireCloudAdminPasscode(db);
+    const id = pathname.split('/').pop()!;
+    const existing = db.tests.find((t) => t.id === id);
+    if (!existing) throw new Error('Test not found.');
+
+    const title = String(body.title ?? existing.title).trim();
+    const subject = String(body.subject ?? existing.subject).trim();
+    const rawQuestions = Array.isArray(body.questions) ? (body.questions as TestQuestion[]) : existing.questions;
+    if (title.length < 3 || subject.length < 2 || rawQuestions.length === 0) {
+      throw new Error('Test title, subject, and at least one question are required.');
+    }
+    const questions: TestQuestion[] = rawQuestions.map((q, idx) => ({
+      id: q.id || `q_${idx + 1}_${Date.now().toString(36)}`,
+      question: String(q.question || '').trim(),
+      options: Array.isArray(q.options) ? q.options.map((o) => String(o).trim()).slice(0, 4) : ['A', 'B', 'C', 'D'],
+      correctIndex: Math.max(0, Math.min(3, Number(q.correctIndex || 0))),
+      marks: Math.max(1, Math.min(20, Number(q.marks || 4))),
+      explanation: String(q.explanation || '').trim(),
+    }));
+    const totalMarks = questions.reduce((acc, q) => acc + Number(q.marks || 4), 0);
+    const durationMinutes = Number(body.durationMinutes ?? existing.duration_minutes);
+
+    const updated: StoredTest = {
+      ...existing,
+      course_id: String(body.courseId ?? existing.course_id).trim(),
+      title,
+      subject,
+      description: String(body.description ?? existing.description).trim(),
+      duration_minutes: durationMinutes,
+      total_marks: totalMarks,
+      scheduled_date: String(body.scheduledDate ?? existing.scheduled_date),
+      questions,
+    };
+
+    await upsertBatchEntity(passcode, 'test', {
+      id: updated.id,
+      course_id: updated.course_id,
+      title: updated.title,
+      subject: updated.subject,
+      description: updated.description,
+      duration_minutes: updated.duration_minutes,
+      total_marks: updated.total_marks,
+      scheduled_date: updated.scheduled_date,
+      questions_json: JSON.stringify(updated.questions),
+      is_published: 1,
+      created_at: updated.created_at,
+    });
+
+    const idx = db.tests.findIndex((t) => t.id === id);
+    if (idx !== -1) db.tests[idx] = updated;
+    invalidateBatchPullCache();
+    return { success: true, id: updated.id } as T;
   }
 
   if (pathname.startsWith('/api/admin/tests/') && method === 'DELETE') {
     const passcode = requireCloudAdminPasscode(db);
     const id = pathname.split('/').pop()!;
-    await safeBatchDelete(passcode, 'test', id);
+    await deleteBatchEntity(passcode, 'test', id);
     db.tests = db.tests.filter((t) => t.id !== id);
     invalidateBatchPullCache();
-    saveDb(db);
     return { success: true } as T;
   }
 
@@ -1626,13 +1868,12 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       created_at: nowIso,
     };
 
-    await safeBatchUpsert(passcode, 'live_class', cloudRecord);
-    await safeBatchUpsert(passcode, 'notification', notif);
+    await upsertBatchEntity(passcode, 'live_class', cloudRecord);
+    await upsertBatchEntity(passcode, 'notification', notif);
 
     db.liveClasses.unshift(lc);
     db.notifications.unshift(notif);
     invalidateBatchPullCache();
-    saveDb(db);
     return { success: true, id: lc.id, liveClass: lc } as T;
   }
 
@@ -1641,8 +1882,16 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     const id = pathname.split('/').pop()!;
     const lc = db.liveClasses.find((x) => x.id === id);
     if (!lc) throw new Error('Live class not found.');
-    const nextStatus =
-      body.statusOverride !== undefined ? String(body.statusOverride) : lc.status_override;
+
+    const nextTitle = body.title !== undefined ? String(body.title).trim() : lc.title;
+    const nextSubject = body.subject !== undefined ? String(body.subject).trim() : lc.subject;
+    const nextTeacher = body.teacherName !== undefined ? String(body.teacherName).trim() : lc.teacher_name;
+    const nextCourseId = body.courseId !== undefined ? String(body.courseId).trim() : lc.course_id;
+    const nextStart =
+      body.scheduledStart !== undefined ? new Date(String(body.scheduledStart)).toISOString() : lc.scheduled_start;
+    const nextEnd =
+      body.scheduledEnd !== undefined ? new Date(String(body.scheduledEnd)).toISOString() : lc.scheduled_end;
+    const nextStatus = body.statusOverride !== undefined ? String(body.statusOverride) : lc.status_override;
     const nextRecording =
       body.recordingUrl !== undefined ? normalizeProvidedUrl(String(body.recordingUrl)) : lc.recording_url;
     const nextMeeting =
@@ -1650,27 +1899,25 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
 
     const cloudRecord = {
       id: lc.id,
-      course_id: lc.course_id,
-      title: lc.title,
-      subject: lc.subject,
-      teacher_name: lc.teacher_name,
+      course_id: nextCourseId,
+      title: nextTitle,
+      subject: nextSubject,
+      teacher_name: nextTeacher,
       thumbnail_url: lc.thumbnail_url,
-      scheduled_start: lc.scheduled_start,
-      scheduled_end: lc.scheduled_end,
+      scheduled_start: nextStart,
+      scheduled_end: nextEnd,
       status_override: nextStatus,
       meeting_url: nextMeeting,
       recording_url: nextRecording,
       duration_label: lc.duration_label,
       created_at: lc.created_at,
     };
-    await safeBatchUpsert(passcode, 'live_class', cloudRecord);
+    await upsertBatchEntity(passcode, 'live_class', cloudRecord);
 
-    lc.status_override = nextStatus;
-    lc.recording_url = nextRecording;
-    lc.meeting_url = nextMeeting;
+    Object.assign(lc, cloudRecord);
     lc.effective_status = computeEffectiveStatus(lc);
 
-    if (nextStatus === 'live') {
+    if (body.statusOverride === 'live') {
       const notif = {
         id: genId('notif'),
         user_id: null,
@@ -1681,22 +1928,20 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         target_id: lc.id,
         created_at: nowIso,
       };
-      await safeBatchUpsert(passcode, 'notification', notif);
+      await upsertBatchEntity(passcode, 'notification', notif);
       db.notifications.unshift(notif);
     }
 
     invalidateBatchPullCache();
-    saveDb(db);
     return { success: true } as T;
   }
 
   if (pathname.startsWith('/api/admin/live-classes/') && method === 'DELETE') {
     const passcode = requireCloudAdminPasscode(db);
     const id = pathname.split('/').pop()!;
-    await safeBatchDelete(passcode, 'live_class', id);
+    await deleteBatchEntity(passcode, 'live_class', id);
     db.liveClasses = db.liveClasses.filter((lc) => lc.id !== id);
     invalidateBatchPullCache();
-    saveDb(db);
     return { success: true } as T;
   }
 
@@ -1712,11 +1957,19 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       target_id: String(body.targetId ?? body.target_id ?? ''),
       created_at: nowIso,
     };
-    await safeBatchUpsert(passcode, 'notification', notif);
+    await upsertBatchEntity(passcode, 'notification', notif);
     db.notifications.unshift(notif);
     invalidateBatchPullCache();
-    saveDb(db);
     return { success: true, id: notif.id, notification: notif } as T;
+  }
+
+  if (pathname.startsWith('/api/admin/notifications/') && method === 'DELETE') {
+    const passcode = requireCloudAdminPasscode(db);
+    const id = pathname.split('/').pop()!;
+    await deleteBatchEntity(passcode, 'notification', id);
+    db.notifications = db.notifications.filter((n) => n.id !== id);
+    invalidateBatchPullCache();
+    return { success: true } as T;
   }
 
   if (pathname === '/api/admin/test-results' && method === 'GET') {

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { AdminPanel } from './components/AdminPanel';
 import { AuthScreen } from './components/AuthScreen';
 import { BottomNav } from './components/BottomNav';
+import { BrandMark } from './components/BrandMark';
 import { CourseDashboardScreen } from './components/CourseDashboardScreen';
 import {
   AboutPage,
@@ -40,7 +41,7 @@ import {
   TestSummary,
   User,
 } from './types';
-import { ArrowLeft, Plus } from 'lucide-react';
+import { AlertCircle, ArrowLeft, Plus, RefreshCw, X } from 'lucide-react';
 
 export default function App() {
   const isOnline = useOnlineStatus();
@@ -62,8 +63,11 @@ export default function App() {
 
   const [activeLecture, setActiveLecture] = useState<StudyMaterial | null>(null);
   const [activePdf, setActivePdf] = useState<StudyMaterial | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [isSyncing, setIsSyncing] = useState(false);
 
   const loadDashboardData = useCallback(async () => {
+    setIsSyncing(true);
     try {
       const [coursesRes, matsRes, testsRes, liveRes, notifRes, progRes] = await Promise.all([
         apiRequest<{ courses: Course[] }>('/api/courses'),
@@ -81,8 +85,13 @@ export default function App() {
       setUnreadCount(notifRes.unreadCount);
       setProgress(progRes.summary);
       setContinueLearning(progRes.continueLearning);
-    } catch {
-      // ignore transient fetch errors
+      setSyncError(null);
+    } catch (err) {
+      setSyncError(
+        err instanceof Error ? err.message : 'Failed to load batch content from Supabase cloud. Please retry.'
+      );
+    } finally {
+      setIsSyncing(false);
     }
   }, []);
 
@@ -100,9 +109,17 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (user) {
-      loadDashboardData();
-    }
+    if (!user) return;
+    loadDashboardData();
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        loadDashboardData();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [user, loadDashboardData]);
 
   const handleLogout = async () => {
@@ -179,9 +196,10 @@ export default function App() {
 
   if (authChecking) {
     return (
-      <div className="min-h-screen bg-[#0A192F] text-white flex flex-col items-center justify-center gap-3">
-        <div className="w-10 h-10 rounded-full border-3 border-amber-400 border-t-transparent animate-spin" />
-        <div className="font-display text-sm font-semibold text-amber-400">Loading ABHAY BATCH...</div>
+      <div className="min-h-screen bg-[#0A192F] text-white flex flex-col items-center justify-center gap-4 px-6">
+        <BrandMark size="lg" />
+        <div className="w-7 h-7 rounded-full border-2 border-amber-400 border-t-transparent animate-spin" />
+        <div className="font-display text-sm font-semibold text-amber-400">Loading Prime Study...</div>
       </div>
     );
   }
@@ -204,8 +222,6 @@ export default function App() {
       ? courses.find((c) => c.id === screen.courseId) || primaryCourse
       : primaryCourse;
 
-  const lectures = materials.filter((m) => m.category === 'lectures');
-  const dpps = materials.filter((m) => m.category === 'dpps');
   const ebooks = materials.filter((m) => m.category === 'ebooks');
 
   return (
@@ -216,22 +232,45 @@ export default function App() {
         </div>
       )}
 
+      {syncError && screen.name !== 'admin' && (
+        <div className="fixed top-16 left-4 right-4 z-40 max-w-2xl mx-auto rounded-xl bg-red-50 border border-red-300 text-red-900 px-3.5 py-2.5 text-xs shadow-lg flex items-start gap-2.5">
+          <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+          <div className="flex-1 min-w-0">
+            <div className="font-bold">Cloud Sync Error</div>
+            <div className="text-red-700 break-words">{syncError}</div>
+          </div>
+          <button
+            type="button"
+            onClick={loadDashboardData}
+            disabled={isSyncing}
+            className="px-2.5 py-1 rounded-lg bg-red-600 text-white font-semibold flex items-center gap-1 shrink-0 disabled:opacity-60"
+          >
+            <RefreshCw className={`w-3 h-3 ${isSyncing ? 'animate-spin' : ''}`} />
+            <span>Retry</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSyncError(null)}
+            aria-label="Dismiss sync error"
+            className="p-1 text-red-400 hover:text-red-700 shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {screen.name === 'home' && (
         <HomeScreen
           user={user}
           course={primaryCourse}
           progress={progress}
           continueLearning={continueLearning}
-          recentLectures={lectures}
-          upcomingTests={tests}
-          dppUpdates={dpps}
           announcements={notifications}
           unreadCount={unreadCount}
           onOpenNotifications={() => setNotifOpen(true)}
           onOpenDrawer={() => setDrawerOpen(true)}
           onNavigate={setScreen}
           onPlayLecture={(lec) => setActiveLecture(lec)}
-          onOpenMaterial={(mat) => setActivePdf(mat)}
           onAddContent={isAdmin ? openAdmin : undefined}
         />
       )}

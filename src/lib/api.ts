@@ -19,7 +19,7 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
   if (!headers.has('Content-Type') && options.body && typeof options.body === 'string') {
     headers.set('Content-Type', 'application/json');
   }
-  headers.set('X-Requested-With', 'ABHAY-BATCH-APP');
+  headers.set('X-Requested-With', 'PRIME-STUDY-APP');
   if (inMemoryToken) {
     headers.set('Authorization', `Bearer ${inMemoryToken}`);
   }

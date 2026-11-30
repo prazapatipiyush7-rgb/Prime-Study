@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 
-export const ABHAY_LOGO_PATH = '/src/assets/images/abhay_batch_logo_1795701898777.jpg';
+export const PRIME_STUDY_LOGO_PATH = '/assets/aistudio/IMG_20261130_150159_fd398ca7.jpg';
 
 export const BrandMark: React.FC<{ size?: 'sm' | 'md' | 'lg'; className?: string }> = ({
   size = 'md',
@@ -8,36 +8,31 @@ export const BrandMark: React.FC<{ size?: 'sm' | 'md' | 'lg'; className?: string
 }) => {
   const [imgError, setImgError] = useState(false);
   const dim =
-    size === 'sm' ? 'w-9 h-9 rounded-xl' : size === 'lg' ? 'w-16 h-16 rounded-2xl' : 'w-11 h-11 rounded-xl';
+    size === 'sm' ? 'w-10 h-10 rounded-xl' : size === 'lg' ? 'w-20 h-20 rounded-2xl' : 'w-12 h-12 rounded-xl';
 
   if (imgError) {
     return (
       <div
-        className={`${dim} bg-[#0A192F] border border-amber-400/50 flex items-center justify-center shrink-0 ${className}`}
-        aria-label="ABHAY BATCH logo"
+        className={`${dim} bg-[#12151B] border border-amber-400/50 flex items-center justify-center shrink-0 ${className}`}
+        aria-label="Prime Study logo"
       >
-        <svg viewBox="0 0 64 64" className="w-7 h-7">
-          <path
-            d="M32 6L52 14V31C52 44 43 54 32 58C21 54 12 44 12 31V14L32 6Z"
-            fill="#112240"
-            stroke="#F59E0B"
-            strokeWidth="3"
-          />
-          <path d="M20 30C25 30 29 33 31 36V48C28 45 24 43 20 43V30Z" fill="#FFFFFF" />
-          <path d="M44 30C39 30 35 33 33 36V48C36 45 40 43 44 43V30Z" fill="#F59E0B" />
-        </svg>
+        <span className="font-display font-bold text-amber-400 text-sm tracking-tight">PS</span>
       </div>
     );
   }
 
   return (
-    <img
-      src={ABHAY_LOGO_PATH}
-      alt="ABHAY BATCH Logo"
-      referrerPolicy="no-referrer"
-      onError={() => setImgError(true)}
-      className={`${dim} object-cover border border-amber-400/40 shrink-0 ${className}`}
-    />
+    <div
+      className={`${dim} bg-[#12151B] border border-amber-400/40 overflow-hidden flex items-center justify-center shrink-0 ${className}`}
+    >
+      <img
+        src={PRIME_STUDY_LOGO_PATH}
+        alt="Prime Study Logo"
+        referrerPolicy="no-referrer"
+        onError={() => setImgError(true)}
+        className="w-full h-full object-contain"
+      />
+    </div>
   );
 };
 
@@ -59,7 +54,7 @@ export const StudentAvatar: React.FC<{
     .filter(Boolean)
     .slice(0, 2)
     .map((p) => p[0]?.toUpperCase() || '')
-    .join('') || 'AB';
+    .join('') || 'PS';
 
   if (avatarUrl && !failed) {
     return (

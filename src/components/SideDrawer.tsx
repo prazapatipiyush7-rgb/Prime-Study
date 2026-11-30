@@ -38,7 +38,7 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({ open, user, onClose, onN
   // 6. Study Materials
   // 7. Help & Support
   // 8. Contact Us
-  // 9. About ABHAY BATCH
+  // 9. About Prime Study
   // 10. Settings
   // 11. Privacy Policy
   // 12. Terms & Conditions
@@ -57,7 +57,7 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({ open, user, onClose, onN
     { label: 'Study Materials', icon: FileText, action: () => onNavigate({ name: 'study_materials_hub' }) },
     { label: 'Help & Support', icon: HelpCircle, action: () => onNavigate({ name: 'help_support' }) },
     { label: 'Contact Us', icon: PhoneCall, action: () => onNavigate({ name: 'contact_us' }) },
-    { label: 'About ABHAY BATCH', icon: Info, action: () => onNavigate({ name: 'about' }) },
+    { label: 'About Prime Study', icon: Info, action: () => onNavigate({ name: 'about' }) },
     { label: 'Settings', icon: Settings, action: () => onNavigate({ name: 'settings' }) },
     { label: 'Privacy Policy', icon: Shield, action: () => onNavigate({ name: 'privacy_policy' }) },
     { label: 'Terms & Conditions', icon: Scale, action: () => onNavigate({ name: 'terms' }) },
@@ -73,7 +73,7 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({ open, user, onClose, onN
           <div className="flex items-center gap-3">
             <BrandMark size="sm" />
             <div>
-              <div className="font-display text-sm font-bold tracking-wide text-white">ABHAY BATCH</div>
+              <div className="font-display text-sm font-bold tracking-wide text-white">Prime Study</div>
               <div className="text-[11px] text-amber-400">Class 10th</div>
             </div>
           </div>

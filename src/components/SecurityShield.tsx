@@ -136,7 +136,7 @@ export const SecurityShield: React.FC<SecurityShieldProps> = ({ children }) => {
             Protected Educational Content
           </h2>
           <p className="text-sm text-slate-300 max-w-sm leading-relaxed">
-            Screen capture, recording, and multi-window projection are strictly prohibited by ABHAY BATCH DRM policy.
+            Screen capture, recording, and multi-window projection are strictly prohibited by Prime Study DRM policy.
           </p>
           <div className="mt-6 px-4 py-2.5 rounded-xl bg-white/10 border border-white/20 text-xs text-amber-400 font-semibold shadow-md">
             Tap anywhere or return to the app window to continue.
