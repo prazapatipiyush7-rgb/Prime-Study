@@ -128,7 +128,7 @@ export function extractSession(req: Request): SessionPayload | null {
     if (verified) return verified;
   }
   const cookies = parseCookies(req.headers.cookie);
-  return verifySessionToken(cookies[COOKIE_NAME] || cookies['abhay_session']);
+  return verifySessionToken(cookies[COOKIE_NAME]);
 }
 
 export function verifyCsrfIfCookieAuth(req: Request, res: Response, next: NextFunction): void {
@@ -143,7 +143,7 @@ export function verifyCsrfIfCookieAuth(req: Request, res: Response, next: NextFu
     return;
   }
   const customHeader = req.headers['x-requested-with'];
-  if (customHeader === 'PRIME-STUDY-APP' || customHeader === 'ABHAY-BATCH-APP') {
+  if (customHeader === 'PRIME-STUDY-APP') {
     next();
     return;
   }

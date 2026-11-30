@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
@@ -9,15 +8,7 @@ export const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
 ensureDir(DATA_DIR);
 ensureDir(UPLOADS_DIR);
 
-const LEGACY_DB_PATH = path.resolve(DATA_DIR, 'abhay_batch.db');
 const DB_PATH = path.resolve(DATA_DIR, 'prime_study.db');
-if (fs.existsSync(LEGACY_DB_PATH) && !fs.existsSync(DB_PATH)) {
-  try {
-    fs.renameSync(LEGACY_DB_PATH, DB_PATH);
-  } catch {
-    fs.copyFileSync(LEGACY_DB_PATH, DB_PATH);
-  }
-}
 export const db = new DatabaseSync(DB_PATH);
 
 db.exec('PRAGMA journal_mode = WAL;');
@@ -200,11 +191,6 @@ db.exec(`
     created_at TEXT NOT NULL
   );
 `);
-
-db.prepare("UPDATE users SET batch_name = 'Prime Study' WHERE UPPER(batch_name) = 'ABHAY BATCH'").run();
-db.prepare("UPDATE users SET full_name = 'Prime Study Administrator' WHERE full_name IN ('ABHAY Administrator', 'ABHAY Admin')").run();
-db.prepare("UPDATE courses SET title = REPLACE(title, 'ABHAY BATCH', 'Prime Study') WHERE title LIKE '%ABHAY BATCH%'").run();
-db.prepare("UPDATE notifications SET title = REPLACE(title, 'ABHAY BATCH', 'Prime Study'), message = REPLACE(message, 'ABHAY BATCH', 'Prime Study') WHERE title LIKE '%ABHAY BATCH%' OR message LIKE '%ABHAY BATCH%'").run();
 
 export function generateId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(8).toString('hex')}`;

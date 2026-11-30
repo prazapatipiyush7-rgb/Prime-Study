@@ -1,4 +1,4 @@
-name: Build ABHAY BATCH Android APK
+name: Build Prime Study Android APK
 
 on:
   push:
@@ -59,7 +59,7 @@ jobs:
           node -e '
             const fs = require("node:fs");
             const pkg = {
-              name: "abhay-batch-android",
+              name: "prime-study-android",
               version: "1.0.0",
               private: true,
               dependencies: {
@@ -71,8 +71,8 @@ jobs:
               }
             };
             const cfg = {
-              appId: "edu.abhaybatch.class10",
-              appName: "ABHAY BATCH",
+              appId: "edu.primestudy.class10",
+              appName: "Prime Study",
               webDir: "www",
               server: {
                 androidScheme: "https"
@@ -100,7 +100,7 @@ jobs:
       - name: Apply native fullscreen & black status bar Android overrides
         run: |
           APP_MAIN="/tmp/cap-android/android/app/src/main"
-          PKG_DIR="$APP_MAIN/java/edu/abhaybatch/class10"
+          PKG_DIR="$APP_MAIN/java/edu/primestudy/class10"
           mkdir -p "$PKG_DIR"
           cp android-overrides/MainActivity.java "$PKG_DIR/MainActivity.java"
 
@@ -210,7 +210,7 @@ jobs:
 
           TAG="debug-apk-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
           NOTES=$(printf '%s\n' \
-            "Automatically generated debug APK for **ABHAY BATCH** (Class 10th)." \
+            "Automatically generated debug APK for **Prime Study** (Class 10th)." \
             "" \
             "- **Built by:** GitHub Actions" \
             "- **Run Number:** ${GITHUB_RUN_NUMBER}" \
