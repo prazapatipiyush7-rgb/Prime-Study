@@ -104,6 +104,40 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [needsPasscodeReauth, setNeedsPasscodeReauth] = useState(false);
+  const [reauthPasscode, setReauthPasscode] = useState('');
+  const [reauthing, setReauthing] = useState(false);
+
+  const reportError = (err: unknown, fallback: string) => {
+    const msg = err instanceof Error ? err.message : fallback;
+    if (msg.includes('ADMIN_CLOUD_SESSION_EXPIRED')) {
+      setNeedsPasscodeReauth(true);
+      setError('Verify your Server Admin Passcode below to sync or publish changes to Supabase.');
+      return;
+    }
+    setError(msg);
+  };
+
+  const handleReauthAdminPasscode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reauthPasscode.trim()) return;
+    setReauthing(true);
+    setError(null);
+    try {
+      await apiRequest('/api/admin/login', {
+        method: 'POST',
+        body: JSON.stringify({ passcode: reauthPasscode.trim() }),
+      });
+      setNeedsPasscodeReauth(false);
+      setReauthPasscode('');
+      setFeedback('Admin cloud write session re-verified! You can now publish or edit content.');
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Invalid Server Admin Passcode.');
+    } finally {
+      setReauthing(false);
+    }
+  };
 
   useEffect(() => {
     if (initialTab) setTab(initialTab);
@@ -266,7 +300,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         await openStudentActivity(selectedStudentId);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to sync student activity with Supabase.');
+      reportError(err, 'Unable to sync student activity with Supabase.');
     } finally {
       setIsSyncingStudents(false);
     }
@@ -553,7 +587,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       const msg =
         err instanceof Error ? err.message : 'Upload failed. Please check Supabase RLS permissions and try again.';
       setMaterialError(msg);
-      setError(msg);
+      reportError(err, msg);
     } finally {
       setIsPublishingMaterial(false);
     }
@@ -907,6 +941,35 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       </header>
 
       <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5 space-y-5">
+        {needsPasscodeReauth && (
+          <form
+            onSubmit={handleReauthAdminPasscode}
+            className="rounded-2xl bg-[#0A192F] text-white border border-amber-400/50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-amber-400">Admin Cloud Write Verification</div>
+              <div className="text-xs text-slate-300 mt-0.5">
+                Enter your Server Admin Passcode once to re-enable Supabase cloud uploads &amp; edits after app restart.
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <input
+                type="password"
+                value={reauthPasscode}
+                onChange={(e) => setReauthPasscode(e.target.value)}
+                placeholder="Server Admin Passcode"
+                className="h-10 px-3 rounded-xl bg-white/10 border border-white/20 text-xs text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-amber-400"
+              />
+              <button
+                type="submit"
+                disabled={reauthing || !reauthPasscode.trim()}
+                className="h-10 px-4 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold shrink-0 disabled:opacity-50"
+              >
+                {reauthing ? 'Verifying...' : 'Verify'}
+              </button>
+            </div>
+          </form>
+        )}
         {error && (
           <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 flex items-start gap-2.5 text-xs font-medium text-red-800">
             <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
@@ -988,6 +1051,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               }`}
                             >
                               {studentActivity.student.is_active === 1 ? 'Active' : 'Suspended'}
+                            </span>
+                            <span
+                              className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
+                                studentActivity.student.batch_unlocked === 1
+                                  ? 'bg-amber-400 text-[#0A192F]'
+                                  : 'bg-white/10 text-slate-300'
+                              }`}
+                            >
+                              {studentActivity.student.batch_unlocked === 1 ? 'Batch Unlocked' : 'Batch Locked'}
                             </span>
                             {studentActivity.cloudSynced && (
                               <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-amber-400/20 text-amber-300">
@@ -1251,6 +1323,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                 }`}
                               >
                                 {s.is_active === 1 ? 'Active' : 'Suspended'}
+                              </span>
+                              <span
+                                className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
+                                  s.batch_unlocked === 1
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : 'bg-slate-100 text-slate-600'
+                                }`}
+                              >
+                                {s.batch_unlocked === 1 ? 'Unlocked' : 'Locked'}
                               </span>
                             </div>
                             <div className="text-xs text-slate-500 tabular-nums break-all">

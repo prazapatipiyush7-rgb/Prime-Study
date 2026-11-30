@@ -27,6 +27,8 @@ db.exec(`
     class_name TEXT NOT NULL DEFAULT '10th',
     batch_name TEXT NOT NULL DEFAULT 'Prime Study',
     is_active INTEGER NOT NULL DEFAULT 1,
+    batch_unlocked INTEGER NOT NULL DEFAULT 0,
+    active_session_token TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
@@ -50,7 +52,7 @@ db.exec(`
     description TEXT NOT NULL,
     banner_url TEXT NOT NULL,
     logo_url TEXT NOT NULL,
-    price_label TEXT NOT NULL DEFAULT 'Included in Batch',
+    price_label TEXT NOT NULL DEFAULT 'Purchase',
     is_active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -191,6 +193,14 @@ db.exec(`
     created_at TEXT NOT NULL
   );
 `);
+
+const userColumns = (db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>).map((c) => c.name);
+if (!userColumns.includes('batch_unlocked')) {
+  db.exec('ALTER TABLE users ADD COLUMN batch_unlocked INTEGER NOT NULL DEFAULT 0;');
+}
+if (!userColumns.includes('active_session_token')) {
+  db.exec("ALTER TABLE users ADD COLUMN active_session_token TEXT NOT NULL DEFAULT '';");
+}
 
 export function generateId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(8).toString('hex')}`;

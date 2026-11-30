@@ -1,14 +1,22 @@
 import React, { useState } from 'react';
 
 export const PRIME_STUDY_LOGO_PATH = '/assets/aistudio/IMG_20261130_150159_fd398ca7.jpg';
+export const DEFAULT_COURSE_TITLE = '10th Abhay Batch 2027';
+export const DEFAULT_COURSE_BANNER = '/assets/aistudio/7275359_125_abhay_10th_banner_app_2026_cd7af1a2.png';
 
-export const BrandMark: React.FC<{ size?: 'sm' | 'md' | 'lg'; className?: string }> = ({
+export const BrandMark: React.FC<{ size?: 'sm' | 'md' | 'lg' | 'splash'; className?: string }> = ({
   size = 'md',
   className = '',
 }) => {
   const [imgError, setImgError] = useState(false);
   const dim =
-    size === 'sm' ? 'w-10 h-10 rounded-xl' : size === 'lg' ? 'w-20 h-20 rounded-2xl' : 'w-12 h-12 rounded-xl';
+    size === 'sm'
+      ? 'w-10 h-10 rounded-xl'
+      : size === 'lg'
+        ? 'w-20 h-20 rounded-2xl'
+        : size === 'splash'
+          ? 'w-40 h-40 sm:w-44 sm:h-44 max-w-[176px] max-h-[176px] p-2.5 rounded-3xl shadow-2xl'
+          : 'w-12 h-12 rounded-xl';
 
   if (imgError) {
     return (
@@ -16,7 +24,9 @@ export const BrandMark: React.FC<{ size?: 'sm' | 'md' | 'lg'; className?: string
         className={`${dim} bg-[#12151B] border border-amber-400/50 flex items-center justify-center shrink-0 ${className}`}
         aria-label="Prime Study logo"
       >
-        <span className="font-display font-bold text-amber-400 text-sm tracking-tight">PS</span>
+        <span className={`font-display font-bold text-amber-400 tracking-tight ${size === 'splash' ? 'text-4xl' : 'text-sm'}`}>
+          PS
+        </span>
       </div>
     );
   }

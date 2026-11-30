@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ArrowLeft, CheckCircle2, Download, FileText, Play, Plus, Video } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, Download, FileText, KeyRound, Lock, Play, Plus, Video } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { MaterialCategory, StudyMaterial } from '../types';
 
@@ -8,6 +8,8 @@ interface StudySectionScreenProps {
   title: string;
   materials: StudyMaterial[];
   isAdmin?: boolean;
+  isBatchUnlocked?: boolean;
+  onRequestUnlock?: () => void;
   onBack: () => void;
   onPlayLecture: (lecture: StudyMaterial) => void;
   onOpenPdf: (material: StudyMaterial) => void;
@@ -20,12 +22,15 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
   title,
   materials,
   isAdmin = false,
+  isBatchUnlocked = false,
+  onRequestUnlock,
   onBack,
   onPlayLecture,
   onOpenPdf,
   onRefresh,
   onAddContent,
 }) => {
+  const hasAccess = isAdmin || isBatchUnlocked;
   const [selectedSubject, setSelectedSubject] = useState<string>('All');
   const [togglingId, setTogglingId] = useState<string | null>(null);
 
@@ -82,46 +87,64 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
       </header>
 
       <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5 space-y-5">
-        {subjects.length > 1 && (
-          <div className="flex flex-wrap items-center gap-2">
-            {subjects.map((subj) => (
-              <button
-                key={subj}
-                type="button"
-                onClick={() => setSelectedSubject(subj)}
-                className={`min-h-[40px] px-3.5 sm:px-4 py-1.5 rounded-xl text-xs font-semibold transition ${
-                  selectedSubject === subj
-                    ? 'bg-[#0A192F] text-amber-400'
-                    : 'bg-white border border-slate-200 text-slate-700 hover:border-[#0A192F]'
-                }`}
-              >
-                {subj}
-              </button>
-            ))}
-          </div>
-        )}
-
-        {visible.length === 0 ? (
-          <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center max-w-xl mx-auto">
-            <FileText className="w-9 h-9 text-slate-400 mx-auto" />
-            <h2 className="font-display text-base font-bold text-[#0A192F] mt-3">
-              No {title.toLowerCase()} available yet
-            </h2>
-            <p className="text-xs text-slate-500 mt-1">
-              Uploaded {title.toLowerCase()} will appear here once added.
+        {!hasAccess ? (
+          <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center max-w-xl mx-auto space-y-3">
+            <Lock className="w-9 h-9 text-amber-500 mx-auto" />
+            <h2 className="font-display text-base sm:text-lg font-bold text-[#0A192F]">{title} Locked</h2>
+            <p className="text-xs text-slate-500">
+              Enter your Prime Study Access Key to unlock and view {title.toLowerCase()}.
             </p>
-            {isAdmin && onAddContent && (
-              <button
-                type="button"
-                onClick={onAddContent}
-                className="mt-4 min-h-[42px] px-5 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold inline-flex items-center gap-1.5"
-              >
-                <Plus className="w-4 h-4" />
-                <span>Add {title}</span>
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => onRequestUnlock?.()}
+              className="min-h-[42px] px-5 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold inline-flex items-center gap-1.5"
+            >
+              <KeyRound className="w-4 h-4" />
+              <span>Purchase</span>
+            </button>
           </div>
         ) : (
+          <>
+            {subjects.length > 1 && (
+              <div className="flex flex-wrap items-center gap-2">
+                {subjects.map((subj) => (
+                  <button
+                    key={subj}
+                    type="button"
+                    onClick={() => setSelectedSubject(subj)}
+                    className={`min-h-[40px] px-3.5 sm:px-4 py-1.5 rounded-xl text-xs font-semibold transition ${
+                      selectedSubject === subj
+                        ? 'bg-[#0A192F] text-amber-400'
+                        : 'bg-white border border-slate-200 text-slate-700 hover:border-[#0A192F]'
+                    }`}
+                  >
+                    {subj}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {visible.length === 0 ? (
+              <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center max-w-xl mx-auto">
+                <FileText className="w-9 h-9 text-slate-400 mx-auto" />
+                <h2 className="font-display text-base font-bold text-[#0A192F] mt-3">
+                  No {title.toLowerCase()} available yet
+                </h2>
+                <p className="text-xs text-slate-500 mt-1">
+                  Uploaded {title.toLowerCase()} will appear here once added.
+                </p>
+                {isAdmin && onAddContent && (
+                  <button
+                    type="button"
+                    onClick={onAddContent}
+                    className="mt-4 min-h-[42px] px-5 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>Add {title}</span>
+                  </button>
+                )}
+              </div>
+            ) : (
           <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-4">
             {visible.map((item) => {
               const isLecture = item.category === 'lectures';
@@ -221,6 +244,8 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
               );
             })}
           </div>
+            )}
+          </>
         )}
       </main>
     </div>

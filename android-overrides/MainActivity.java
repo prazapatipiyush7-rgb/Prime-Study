@@ -30,6 +30,11 @@ public class MainActivity extends BridgeActivity {
     public void setFullscreen(final boolean fullscreen) {
       runOnUiThread(() -> applyImmersiveFullscreen(fullscreen));
     }
+
+    @JavascriptInterface
+    public void exitApp() {
+      runOnUiThread(() -> finish());
+    }
   }
 
   @Override
@@ -54,6 +59,13 @@ public class MainActivity extends BridgeActivity {
               null
             );
           }
+          return;
+        }
+        if (getBridge() != null && getBridge().getWebView() != null) {
+          getBridge().getWebView().evaluateJavascript(
+            "window.dispatchEvent(new CustomEvent('prime-study-hardware-back'));",
+            null
+          );
           return;
         }
         setEnabled(false);

@@ -33,7 +33,31 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
   const contentType = res.headers.get('content-type') || '';
   if (!res.ok) {
     if (contentType.includes('application/json')) {
-      const data = await res.json();
+      const data = (await res.json()) as { error?: string; code?: string };
+      if (
+        res.status === 401 &&
+        (data.code === 'SESSION_REPLACED' ||
+          String(data.error || '').toLowerCase().includes('signed in on another device'))
+      ) {
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('prime-study-session-replaced', {
+              detail: {
+                message:
+                  data.error ||
+                  'You have been logged out because your account was signed in on another device.',
+              },
+            })
+          );
+        }
+      }
+      if (res.status === 403 && data.code === 'BATCH_LOCKED' && typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('prime-study-batch-locked', {
+            detail: { message: data.error || 'Please enter your Access Key to unlock study resources.' },
+          })
+        );
+      }
       throw new Error(data.error || `Request failed (${res.status})`);
     }
     if (res.status === 404 && path.startsWith('/api/')) {

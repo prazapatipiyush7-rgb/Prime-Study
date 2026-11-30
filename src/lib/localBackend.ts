@@ -17,6 +17,18 @@ import {
   TestSummary,
   User,
 } from '../types';
+import {
+  clearDeviceSessionToken,
+  loadDeviceSessionToken,
+  loadNativeDbState,
+  saveDeviceSessionToken,
+  saveNativeDbState,
+} from './persistentSession';
+import {
+  fetchUserProfileFromSupabase,
+  signOutSupabaseClient,
+  syncUserProfileToSupabase,
+} from './supabaseClient';
 import { sendOtpViaSupabase, verifyOtpViaSupabase } from './supabaseOtp';
 import {
   deleteBatchEntity,
@@ -27,10 +39,52 @@ import {
   verifyBatchAdminPasscode,
 } from './supabaseBatch';
 
+const DEFAULT_COURSE_TITLE = '10th Abhay Batch 2027';
+const DEFAULT_COURSE_BANNER = '/assets/aistudio/7275359_125_abhay_10th_banner_app_2026_cd7af1a2.png';
+
 function normalizeBrandText(value: unknown): string {
-  return String(value ?? '')
+  const raw = String(value ?? '');
+  if (/10th\s+Abhay\s+Batch\s+2027/i.test(raw)) {
+    return raw;
+  }
+  return raw
     .replace(/ABHAY\s+BATCH/gi, 'Prime Study')
     .replace(/Abhay\s+Batch/gi, 'Prime Study');
+}
+
+function normalizeCourseTitle(value: unknown, courseId?: unknown): string {
+  const raw = String(value ?? '').trim();
+  if (
+    courseId === 'crs_2241258512c60d3e' ||
+    !raw ||
+    raw === 'Prime Study Class 10th' ||
+    /^ABHAY\s+BATCH$/i.test(raw)
+  ) {
+    return DEFAULT_COURSE_TITLE;
+  }
+  return raw;
+}
+
+function normalizeCourseBanner(value: unknown): string {
+  const raw = String(value ?? '').trim();
+  return raw || DEFAULT_COURSE_BANNER;
+}
+
+function normalizePriceLabel(raw: unknown): string {
+  const val = String(raw || '').trim();
+  if (!val || /free/i.test(val) || /included/i.test(val)) {
+    return 'Purchase';
+  }
+  return val;
+}
+
+function generateSessionUuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}-${Math.random()
+    .toString(36)
+    .slice(2, 10)}`;
 }
 
 interface StoredUser extends User {
@@ -98,6 +152,7 @@ interface StoredSupportTicket {
 interface MemoryDatabase {
   users: StoredUser[];
   currentUserId: string | null;
+  currentDeviceSessionToken: string;
   otps: StoredOtp[];
   courses: Course[];
   materials: StudyMaterial[];
@@ -135,7 +190,28 @@ function normalizeMobile(raw: string): string {
 
 function sanitizeUser(u: StoredUser): User {
   const { password: _pw, ...rest } = u;
-  return rest;
+  return {
+    ...rest,
+    batchUnlocked: u.role === 'admin' || Boolean(u.batchUnlocked),
+    activeSessionToken: u.activeSessionToken || '',
+  };
+}
+
+function isStoredUserUnlocked(user: StoredUser): boolean {
+  return user.role === 'admin' || Boolean(user.batchUnlocked);
+}
+
+function assertBatchUnlockedLocal(user: StoredUser): void {
+  if (!isStoredUserUnlocked(user)) {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('prime-study-batch-locked', {
+          detail: { message: 'Please enter your Access Key to unlock study resources.' },
+        })
+      );
+    }
+    throw new Error('Batch locked. Enter your Access Key to unlock all study resources.');
+  }
 }
 
 function computeEffectiveStatus(row: {
@@ -161,6 +237,7 @@ function createInitialDb(): MemoryDatabase {
   return {
     users: [],
     currentUserId: null,
+    currentDeviceSessionToken: '',
     otps: [],
     courses: [],
     materials: [],
@@ -178,14 +255,95 @@ function createInitialDb(): MemoryDatabase {
   };
 }
 
-// Pure in-memory session state — zero localStorage / sessionStorage usage
+// Persistent IndexedDB-backed session state — zero localStorage / sessionStorage usage
 const memoryDb: MemoryDatabase = createInitialDb();
 let activeAdminPasscodeMemory = '';
+let hydratedFromDisk = false;
+let hydratePromise: Promise<void> | null = null;
+
+async function ensureHydrated(): Promise<void> {
+  if (hydratedFromDisk) return;
+  if (hydratePromise) return hydratePromise;
+  hydratePromise = (async () => {
+    const [savedState, savedToken] = await Promise.all([
+      loadNativeDbState<{
+        users?: StoredUser[];
+        currentUserId?: string | null;
+        currentDeviceSessionToken?: string;
+        progress?: StoredProgress[];
+        attempts?: StoredAttempt[];
+        downloads?: StoredDownload[];
+        purchases?: (PurchaseItem & { user_id: string })[];
+        certificates?: (CertificateItem & { user_id: string })[];
+        notificationReads?: { user_id: string; notification_id: string }[];
+        reminders?: { user_id: string; live_class_id: string }[];
+        tickets?: StoredSupportTicket[];
+        otps?: StoredOtp[];
+      }>(),
+      loadDeviceSessionToken(),
+    ]);
+
+    if (savedState) {
+      if (Array.isArray(savedState.users)) memoryDb.users = savedState.users;
+      if (savedState.currentUserId !== undefined) memoryDb.currentUserId = savedState.currentUserId;
+      if (typeof savedState.currentDeviceSessionToken === 'string') {
+        memoryDb.currentDeviceSessionToken = savedState.currentDeviceSessionToken;
+      }
+      if (Array.isArray(savedState.progress)) memoryDb.progress = savedState.progress;
+      if (Array.isArray(savedState.attempts)) memoryDb.attempts = savedState.attempts;
+      if (Array.isArray(savedState.downloads)) memoryDb.downloads = savedState.downloads;
+      if (Array.isArray(savedState.purchases)) memoryDb.purchases = savedState.purchases;
+      if (Array.isArray(savedState.certificates)) memoryDb.certificates = savedState.certificates;
+      if (Array.isArray(savedState.notificationReads)) memoryDb.notificationReads = savedState.notificationReads;
+      if (Array.isArray(savedState.reminders)) memoryDb.reminders = savedState.reminders;
+      if (Array.isArray(savedState.tickets)) memoryDb.tickets = savedState.tickets;
+      if (Array.isArray(savedState.otps)) memoryDb.otps = savedState.otps;
+    }
+
+    if (savedToken && !memoryDb.currentDeviceSessionToken) {
+      memoryDb.currentDeviceSessionToken = savedToken;
+    }
+    hydratedFromDisk = true;
+  })();
+  return hydratePromise;
+}
+
+async function persistNativeState(): Promise<void> {
+  await saveNativeDbState({
+    users: memoryDb.users,
+    currentUserId: memoryDb.currentUserId,
+    currentDeviceSessionToken: memoryDb.currentDeviceSessionToken,
+    progress: memoryDb.progress,
+    attempts: memoryDb.attempts,
+    downloads: memoryDb.downloads,
+    purchases: memoryDb.purchases,
+    certificates: memoryDb.certificates,
+    notificationReads: memoryDb.notificationReads,
+    reminders: memoryDb.reminders,
+    tickets: memoryDb.tickets,
+    otps: memoryDb.otps,
+  });
+}
 
 function requireCurrentUser(db: MemoryDatabase): StoredUser {
   const user = db.users.find((u) => u.id === db.currentUserId && u.isActive);
   if (!user) {
     throw new Error('Authentication required');
+  }
+  if (
+    user.role === 'student' &&
+    user.activeSessionToken &&
+    db.currentDeviceSessionToken &&
+    user.activeSessionToken !== db.currentDeviceSessionToken
+  ) {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('prime-study-session-replaced', {
+          detail: { message: 'You have been logged out because your account was signed in on another device.' },
+        })
+      );
+    }
+    throw new Error('You have been logged out because your account was signed in on another device.');
   }
   return user;
 }
@@ -202,7 +360,7 @@ function requireCloudAdminPasscode(db: MemoryDatabase): string {
   requireAdminUser(db);
   const passcode = activeAdminPasscodeMemory.trim();
   if (!passcode) {
-    throw new Error('Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.');
+    throw new Error('ADMIN_CLOUD_SESSION_EXPIRED: Please verify your Server Admin Passcode to publish cloud updates.');
   }
   return passcode;
 }
@@ -231,6 +389,8 @@ interface LocalStudentActivitySnapshot {
     class_name: string;
     batch_name: string;
     is_active: number;
+    batch_unlocked?: number;
+    active_session_token?: string;
     created_at: string;
   };
   watchedLectures: StudentWatchedLecture[];
@@ -314,6 +474,8 @@ function buildLocalStudentSnapshot(db: MemoryDatabase, userId: string): LocalStu
       class_name: user.className,
       batch_name: normalizeBrandText(user.batchName || 'Prime Study'),
       is_active: user.isActive ? 1 : 0,
+      batch_unlocked: user.batchUnlocked ? 1 : 0,
+      active_session_token: user.activeSessionToken || '',
       created_at: user.createdAt,
     },
     watchedLectures,
@@ -324,10 +486,25 @@ function buildLocalStudentSnapshot(db: MemoryDatabase, userId: string): LocalStu
 }
 
 async function syncSingleStudentToCloud(db: MemoryDatabase, userId: string): Promise<boolean> {
-  const passcode = activeAdminPasscodeMemory.trim();
-  if (!passcode) return false;
   const snapshot = buildLocalStudentSnapshot(db, userId);
   if (!snapshot) return false;
+
+  await syncUserProfileToSupabase({
+    id: snapshot.student.id,
+    student_code: snapshot.student.student_code,
+    full_name: snapshot.student.full_name,
+    mobile: snapshot.student.mobile,
+    email: snapshot.student.email,
+    role: 'student',
+    class_name: snapshot.student.class_name,
+    batch_name: snapshot.student.batch_name,
+    batch_unlocked: snapshot.student.batch_unlocked === 1,
+    active_session_token: snapshot.student.active_session_token || '',
+    updated_at: snapshot.syncedAt,
+  }).catch(() => {});
+
+  const passcode = activeAdminPasscodeMemory.trim();
+  if (!passcode) return false;
   await upsertBatchEntity(passcode, 'notification', {
     id: `stu_act_${userId}`,
     user_id: '__student_activity__',
@@ -358,10 +535,17 @@ function mergeRemoteSnapshotIntoMemory(db: MemoryDatabase, snapshot: LocalStuden
       className: st.class_name || '10th',
       batchName: normalizeBrandText(st.batch_name || 'Prime Study'),
       isActive: st.is_active !== 0,
+      batchUnlocked: st.batch_unlocked === 1,
+      activeSessionToken: st.active_session_token || '',
       createdAt: st.created_at || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
     db.users.push(user);
+  } else {
+    if (st.batch_unlocked === 1) user.batchUnlocked = true;
+    if (st.active_session_token && snapshot.syncedAt > (user.updatedAt || '')) {
+      user.activeSessionToken = st.active_session_token;
+    }
   }
   const targetUserId = user.id;
 
@@ -460,13 +644,13 @@ async function syncCloudToMemoryDb(db: MemoryDatabase, forceRefresh = false): Pr
     .filter((c) => c.is_active === undefined || c.is_active === 1 || c.is_active === true)
     .map((c) => ({
       id: String(c.id),
-      title: normalizeBrandText(c.title || ''),
+      title: normalizeCourseTitle(c.title, c.id),
       class_name: String(c.class_name || '10th'),
       academic_session: String(c.academic_session || ''),
-      description: normalizeBrandText(c.description || ''),
-      banner_url: String(c.banner_url || ''),
+      description: String(c.description || ''),
+      banner_url: normalizeCourseBanner(c.banner_url),
       logo_url: String(c.logo_url || ''),
-      price_label: String(c.price_label || ''),
+      price_label: normalizePriceLabel(c.price_label),
       is_active: c.is_active ?? 1,
       created_at: String(c.created_at || ''),
       updated_at: String(c.updated_at || ''),
@@ -612,6 +796,7 @@ export function generateLocalPdfBlob(materialId: string): Blob {
 }
 
 export async function localApiRequest<T>(rawPath: string, options: RequestInit = {}): Promise<T> {
+  await ensureHydrated();
   const method = (options.method || 'GET').toUpperCase();
   const [pathname, queryStr] = rawPath.split('?');
   const params = new URLSearchParams(queryStr || '');
@@ -692,49 +877,83 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     if (fullName.length < 2) throw new Error('Enter your full name.');
     if (!/^\d{10}$/.test(mobile)) throw new Error('Enter a valid 10-digit mobile number.');
     if (password.length < 6) throw new Error('Password must be at least 6 characters.');
-    if (db.users.some((u) => u.mobile === mobile)) throw new Error('Mobile number already registered.');
 
     await verifyAndConsumeOtp(mobile, 'signup', otp, sessionId);
 
-    const newUser: StoredUser = {
-      id: genId('usr'),
-      studentCode: `PRM-10-${String(db.users.length + 1).padStart(4, '0')}`,
-      fullName,
-      mobile,
-      email,
-      password,
-      role: 'student',
-      avatarUrl: '',
-      className: '10th',
-      batchName: 'Prime Study',
-      isActive: true,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
-    db.users.push(newUser);
-    db.currentUserId = newUser.id;
+    const deviceSessionToken = generateSessionUuid();
+    let user = db.users.find((u) => u.mobile === mobile);
+    if (!user) {
+      user = {
+        id: genId('usr'),
+        studentCode: `PRM-10-${String(db.users.length + 1).padStart(4, '0')}`,
+        fullName,
+        mobile,
+        email,
+        password,
+        role: 'student',
+        avatarUrl: '',
+        className: '10th',
+        batchName: 'Prime Study',
+        isActive: true,
+        batchUnlocked: false,
+        activeSessionToken: deviceSessionToken,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      db.users.push(user);
+    } else {
+      if (!user.isActive) throw new Error('Account is inactive.');
+      user.activeSessionToken = deviceSessionToken;
+      user.updatedAt = nowIso;
+    }
+
+    // Restore batch unlock if unlocked previously on another device
+    if (!user.batchUnlocked) {
+      const remoteProfile = await fetchUserProfileFromSupabase(user.id, user.mobile);
+      if (remoteProfile?.batch_unlocked) {
+        user.batchUnlocked = true;
+      } else {
+        try {
+          const cloud = await pullBatchContent(true);
+          for (const row of cloud.notifications.filter((n) => n.type === 'student_activity_sync')) {
+            const parsed = JSON.parse(row.message) as LocalStudentActivitySnapshot;
+            if (parsed.student?.mobile === user.mobile && parsed.student?.batch_unlocked === 1) {
+              user.batchUnlocked = true;
+              break;
+            }
+          }
+        } catch {
+          // ignore offline pull failure
+        }
+      }
+    }
+
+    db.currentUserId = user.id;
+    db.currentDeviceSessionToken = deviceSessionToken;
+    await saveDeviceSessionToken(deviceSessionToken);
     try {
       await syncCloudToMemoryDb(db);
     } catch {
       // Allow signup to complete; dashboard sync will surface any Supabase read error visibly
     }
     const firstCourse = db.courses[0];
-    if (firstCourse) {
+    if (firstCourse && !db.purchases.some((p) => p.user_id === user!.id && p.course_id === firstCourse.id)) {
       db.purchases.push({
         id: genId('pur'),
-        user_id: newUser.id,
+        user_id: user.id,
         course_id: firstCourse.id,
         course_title: firstCourse.title,
         class_name: firstCourse.class_name,
         academic_session: firstCourse.academic_session,
-        order_code: `ORD-${newUser.studentCode}`,
+        order_code: `ORD-${user.studentCode}`,
         amount_inr: 0,
-        status: 'Active',
+        status: user.batchUnlocked ? 'Unlocked' : 'Locked',
         purchased_at: nowIso,
       });
     }
-    syncSingleStudentToCloud(db, newUser.id).catch(() => {});
-    return { user: sanitizeUser(newUser), token: `mem_${newUser.id}` } as T;
+    await persistNativeState();
+    syncSingleStudentToCloud(db, user.id).catch(() => {});
+    return { user: sanitizeUser(user), token: `mem_${user.id}`, sessionToken: deviceSessionToken } as T;
   }
 
   if (pathname === '/api/auth/login' && method === 'POST') {
@@ -759,6 +978,8 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
           className: '10th',
           batchName: 'Prime Study',
           isActive: true,
+          batchUnlocked: false,
+          activeSessionToken: '',
           createdAt: nowIso,
           updatedAt: nowIso,
         };
@@ -768,22 +989,6 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         } catch {
           // Dashboard sync will surface any Supabase read error visibly
         }
-        const firstCourse = db.courses[0];
-        if (firstCourse) {
-          db.purchases.push({
-            id: genId('pur'),
-            user_id: user.id,
-            course_id: firstCourse.id,
-            course_title: firstCourse.title,
-            class_name: firstCourse.class_name,
-            academic_session: firstCourse.academic_session,
-            order_code: `ORD-${user.studentCode}`,
-            amount_inr: 0,
-            status: 'Active',
-            purchased_at: nowIso,
-          });
-        }
-        syncSingleStudentToCloud(db, user.id).catch(() => {});
       } else if (!user.isActive) {
         throw new Error('Account is inactive.');
       }
@@ -794,8 +999,25 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         throw new Error('Incorrect password.');
       }
     }
+
+    if (user.role === 'student' && !user.batchUnlocked) {
+      const remoteProfile = await fetchUserProfileFromSupabase(user.id, user.mobile);
+      if (remoteProfile?.batch_unlocked) {
+        user.batchUnlocked = true;
+      }
+    }
+
+    const deviceSessionToken = generateSessionUuid();
+    user.activeSessionToken = deviceSessionToken;
+    user.updatedAt = nowIso;
     db.currentUserId = user.id;
-    return { user: sanitizeUser(user), token: `mem_${user.id}` } as T;
+    db.currentDeviceSessionToken = deviceSessionToken;
+    await saveDeviceSessionToken(deviceSessionToken);
+    await persistNativeState();
+    if (user.role === 'student') {
+      syncSingleStudentToCloud(db, user.id).catch(() => {});
+    }
+    return { user: sanitizeUser(user), token: `mem_${user.id}`, sessionToken: deviceSessionToken } as T;
   }
 
   if (pathname === '/api/auth/reset-password' && method === 'POST') {
@@ -809,18 +1031,119 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     await verifyAndConsumeOtp(mobile, 'reset', otp, sessionId);
     user.password = newPassword;
     user.updatedAt = nowIso;
+    await persistNativeState();
     return { success: true, message: 'Password updated! You can now sign in.' } as T;
   }
 
   if (pathname === '/api/auth/logout' && method === 'POST') {
     db.currentUserId = null;
+    db.currentDeviceSessionToken = '';
     activeAdminPasscodeMemory = '';
+    await clearDeviceSessionToken();
+    await persistNativeState();
+    await signOutSupabaseClient();
     return { success: true } as T;
   }
 
   if (pathname === '/api/auth/me' && method === 'GET') {
     const user = requireCurrentUser(db);
+    if (user.role === 'student') {
+      const remoteProfile = await fetchUserProfileFromSupabase(user.id, user.mobile);
+      if (remoteProfile) {
+        if (remoteProfile.batch_unlocked && !user.batchUnlocked) {
+          user.batchUnlocked = true;
+          await persistNativeState();
+        }
+        if (
+          remoteProfile.active_session_token &&
+          db.currentDeviceSessionToken &&
+          remoteProfile.active_session_token !== db.currentDeviceSessionToken
+        ) {
+          db.currentUserId = null;
+          db.currentDeviceSessionToken = '';
+          await clearDeviceSessionToken();
+          await persistNativeState();
+          await signOutSupabaseClient();
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(
+              new CustomEvent('prime-study-session-replaced', {
+                detail: { message: 'You have been logged out because your account was signed in on another device.' },
+              })
+            );
+          }
+          throw new Error('You have been logged out because your account was signed in on another device.');
+        }
+      }
+    }
     return { user: sanitizeUser(user) } as T;
+  }
+
+  if (pathname === '/api/auth/session-check' && method === 'GET') {
+    const user = requireCurrentUser(db);
+    if (user.role === 'student') {
+      const remoteProfile = await fetchUserProfileFromSupabase(user.id, user.mobile);
+      if (remoteProfile) {
+        if (remoteProfile.batch_unlocked && !user.batchUnlocked) {
+          user.batchUnlocked = true;
+          await persistNativeState();
+        }
+        if (
+          remoteProfile.active_session_token &&
+          db.currentDeviceSessionToken &&
+          remoteProfile.active_session_token !== db.currentDeviceSessionToken
+        ) {
+          db.currentUserId = null;
+          db.currentDeviceSessionToken = '';
+          await clearDeviceSessionToken();
+          await persistNativeState();
+          await signOutSupabaseClient();
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(
+              new CustomEvent('prime-study-session-replaced', {
+                detail: { message: 'You have been logged out because your account was signed in on another device.' },
+              })
+            );
+          }
+          throw new Error('You have been logged out because your account was signed in on another device.');
+        }
+      }
+    }
+    return { valid: true, user: sanitizeUser(user) } as T;
+  }
+
+  if (pathname === '/api/batch/unlock' && method === 'POST') {
+    const user = requireCurrentUser(db);
+    const submittedKey = String(body.accessKey ?? body.key ?? '').trim();
+    if (!submittedKey) {
+      throw new Error('Please enter your Access Key.');
+    }
+    if (submittedKey !== 'PRIMESTUDY999+') {
+      throw new Error('Invalid Access Key. Please enter a valid Prime Study Access Key.');
+    }
+    user.batchUnlocked = true;
+    user.updatedAt = nowIso;
+    await persistNativeState();
+    await syncUserProfileToSupabase({
+      id: user.id,
+      student_code: user.studentCode,
+      full_name: user.fullName,
+      mobile: user.mobile,
+      email: user.email,
+      role: user.role,
+      class_name: user.className,
+      batch_name: user.batchName || 'Prime Study',
+      batch_unlocked: true,
+      active_session_token: user.activeSessionToken || db.currentDeviceSessionToken || '',
+      updated_at: nowIso,
+    }).catch(() => {});
+    if (user.role === 'student') {
+      syncSingleStudentToCloud(db, user.id).catch(() => {});
+    }
+    return {
+      success: true,
+      message: 'Prime Study unlocked! All study resources are now available.',
+      user: sanitizeUser(user),
+    } as T;
   }
 
   if (pathname === '/api/admin/claim' && method === 'POST') {
@@ -849,6 +1172,8 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         className: '10th',
         batchName: 'Prime Study',
         isActive: true,
+        batchUnlocked: true,
+        activeSessionToken: '',
         createdAt: nowIso,
         updatedAt: nowIso,
       };
@@ -856,6 +1181,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     } else {
       admin.fullName = 'Prime Study Administrator';
       admin.batchName = 'Prime Study';
+      admin.batchUnlocked = true;
       admin.updatedAt = nowIso;
     }
 
@@ -863,13 +1189,13 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       try {
         const cloud = await pullBatchContent(true);
         for (const c of cloud.courses) {
-          const nextTitle = normalizeBrandText(c.title || '');
-          const nextDesc = normalizeBrandText(c.description || '');
-          if (nextTitle !== c.title || nextDesc !== c.description) {
+          const nextTitle = normalizeCourseTitle(c.title, c.id);
+          const nextBanner = normalizeCourseBanner(c.banner_url);
+          if (nextTitle !== c.title || nextBanner !== c.banner_url) {
             await upsertBatchEntity(passcode, 'course', {
               ...c,
               title: nextTitle,
-              description: nextDesc,
+              banner_url: nextBanner,
               updated_at: new Date().toISOString(),
             });
           }
@@ -881,6 +1207,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     })();
 
     db.currentUserId = admin.id;
+    await persistNativeState();
     return { user: sanitizeUser(admin), token: `mem_${admin.id}` } as T;
   }
 
@@ -904,6 +1231,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     user.email = email;
     user.avatarUrl = avatarUrl;
     user.updatedAt = nowIso;
+    await persistNativeState();
     if (user.role === 'student') {
       syncSingleStudentToCloud(db, user.id).catch(() => {});
     }
@@ -931,6 +1259,9 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
 
   if (pathname === '/api/materials' && method === 'GET') {
     const user = requireCurrentUser(db);
+    if (!isStoredUserUnlocked(user)) {
+      return { materials: [], locked: true } as T;
+    }
     await syncCloudToMemoryDb(db);
     const cat = params.get('category');
     const subj = params.get('subject');
@@ -953,6 +1284,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
 
   if (pathname.startsWith('/api/materials/') && method === 'GET') {
     const user = requireCurrentUser(db);
+    assertBatchUnlockedLocal(user);
     const id = pathname.split('/').pop()!;
     await syncCloudToMemoryDb(db, true);
     const mat = db.materials.find((m) => m.id === id);
@@ -973,6 +1305,9 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
   // ==================== TESTS (SUPABASE CLOUD) ====================
   if (pathname === '/api/tests' && method === 'GET') {
     const user = requireCurrentUser(db);
+    if (!isStoredUserUnlocked(user)) {
+      return { tests: [], locked: true } as T;
+    }
     await syncCloudToMemoryDb(db);
     const tests: TestSummary[] = db.tests
       .filter((t) => t.is_published)
@@ -998,6 +1333,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
 
   if (pathname.startsWith('/api/tests/') && pathname.endsWith('/submit') && method === 'POST') {
     const user = requireCurrentUser(db);
+    assertBatchUnlockedLocal(user);
     const testId = pathname.split('/')[3];
     await syncCloudToMemoryDb(db);
     const test = db.tests.find((t) => t.id === testId);
@@ -1054,7 +1390,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
           id: genId('cert'),
           user_id: user.id,
           course_id: test.course_id,
-          course_title: 'Prime Study',
+          course_title: db.courses[0]?.title || DEFAULT_COURSE_TITLE,
           title: certTitle,
           certificate_code: certCode,
           issued_at: nowIso,
@@ -1063,6 +1399,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       }
     }
 
+    await persistNativeState();
     if (user.role === 'student') {
       syncSingleStudentToCloud(db, user.id).catch(() => {});
     }
@@ -1084,6 +1421,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
 
   if (pathname.startsWith('/api/tests/') && method === 'GET') {
     const user = requireCurrentUser(db);
+    assertBatchUnlockedLocal(user);
     const testId = pathname.split('/').pop()!;
     await syncCloudToMemoryDb(db, true);
     const test = db.tests.find((t) => t.id === testId);
@@ -1111,6 +1449,9 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
   // ==================== LIVE CLASSES (SUPABASE CLOUD) ====================
   if (pathname === '/api/live-classes' && method === 'GET') {
     const user = requireCurrentUser(db);
+    if (!isStoredUserUnlocked(user)) {
+      return { classes: [], locked: true } as T;
+    }
     await syncCloudToMemoryDb(db);
     const classes = db.liveClasses.map((lc) => ({
       ...lc,
@@ -1122,6 +1463,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
 
   if (pathname.startsWith('/api/live-classes/') && pathname.endsWith('/reminder') && method === 'POST') {
     const user = requireCurrentUser(db);
+    assertBatchUnlockedLocal(user);
     const lcId = pathname.split('/')[3];
     const existingIdx = db.reminders.findIndex((r) => r.user_id === user.id && r.live_class_id === lcId);
     let hasReminder = false;
@@ -1131,12 +1473,25 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       db.reminders.push({ user_id: user.id, live_class_id: lcId });
       hasReminder = true;
     }
+    await persistNativeState();
     return { hasReminder } as T;
   }
 
   // ==================== PROGRESS & DOWNLOADS ====================
   if (pathname === '/api/progress' && method === 'GET') {
     const user = requireCurrentUser(db);
+    if (!isStoredUserUnlocked(user)) {
+      const emptySummary: ProgressSummary = {
+        totalLectures: 0,
+        completedLectures: 0,
+        totalDpps: 0,
+        completedDpps: 0,
+        totalTests: 0,
+        attemptedTests: 0,
+        avgScorePercent: 0,
+      };
+      return { summary: emptySummary, continueLearning: [], locked: true } as T;
+    }
     await syncCloudToMemoryDb(db);
     const lectures = db.materials.filter((m) => m.category === 'lectures');
     const dpps = db.materials.filter((m) => m.category === 'dpps');
@@ -1175,6 +1530,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
 
   if (pathname === '/api/progress/lecture' && method === 'POST') {
     const user = requireCurrentUser(db);
+    assertBatchUnlockedLocal(user);
     const materialId = String(body.materialId || '');
     const watchedSeconds = Number(body.watchedSeconds || 0);
     const durationSeconds = Number(body.durationSeconds || 0);
@@ -1196,6 +1552,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         last_accessed_at: nowIso,
       });
     }
+    await persistNativeState();
     if (user.role === 'student') {
       syncSingleStudentToCloud(db, user.id).catch(() => {});
     }
@@ -1204,6 +1561,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
 
   if (pathname === '/api/progress/dpp' && method === 'POST') {
     const user = requireCurrentUser(db);
+    assertBatchUnlockedLocal(user);
     const materialId = String(body.materialId || '');
     const completed = body.completed ? 1 : 0;
     const existing = db.progress.find((p) => p.user_id === user.id && p.material_id === materialId);
@@ -1221,6 +1579,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         last_accessed_at: nowIso,
       });
     }
+    await persistNativeState();
     if (user.role === 'student') {
       syncSingleStudentToCloud(db, user.id).catch(() => {});
     }
@@ -1229,6 +1588,9 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
 
   if (pathname === '/api/downloads' && method === 'GET') {
     const user = requireCurrentUser(db);
+    if (!isStoredUserUnlocked(user)) {
+      return { downloads: [], locked: true } as T;
+    }
     const userDls = db.downloads.filter((d) => d.user_id === user.id);
     const downloads = userDls
       .map((d) => {
@@ -1241,9 +1603,11 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
 
   if (pathname === '/api/downloads' && method === 'POST') {
     const user = requireCurrentUser(db);
+    assertBatchUnlockedLocal(user);
     const materialId = String(body.materialId || '');
     if (!db.downloads.some((d) => d.user_id === user.id && d.material_id === materialId)) {
       db.downloads.push({ user_id: user.id, material_id: materialId, downloaded_at: nowIso });
+      await persistNativeState();
     }
     return { success: true } as T;
   }
@@ -1252,6 +1616,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     const user = requireCurrentUser(db);
     const matId = pathname.split('/').pop()!;
     db.downloads = db.downloads.filter((d) => !(d.user_id === user.id && d.material_id === matId));
+    await persistNativeState();
     return { success: true } as T;
   }
 
@@ -1355,6 +1720,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
           class_name: u.className,
           batch_name: normalizeBrandText(u.batchName || 'Prime Study'),
           is_active: u.isActive ? 1 : 0,
+          batch_unlocked: u.batchUnlocked ? 1 : 0,
           created_at: u.createdAt,
           watched_lectures_count: watchedLectures.length,
           completed_lectures: watchedLectures.filter((l) => l.completed).length,
@@ -1453,7 +1819,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       description: String(body.description || '').trim(),
       banner_url: bannerUrl,
       logo_url: '',
-      price_label: '',
+      price_label: 'Purchase',
       is_active: 1,
       created_at: nowIso,
       updated_at: nowIso,
@@ -1468,7 +1834,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       description: cloudRecord.description,
       banner_url: cloudRecord.banner_url,
       logo_url: '',
-      price_label: '',
+      price_label: 'Purchase',
     };
     db.courses.push(course);
     invalidateBatchPullCache();

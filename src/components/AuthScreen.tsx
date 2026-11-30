@@ -5,12 +5,14 @@ import { User } from '../types';
 import { BrandMark } from './BrandMark';
 
 interface AuthScreenProps {
-  onSuccess: (user: User) => void;
+  sessionNotice?: string | null;
+  onDismissNotice?: () => void;
+  onSuccess: (user: User, sessionToken?: string) => void;
 }
 
 type AuthTab = 'signup' | 'admin';
 
-export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess }) => {
+export const AuthScreen: React.FC<AuthScreenProps> = ({ sessionNotice, onDismissNotice, onSuccess }) => {
   const [tab, setTab] = useState<AuthTab>('signup');
 
   const [fullName, setFullName] = useState('');
@@ -91,7 +93,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess }) => {
 
     setLoading(true);
     try {
-      const res = await apiRequest<{ user: User; token: string }>('/api/auth/signup', {
+      const res = await apiRequest<{ user: User; token: string; sessionToken?: string }>('/api/auth/signup', {
         method: 'POST',
         body: JSON.stringify({
           fullName: fullName.trim() || `Student ${mobile.slice(-4)}`,
@@ -103,7 +105,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess }) => {
         }),
       });
       setAuthToken(res.token);
-      onSuccess(res.user);
+      onSuccess(res.user, res.sessionToken || res.user.activeSessionToken);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Verification failed.');
     } finally {
@@ -206,6 +208,21 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess }) => {
             </button>
           </div>
 
+          {sessionNotice && (
+            <div className="mb-4 rounded-xl bg-amber-50 border border-amber-300 px-3.5 py-3 text-xs font-semibold text-amber-900 flex items-start justify-between gap-2 break-words">
+              <span>{sessionNotice}</span>
+              {onDismissNotice && (
+                <button
+                  type="button"
+                  onClick={onDismissNotice}
+                  className="text-amber-700 hover:text-amber-950 font-bold shrink-0"
+                  aria-label="Dismiss alert"
+                >
+                  ×
+                </button>
+              )}
+            </div>
+          )}
           {error && (
             <div className="mb-4 rounded-xl bg-red-50 border border-red-200 px-3.5 py-3 text-xs font-medium text-red-700 break-words">
               {error}

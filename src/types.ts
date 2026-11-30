@@ -9,6 +9,8 @@ export interface User {
   className: string;
   batchName: string;
   isActive: boolean;
+  batchUnlocked: boolean;
+  activeSessionToken?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -199,6 +201,7 @@ export interface AdminStudent {
   test_attempts_count: number;
   avg_test_score_percent: number;
   last_activity_at: string | null;
+  batch_unlocked?: number;
   cloud_synced?: boolean;
 }
 

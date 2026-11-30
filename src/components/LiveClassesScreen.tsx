@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Bell, BellRing, Calendar, Clock, Play, Plus, Radio, Video, X } from 'lucide-react';
+import { Bell, BellRing, Calendar, Clock, KeyRound, Lock, Play, Plus, Radio, Video, X } from 'lucide-react';
 import { requestNotificationPermission, sendBrowserNotification } from '../hooks/usePWAInstall';
 import { apiRequest } from '../lib/api';
 import { LiveClassItem } from '../types';
@@ -9,6 +9,8 @@ interface LiveClassesScreenProps {
   initialTab?: 0 | 1 | 2;
   classes: LiveClassItem[];
   isAdmin?: boolean;
+  isBatchUnlocked?: boolean;
+  onRequestUnlock?: () => void;
   onRefresh: () => void;
   onWatchInternalRecording: (materialId: string) => void;
   onAddLiveClass?: () => void;
@@ -30,10 +32,13 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
   initialTab = 0,
   classes,
   isAdmin = false,
+  isBatchUnlocked = false,
+  onRequestUnlock,
   onRefresh,
   onWatchInternalRecording,
   onAddLiveClass,
 }) => {
+  const hasAccess = isAdmin || isBatchUnlocked;
   // Fixed order: 1. Live, 2. Upcoming, 3. Completed
   const [activeTab, setActiveTab] = useState<number>(initialTab);
   const [nowMs, setNowMs] = useState<number>(Date.now());
@@ -172,6 +177,25 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
       </header>
 
       {/* Horizontally Swipeable Viewport */}
+      {!hasAccess ? (
+        <div className="flex-1 px-4 sm:px-6 py-8">
+          <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center max-w-xl mx-auto space-y-3">
+            <Lock className="w-9 h-9 text-amber-500 mx-auto" />
+            <h2 className="font-display text-lg font-bold text-[#0A192F]">Live Classes Locked</h2>
+            <p className="text-xs text-slate-500">
+              Enter your Prime Study Access Key to join live sessions, view upcoming schedules, and watch class recordings.
+            </p>
+            <button
+              type="button"
+              onClick={() => onRequestUnlock?.()}
+              className="min-h-[42px] px-5 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold inline-flex items-center gap-1.5"
+            >
+              <KeyRound className="w-4 h-4" />
+              <span>Purchase</span>
+            </button>
+          </div>
+        </div>
+      ) : (
       <div
         className="flex-1 w-full max-w-full min-w-0 overflow-hidden select-none sm:select-auto"
         onTouchStart={handleTouchStart}
@@ -381,6 +405,7 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
           </div>
         </div>
       </div>
+      )}
 
       {/* Live Class Join / Stream Modal */}
       {activeLiveModal && (

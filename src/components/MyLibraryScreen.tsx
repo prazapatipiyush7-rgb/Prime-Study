@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, BookOpen, Download, FileText, Plus } from 'lucide-react';
+import { ArrowLeft, BookOpen, Download, FileText, KeyRound, Lock, Plus } from 'lucide-react';
 import { AdminTab, Course, StudyMaterial } from '../types';
-import { BrandMark } from './BrandMark';
+import { BrandMark, DEFAULT_COURSE_BANNER } from './BrandMark';
 import { TestsView } from './TestsView';
 
 interface MyLibraryScreenProps {
@@ -9,6 +9,8 @@ interface MyLibraryScreenProps {
   courses: Course[];
   ebooks: StudyMaterial[];
   isAdmin?: boolean;
+  isBatchUnlocked?: boolean;
+  onRequestUnlock?: () => void;
   onBack: () => void;
   onViewCourse: (courseId: string) => void;
   onOpenEbook: (material: StudyMaterial) => void;
@@ -21,14 +23,18 @@ export const MyLibraryScreen: React.FC<MyLibraryScreenProps> = ({
   courses,
   ebooks,
   isAdmin = false,
+  isBatchUnlocked = false,
+  onRequestUnlock,
   onBack,
   onViewCourse,
   onOpenEbook,
   onTestCompleted,
   onAddContent,
 }) => {
+  const hasAccess = isAdmin || isBatchUnlocked;
   // Exact 3 tabs in exact order: 1. Courses, 2. Tests, 3. E-Books
   const [activeTab, setActiveTab] = useState<number>(initialTab);
+  const [failedBanners, setFailedBanners] = useState<Record<string, boolean>>({});
   const pointerStartX = useRef<number | null>(null);
   const pointerStartY = useRef<number | null>(null);
 
@@ -90,7 +96,7 @@ export const MyLibraryScreen: React.FC<MyLibraryScreenProps> = ({
             </button>
             <h1 className="font-display text-lg font-bold tracking-tight truncate">My Library</h1>
           </div>
-          {isAdmin && onAddContent && (
+          {isAdmin && onAddContent ? (
             <button
               type="button"
               onClick={() => onAddContent(activeTab === 0 ? 'course' : activeTab === 1 ? 'tests' : 'content')}
@@ -99,7 +105,16 @@ export const MyLibraryScreen: React.FC<MyLibraryScreenProps> = ({
               <Plus className="w-3.5 h-3.5 shrink-0" />
               <span>Add Content</span>
             </button>
-          )}
+          ) : !hasAccess ? (
+            <button
+              type="button"
+              onClick={() => onRequestUnlock?.()}
+              className="min-h-[36px] px-3 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold flex items-center gap-1.5 shrink-0"
+            >
+              <KeyRound className="w-3.5 h-3.5 shrink-0" />
+              <span>Purchase</span>
+            </button>
+          ) : null}
         </div>
 
         {/* Swipeable Tab Labels */}
@@ -142,54 +157,112 @@ export const MyLibraryScreen: React.FC<MyLibraryScreenProps> = ({
                 <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center max-w-xl mx-auto">
                   <BookOpen className="w-9 h-9 text-slate-400 mx-auto" />
                   <h2 className="font-display text-base sm:text-lg font-bold text-[#0A192F] mt-3">
-                    No courses available yet
+                    {hasAccess ? 'No courses available yet' : 'Unlock Prime Study Batch'}
                   </h2>
                   <p className="text-xs text-slate-500 mt-1">
-                    Courses and batches added to the curriculum will appear here.
+                    {hasAccess
+                      ? 'Courses and batches added to the curriculum will appear here.'
+                      : 'Enter your batch Access Key to unlock courses and all study resources.'}
                   </p>
-                  {isAdmin && onAddContent && (
+                  {!hasAccess ? (
                     <button
                       type="button"
-                      onClick={() => onAddContent('course')}
-                      className="mt-4 min-h-[42px] px-5 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold inline-flex items-center gap-1.5"
+                      onClick={() => onRequestUnlock?.()}
+                      className="mt-4 min-h-[42px] px-5 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold inline-flex items-center gap-1.5"
                     >
-                      <Plus className="w-4 h-4" />
-                      <span>Add Course</span>
+                      <KeyRound className="w-4 h-4" />
+                      <span>Purchase</span>
                     </button>
+                  ) : (
+                    isAdmin &&
+                    onAddContent && (
+                      <button
+                        type="button"
+                        onClick={() => onAddContent('course')}
+                        className="mt-4 min-h-[42px] px-5 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold inline-flex items-center gap-1.5"
+                      >
+                        <Plus className="w-4 h-4" />
+                        <span>Add Course</span>
+                      </button>
+                    )
                   )}
                 </div>
               ) : (
                 <div className="grid md:grid-cols-2 gap-4">
-                  {courses.map((c) => (
-                    <div key={c.id} className="min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden flex flex-col justify-between">
-                      <div className="bg-[#0A192F] text-white p-4 sm:p-5 flex items-center gap-3.5">
-                        <BrandMark size="md" />
-                        <div className="min-w-0">
-                          <div className="text-xs font-semibold text-amber-400">Course</div>
-                          <h2 className="font-display text-lg sm:text-xl font-bold text-white mt-0.5 truncate">
-                            {c.title}
-                          </h2>
-                          <div className="text-xs text-slate-300 mt-0.5 break-words">
-                            Class {c.class_name}
-                            {c.academic_session ? ` · Session ${c.academic_session}` : ''}
+                  {courses.map((c) => {
+                    const bannerSrc = c.banner_url || DEFAULT_COURSE_BANNER;
+                    const bannerFailed = Boolean(failedBanners[c.id]);
+                    return (
+                      <div key={c.id} className="min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden flex flex-col justify-between">
+                        <div>
+                          <div className="w-full aspect-video bg-[#061021] overflow-hidden">
+                            {!bannerFailed ? (
+                              <img
+                                src={bannerSrc}
+                                alt={c.title}
+                                referrerPolicy="no-referrer"
+                                onError={() => setFailedBanners((prev) => ({ ...prev, [c.id]: true }))}
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              <div className="w-full h-full bg-gradient-to-br from-[#061021] via-[#112240] to-[#0A192F] flex flex-col items-center justify-center p-4 text-center">
+                                <BookOpen className="w-8 h-8 text-amber-400 mb-1.5" />
+                                <span className="font-display text-sm font-bold text-white">{c.title}</span>
+                              </div>
+                            )}
+                          </div>
+                          <div className="bg-[#0A192F] text-white p-4 sm:p-5 flex items-center justify-between gap-3.5">
+                            <div className="flex items-center gap-3.5 min-w-0">
+                              <BrandMark size="md" />
+                              <div className="min-w-0">
+                                <div className="text-xs font-semibold text-amber-400">Course</div>
+                                <h2 className="font-display text-lg sm:text-xl font-bold text-white mt-0.5 truncate">
+                                  {c.title}
+                                </h2>
+                                <div className="text-xs text-slate-300 mt-0.5 break-words">
+                                  Class {c.class_name}
+                                  {c.academic_session ? ` · Session ${c.academic_session}` : ''}
+                                </div>
+                              </div>
+                            </div>
+                            {!hasAccess && (
+                              <button
+                                type="button"
+                                onClick={() => onRequestUnlock?.()}
+                                className="px-2.5 py-1 rounded-lg bg-amber-400 text-[#0A192F] text-[11px] font-extrabold shrink-0"
+                              >
+                                Purchase
+                              </button>
+                            )}
                           </div>
                         </div>
+                        <div className="p-4 sm:p-5 space-y-4">
+                          {c.description && (
+                            <p className="text-xs sm:text-sm text-slate-600 leading-relaxed break-words">{c.description}</p>
+                          )}
+                          {hasAccess ? (
+                            <button
+                              type="button"
+                              onClick={() => onViewCourse(c.id)}
+                              className="w-full min-h-[44px] px-5 py-2.5 rounded-xl bg-[#0A192F] text-amber-400 font-semibold text-sm flex items-center justify-center gap-2 hover:bg-[#112240] transition"
+                            >
+                              <BookOpen className="w-4 h-4 shrink-0" />
+                              <span>View Course</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => onRequestUnlock?.()}
+                              className="w-full min-h-[44px] px-5 py-2.5 rounded-xl bg-amber-400 text-[#0A192F] font-bold text-sm flex items-center justify-center gap-2 hover:bg-amber-300 transition"
+                            >
+                              <Lock className="w-4 h-4 shrink-0" />
+                              <span>Purchase</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
-                      <div className="p-4 sm:p-5 space-y-4">
-                        {c.description && (
-                          <p className="text-xs sm:text-sm text-slate-600 leading-relaxed break-words">{c.description}</p>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => onViewCourse(c.id)}
-                          className="w-full min-h-[44px] px-5 py-2.5 rounded-xl bg-[#0A192F] text-amber-400 font-semibold text-sm flex items-center justify-center gap-2 hover:bg-[#112240] transition"
-                        >
-                          <BookOpen className="w-4 h-4 shrink-0" />
-                          <span>View Course</span>
-                        </button>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -200,6 +273,8 @@ export const MyLibraryScreen: React.FC<MyLibraryScreenProps> = ({
             <div className="max-w-6xl mx-auto min-w-0">
               <TestsView
                 isAdmin={isAdmin}
+                isBatchUnlocked={hasAccess}
+                onRequestUnlock={onRequestUnlock}
                 onTestCompleted={onTestCompleted}
                 onAddTest={onAddContent ? () => onAddContent('tests') : undefined}
               />
@@ -209,7 +284,25 @@ export const MyLibraryScreen: React.FC<MyLibraryScreenProps> = ({
           {/* Slide 3: E-Books */}
           <div className="w-full min-w-0 shrink-0 px-4 sm:px-6 py-5 sm:py-6">
             <div className="max-w-6xl mx-auto">
-              {ebooks.length === 0 ? (
+              {!hasAccess ? (
+                <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center max-w-xl mx-auto space-y-3">
+                  <Lock className="w-9 h-9 text-amber-500 mx-auto" />
+                  <h3 className="font-display text-base sm:text-lg font-bold text-[#0A192F]">
+                    E-Books Locked
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Enter your Access Key to unlock all E-Books and downloadable board references.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => onRequestUnlock?.()}
+                    className="min-h-[42px] px-5 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold inline-flex items-center gap-1.5"
+                  >
+                    <KeyRound className="w-4 h-4" />
+                    <span>Purchase</span>
+                  </button>
+                </div>
+              ) : ebooks.length === 0 ? (
                 <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center max-w-xl mx-auto">
                   <FileText className="w-9 h-9 text-slate-400 mx-auto" />
                   <h3 className="font-display text-base sm:text-lg font-bold text-[#0A192F] mt-3">

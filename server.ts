@@ -29,6 +29,7 @@ import {
   verifyBatchAdminPasscode,
   type BatchEntityType,
 } from './src/lib/supabaseBatch.ts';
+import { fetchUserProfileFromSupabase, syncUserProfileToSupabase } from './src/lib/supabaseClient.ts';
 
 let activeCloudAdminPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
 let inflightSqliteSync: Promise<void> | null = null;
@@ -37,10 +38,43 @@ function getServerCloudAdminPasscode(): string {
   return process.env.ADMIN_PASSCODE?.trim() || activeCloudAdminPasscode;
 }
 
+const DEFAULT_COURSE_TITLE = '10th Abhay Batch 2027';
+const DEFAULT_COURSE_BANNER = '/assets/aistudio/7275359_125_abhay_10th_banner_app_2026_cd7af1a2.png';
+
 function normalizeBrandText(value: unknown): string {
-  return String(value ?? '')
+  const raw = String(value ?? '');
+  if (/10th\s+Abhay\s+Batch\s+2027/i.test(raw)) {
+    return raw;
+  }
+  return raw
     .replace(/ABHAY\s+BATCH/gi, 'Prime Study')
     .replace(/Abhay\s+Batch/gi, 'Prime Study');
+}
+
+function normalizeCourseTitle(value: unknown, courseId?: unknown): string {
+  const raw = String(value ?? '').trim();
+  if (
+    courseId === 'crs_2241258512c60d3e' ||
+    !raw ||
+    raw === 'Prime Study Class 10th' ||
+    /^ABHAY\s+BATCH$/i.test(raw)
+  ) {
+    return DEFAULT_COURSE_TITLE;
+  }
+  return raw;
+}
+
+function normalizeCourseBanner(value: unknown): string {
+  const raw = String(value ?? '').trim();
+  return raw || DEFAULT_COURSE_BANNER;
+}
+
+function normalizePriceLabel(value: unknown): string {
+  const s = String(value ?? '').trim();
+  if (!s || /free/i.test(s) || /^included$/i.test(s)) {
+    return 'Purchase';
+  }
+  return s;
 }
 
 interface StudentActivitySnapshot {
@@ -53,6 +87,8 @@ interface StudentActivitySnapshot {
     class_name: string;
     batch_name: string;
     is_active: number;
+    batch_unlocked?: number;
+    active_session_token?: string;
     created_at: string;
   };
   watchedLectures: Array<{
@@ -93,7 +129,7 @@ interface StudentActivitySnapshot {
 function buildStudentActivitySnapshot(userId: string): StudentActivitySnapshot | null {
   const user = db
     .prepare(
-      `SELECT id, student_code, full_name, mobile, email, class_name, batch_name, is_active, created_at
+      `SELECT id, student_code, full_name, mobile, email, class_name, batch_name, is_active, batch_unlocked, active_session_token, created_at
        FROM users WHERE id = ? AND role = 'student'`
     )
     .get(userId) as StudentActivitySnapshot['student'] | undefined;
@@ -213,10 +249,25 @@ function buildStudentActivitySnapshot(userId: string): StudentActivitySnapshot |
 }
 
 async function syncSingleStudentToSupabase(userId: string): Promise<boolean> {
-  const passcode = getServerCloudAdminPasscode();
-  if (!passcode) return false;
   const snapshot = buildStudentActivitySnapshot(userId);
   if (!snapshot) return false;
+
+  await syncUserProfileToSupabase({
+    id: snapshot.student.id,
+    student_code: snapshot.student.student_code,
+    full_name: snapshot.student.full_name,
+    mobile: snapshot.student.mobile,
+    email: snapshot.student.email,
+    role: 'student',
+    class_name: snapshot.student.class_name,
+    batch_name: snapshot.student.batch_name,
+    batch_unlocked: snapshot.student.batch_unlocked === 1,
+    active_session_token: snapshot.student.active_session_token || '',
+    updated_at: snapshot.syncedAt,
+  }).catch(() => false);
+
+  const passcode = getServerCloudAdminPasscode();
+  if (!passcode) return false;
   await upsertBatchEntity(passcode, 'notification', {
     id: `stu_act_${userId}`,
     user_id: '__student_activity__',
@@ -235,19 +286,24 @@ function mergeRemoteStudentSnapshotIntoSqlite(snapshot: StudentActivitySnapshot)
   const st = snapshot.student;
   const nowIso = new Date().toISOString();
 
-  const existingById = db.prepare('SELECT id, updated_at FROM users WHERE id = ?').get(st.id) as
-    | { id: string; updated_at: string }
+  const existingById = db
+    .prepare('SELECT id, updated_at, batch_unlocked, active_session_token FROM users WHERE id = ?')
+    .get(st.id) as
+    | { id: string; updated_at: string; batch_unlocked: number; active_session_token: string }
     | undefined;
-  const existingByMobile = db.prepare("SELECT id FROM users WHERE mobile = ? AND role = 'student'").get(st.mobile) as
-    | { id: string }
+  const existingByMobile = db
+    .prepare("SELECT id, updated_at, batch_unlocked, active_session_token FROM users WHERE mobile = ? AND role = 'student'")
+    .get(st.mobile) as
+    | { id: string; updated_at: string; batch_unlocked: number; active_session_token: string }
     | undefined;
 
-  const targetUserId = existingById?.id || existingByMobile?.id || st.id;
+  const existingRecord = existingById || existingByMobile;
+  const targetUserId = existingRecord?.id || st.id;
 
-  if (!existingById && !existingByMobile) {
+  if (!existingRecord) {
     db.prepare(`
-      INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 'student', '', ?, ?, ?, ?, ?)
+      INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, batch_unlocked, active_session_token, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'student', '', ?, ?, ?, ?, ?, ?, ?)
     `).run(
       targetUserId,
       st.student_code || nextStudentCode(),
@@ -258,9 +314,24 @@ function mergeRemoteStudentSnapshotIntoSqlite(snapshot: StudentActivitySnapshot)
       st.class_name || '10th',
       normalizeBrandText(st.batch_name || 'Prime Study'),
       st.is_active === 0 ? 0 : 1,
+      st.batch_unlocked === 1 ? 1 : 0,
+      st.active_session_token || '',
       st.created_at || nowIso,
-      nowIso
+      snapshot.syncedAt || nowIso
     );
+  } else {
+    const nextUnlocked = existingRecord.batch_unlocked === 1 || st.batch_unlocked === 1 ? 1 : 0;
+    const remoteNewer = Boolean(snapshot.syncedAt && snapshot.syncedAt > (existingRecord.updated_at || ''));
+    const nextSessionToken =
+      remoteNewer && st.active_session_token ? st.active_session_token : existingRecord.active_session_token || '';
+    if (nextUnlocked !== existingRecord.batch_unlocked || nextSessionToken !== existingRecord.active_session_token) {
+      db.prepare('UPDATE users SET batch_unlocked = ?, active_session_token = ?, updated_at = ? WHERE id = ?').run(
+        nextUnlocked,
+        nextSessionToken,
+        remoteNewer ? snapshot.syncedAt : existingRecord.updated_at,
+        targetUserId
+      );
+    }
   }
 
   for (const lec of snapshot.watchedLectures || []) {
@@ -399,13 +470,13 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
       for (const c of cloud.courses) {
         upsertCourse.run(
           String(c.id),
-          normalizeBrandText(c.title || ''),
+          normalizeCourseTitle(c.title, c.id),
           String(c.class_name || '10th'),
           String(c.academic_session || ''),
-          normalizeBrandText(c.description || ''),
-          String(c.banner_url || ''),
+          String(c.description || ''),
+          normalizeCourseBanner(c.banner_url),
           String(c.logo_url || ''),
-          String(c.price_label || ''),
+          normalizePriceLabel(c.price_label),
           c.is_active === false || c.is_active === 0 ? 0 : 1,
           String(c.created_at || new Date().toISOString()),
           String(c.updated_at || c.created_at || new Date().toISOString())
@@ -519,6 +590,7 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
 }
 
 interface AuthenticatedRequest extends express.Request {
+  sessionToken?: string;
   authUser?: {
     id: string;
     student_code: string;
@@ -530,6 +602,8 @@ interface AuthenticatedRequest extends express.Request {
     class_name: string;
     batch_name: string;
     is_active: number;
+    batch_unlocked: number;
+    active_session_token: string;
     created_at: string;
     updated_at: string;
   };
@@ -567,9 +641,16 @@ function sanitizeUser(row: AuthenticatedRequest['authUser']) {
     className: row.class_name,
     batchName: row.batch_name,
     isActive: row.is_active === 1,
+    batchUnlocked: row.role === 'admin' || row.batch_unlocked === 1,
+    activeSessionToken: row.active_session_token || '',
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+function isUserBatchUnlocked(user: AuthenticatedRequest['authUser'] | undefined): boolean {
+  if (!user) return false;
+  return user.role === 'admin' || user.batch_unlocked === 1;
 }
 
 function requireAuth(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction): void {
@@ -586,7 +667,32 @@ function requireAuth(req: AuthenticatedRequest, res: express.Response, next: exp
     res.status(401).json({ error: 'Account unavailable or disabled.' });
     return;
   }
+  if (
+    user.role === 'student' &&
+    user.active_session_token &&
+    session.sessionToken &&
+    session.sessionToken !== user.active_session_token
+  ) {
+    clearSessionCookie(res);
+    res.status(401).json({
+      error: 'You have been logged out because your account was signed in on another device.',
+      code: 'SESSION_REPLACED',
+    });
+    return;
+  }
+  req.sessionToken = session.sessionToken;
   req.authUser = user;
+  next();
+}
+
+function requireBatchUnlocked(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction): void {
+  if (!isUserBatchUnlocked(req.authUser)) {
+    res.status(403).json({
+      error: 'Batch access is locked. Please enter your Access Key to unlock study resources.',
+      code: 'BATCH_LOCKED',
+    });
+    return;
+  }
   next();
 }
 
@@ -850,21 +956,12 @@ async function startServer() {
     const studentCode = nextStudentCode();
     const nowIso = new Date().toISOString();
     const passwordHash = hashPassword(password);
+    const deviceSessionToken = crypto.randomUUID();
 
     db.prepare(`
-      INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 'student', '', '10th', 'Prime Study', 1, ?, ?)
-    `).run(userId, studentCode, fullName, mobile, email, passwordHash, nowIso, nowIso);
-
-    const firstCourse = db.prepare('SELECT id FROM courses WHERE is_active = 1 ORDER BY created_at ASC LIMIT 1').get() as
-      | { id: string }
-      | undefined;
-    if (firstCourse) {
-      db.prepare(`
-        INSERT INTO purchases (id, user_id, course_id, order_code, amount_inr, status, purchased_at)
-        VALUES (?, ?, ?, ?, 0, 'Active', ?)
-      `).run(generateId('pur'), userId, firstCourse.id, `ORD-${studentCode}`, nowIso);
-    }
+      INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, batch_unlocked, active_session_token, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'student', '', '10th', 'Prime Study', 1, 0, ?, ?, ?)
+    `).run(userId, studentCode, fullName, mobile, email, passwordHash, deviceSessionToken, nowIso, nowIso);
 
     // Welcome notification
     db.prepare(`
@@ -874,16 +971,16 @@ async function startServer() {
       generateId('ntf'),
       userId,
       'Welcome to Prime Study',
-      `Hello ${fullName}! Your student account (${studentCode}) is active.`,
+      `Hello ${fullName}! Your student account (${studentCode}) is active. Enter your Access Key to unlock study resources.`,
       nowIso
     );
 
     syncSingleStudentToSupabase(userId).catch(() => {});
 
     const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as AuthenticatedRequest['authUser'];
-    const token = signSessionToken({ userId, role: 'student' });
+    const token = signSessionToken({ userId, role: 'student', sessionToken: deviceSessionToken });
     setSessionCookie(res, token);
-    res.status(201).json({ user: sanitizeUser(user), token });
+    res.status(201).json({ user: sanitizeUser(user), token, sessionToken: deviceSessionToken });
   });
 
   app.post('/api/auth/login', async (req, res) => {
@@ -915,21 +1012,9 @@ async function startServer() {
         const passwordHash = hashPassword(crypto.randomBytes(16).toString('hex'));
 
         db.prepare(`
-          INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, created_at, updated_at)
-          VALUES (?, ?, ?, ?, '', ?, 'student', '', '10th', 'Prime Study', 1, ?, ?)
+          INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, batch_unlocked, active_session_token, created_at, updated_at)
+          VALUES (?, ?, ?, ?, '', ?, 'student', '', '10th', 'Prime Study', 1, 0, '', ?, ?)
         `).run(userId, studentCode, fullName, mobile, passwordHash, nowIso, nowIso);
-
-        const firstCourse = db.prepare('SELECT id FROM courses WHERE is_active = 1 ORDER BY created_at ASC LIMIT 1').get() as
-          | { id: string }
-          | undefined;
-        if (firstCourse) {
-          db.prepare(`
-            INSERT INTO purchases (id, user_id, course_id, order_code, amount_inr, status, purchased_at)
-            VALUES (?, ?, ?, ?, 0, 'Active', ?)
-          `).run(generateId('pur'), userId, firstCourse.id, `ORD-${studentCode}`, nowIso);
-        }
-
-        syncSingleStudentToSupabase(userId).catch(() => {});
 
         user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as AuthenticatedRequest['authUser'] & {
           password_hash: string;
@@ -953,9 +1038,43 @@ async function startServer() {
       }
     }
 
-    const token = signSessionToken({ userId: user.id, role: user.role });
+    // Restore unlocked status from Supabase if student unlocked on another device
+    if (user!.role === 'student' && user!.batch_unlocked !== 1) {
+      const remoteProfile = await fetchUserProfileFromSupabase(user!.id, user!.mobile).catch(() => null);
+      if (remoteProfile?.batch_unlocked) {
+        db.prepare('UPDATE users SET batch_unlocked = 1 WHERE id = ?').run(user!.id);
+      } else {
+        try {
+          const cloud = await pullBatchContent(true);
+          for (const row of cloud.notifications.filter((n) => n.type === 'student_activity_sync')) {
+            const parsed = JSON.parse(row.message) as StudentActivitySnapshot;
+            if (parsed.student?.mobile === user!.mobile && parsed.student?.batch_unlocked === 1) {
+              db.prepare('UPDATE users SET batch_unlocked = 1 WHERE id = ?').run(user!.id);
+              break;
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    const deviceSessionToken = crypto.randomUUID();
+    const updatedAtIso = new Date().toISOString();
+    db.prepare('UPDATE users SET active_session_token = ?, updated_at = ? WHERE id = ?').run(
+      deviceSessionToken,
+      updatedAtIso,
+      user!.id
+    );
+    const refreshedUser = db.prepare('SELECT * FROM users WHERE id = ?').get(user!.id) as AuthenticatedRequest['authUser'];
+
+    if (refreshedUser?.role === 'student') {
+      syncSingleStudentToSupabase(refreshedUser.id).catch(() => {});
+    }
+
+    const token = signSessionToken({ userId: refreshedUser!.id, role: refreshedUser!.role, sessionToken: deviceSessionToken });
     setSessionCookie(res, token);
-    res.json({ user: sanitizeUser(user), token });
+    res.json({ user: sanitizeUser(refreshedUser), token, sessionToken: deviceSessionToken });
   });
 
   app.post('/api/auth/reset-password', async (req, res) => {
@@ -997,8 +1116,102 @@ async function startServer() {
     res.json({ success: true });
   });
 
-  app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
-    res.json({ user: sanitizeUser(req.authUser) });
+  app.get('/api/auth/me', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const current = req.authUser!;
+    if (current.role === 'student') {
+      const remoteProfile = await fetchUserProfileFromSupabase(current.id, current.mobile).catch(() => null);
+      if (remoteProfile) {
+        if (remoteProfile.batch_unlocked && current.batch_unlocked !== 1) {
+          db.prepare('UPDATE users SET batch_unlocked = 1 WHERE id = ?').run(current.id);
+        }
+        if (
+          remoteProfile.active_session_token &&
+          req.sessionToken &&
+          remoteProfile.active_session_token !== req.sessionToken &&
+          (!remoteProfile.updated_at || remoteProfile.updated_at >= current.updated_at)
+        ) {
+          db.prepare('UPDATE users SET active_session_token = ?, updated_at = ? WHERE id = ?').run(
+            remoteProfile.active_session_token,
+            remoteProfile.updated_at || new Date().toISOString(),
+            current.id
+          );
+          clearSessionCookie(res);
+          res.status(401).json({
+            error: 'You have been logged out because your account was signed in on another device.',
+            code: 'SESSION_REPLACED',
+          });
+          return;
+        }
+      }
+    }
+    const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(current.id) as AuthenticatedRequest['authUser'];
+    res.json({ user: sanitizeUser(fresh) });
+  });
+
+  app.get('/api/auth/session-check', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const current = req.authUser!;
+    if (current.role === 'student') {
+      const remoteProfile = await fetchUserProfileFromSupabase(current.id, current.mobile).catch(() => null);
+      if (remoteProfile) {
+        if (remoteProfile.batch_unlocked && current.batch_unlocked !== 1) {
+          db.prepare('UPDATE users SET batch_unlocked = 1 WHERE id = ?').run(current.id);
+        }
+        if (
+          remoteProfile.active_session_token &&
+          req.sessionToken &&
+          remoteProfile.active_session_token !== req.sessionToken &&
+          (!remoteProfile.updated_at || remoteProfile.updated_at >= current.updated_at)
+        ) {
+          db.prepare('UPDATE users SET active_session_token = ?, updated_at = ? WHERE id = ?').run(
+            remoteProfile.active_session_token,
+            remoteProfile.updated_at || new Date().toISOString(),
+            current.id
+          );
+          clearSessionCookie(res);
+          res.status(401).json({
+            error: 'You have been logged out because your account was signed in on another device.',
+            code: 'SESSION_REPLACED',
+          });
+          return;
+        }
+      }
+    }
+    const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(current.id) as AuthenticatedRequest['authUser'];
+    res.json({ ok: true, user: sanitizeUser(fresh) });
+  });
+
+  app.post('/api/batch/unlock', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    const accessKey = String(req.body?.accessKey || '').trim();
+    const expectedKey = process.env.BATCH_ACCESS_KEY?.trim() || 'PRIMESTUDY999+';
+
+    if (!accessKey || accessKey !== expectedKey) {
+      res.status(400).json({ error: 'Invalid Access Key. Please check your key and try again.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    db.prepare('UPDATE users SET batch_unlocked = 1, updated_at = ? WHERE id = ?').run(nowIso, user.id);
+
+    const firstCourse = db.prepare('SELECT id FROM courses WHERE is_active = 1 ORDER BY created_at ASC LIMIT 1').get() as
+      | { id: string }
+      | undefined;
+    if (firstCourse) {
+      const existingPurchase = db
+        .prepare('SELECT id FROM purchases WHERE user_id = ? AND course_id = ?')
+        .get(user.id, firstCourse.id);
+      if (!existingPurchase) {
+        db.prepare(`
+          INSERT INTO purchases (id, user_id, course_id, order_code, amount_inr, status, purchased_at)
+          VALUES (?, ?, ?, ?, 999, 'Unlocked', ?)
+        `).run(generateId('pur'), user.id, firstCourse.id, `KEY-${user.student_code}`, nowIso);
+      }
+    }
+
+    await syncSingleStudentToSupabase(user.id).catch(() => {});
+
+    const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id) as AuthenticatedRequest['authUser'];
+    res.json({ success: true, user: sanitizeUser(updated) });
   });
 
   // ==================== PROFILE ROUTES ====================
@@ -1118,6 +1331,10 @@ async function startServer() {
 
   app.get('/api/materials', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      if (!isUserBatchUnlocked(req.authUser)) {
+        res.json({ materials: [], locked: true });
+        return;
+      }
       await syncBatchContentToSqlite();
       const category = typeof req.query.category === 'string' ? req.query.category.trim() : '';
       const subject = typeof req.query.subject === 'string' ? req.query.subject.trim() : '';
@@ -1152,7 +1369,7 @@ async function startServer() {
     }
   });
 
-  app.get('/api/materials/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+  app.get('/api/materials/:id', requireAuth, requireBatchUnlocked, async (req: AuthenticatedRequest, res) => {
     try {
       let mat = db
         .prepare(
@@ -1226,7 +1443,7 @@ async function startServer() {
   });
 
   // Serve real generated PDF for any study material
-  app.get('/api/files/pdf/:id', requireAuth, (req, res) => {
+  app.get('/api/files/pdf/:id', requireAuth, requireBatchUnlocked, (req, res) => {
     const mat = db.prepare('SELECT * FROM study_materials WHERE id = ?').get(req.params.id) as
       | {
           id: string;
@@ -1277,6 +1494,10 @@ async function startServer() {
   // ==================== TESTS (SINGLE UNIFIED SYSTEM) ====================
   app.get('/api/tests', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      if (!isUserBatchUnlocked(req.authUser)) {
+        res.json({ tests: [], locked: true });
+        return;
+      }
       await syncBatchContentToSqlite();
       const rows = db
         .prepare(
@@ -1331,7 +1552,7 @@ async function startServer() {
     }
   });
 
-  app.get('/api/tests/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+  app.get('/api/tests/:id', requireAuth, requireBatchUnlocked, async (req: AuthenticatedRequest, res) => {
     try {
       await syncBatchContentToSqlite();
       const row = db.prepare('SELECT * FROM tests WHERE id = ?').get(req.params.id) as
@@ -1395,7 +1616,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/tests/:id/submit', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/tests/:id/submit', requireAuth, requireBatchUnlocked, (req: AuthenticatedRequest, res) => {
     const row = db.prepare('SELECT * FROM tests WHERE id = ?').get(req.params.id) as
       | {
           id: string;
@@ -1509,6 +1730,10 @@ async function startServer() {
   // ==================== LIVE CLASSES ====================
   app.get('/api/live-classes', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      if (!isUserBatchUnlocked(req.authUser)) {
+        res.json({ classes: [], locked: true });
+        return;
+      }
       await syncBatchContentToSqlite();
       const rows = db.prepare('SELECT * FROM live_classes ORDER BY scheduled_start ASC').all() as Array<{
         id: string;
@@ -1543,7 +1768,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/live-classes/:id/reminder', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/live-classes/:id/reminder', requireAuth, requireBatchUnlocked, (req: AuthenticatedRequest, res) => {
     const lc = db.prepare('SELECT id, title FROM live_classes WHERE id = ?').get(req.params.id) as
       | { id: string; title: string }
       | undefined;
@@ -1587,6 +1812,23 @@ async function startServer() {
   // ==================== PROGRESS & DOWNLOADS ====================
   app.get('/api/progress', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      if (!isUserBatchUnlocked(req.authUser)) {
+        res.json({
+          summary: {
+            totalLectures: 0,
+            completedLectures: 0,
+            totalDpps: 0,
+            completedDpps: 0,
+            totalTests: 0,
+            attemptedTests: 0,
+            avgScorePercent: 0,
+          },
+          recentAttempts: [],
+          continueLearning: [],
+          locked: true,
+        });
+        return;
+      }
       await syncBatchContentToSqlite();
       const userId = req.authUser!.id;
       const totalLecturesRow = db
@@ -1670,7 +1912,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/progress/lecture', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/progress/lecture', requireAuth, requireBatchUnlocked, (req: AuthenticatedRequest, res) => {
     const materialId = String(req.body?.materialId || '');
     const watchedSeconds = Math.max(0, Math.floor(Number(req.body?.watchedSeconds || 0)));
     const durationSeconds = Math.max(0, Math.floor(Number(req.body?.durationSeconds || 0)));
@@ -1708,7 +1950,7 @@ async function startServer() {
     res.json({ success: true });
   });
 
-  app.post('/api/progress/dpp', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/progress/dpp', requireAuth, requireBatchUnlocked, (req: AuthenticatedRequest, res) => {
     const materialId = String(req.body?.materialId || '');
     const completed = Boolean(req.body?.completed);
 
@@ -1744,6 +1986,10 @@ async function startServer() {
   });
 
   app.get('/api/downloads', requireAuth, (req: AuthenticatedRequest, res) => {
+    if (!isUserBatchUnlocked(req.authUser)) {
+      res.json({ downloads: [], locked: true });
+      return;
+    }
     const rows = db
       .prepare(
         `SELECT d.downloaded_at, m.*
@@ -1756,7 +2002,7 @@ async function startServer() {
     res.json({ downloads: rows });
   });
 
-  app.post('/api/downloads', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/downloads', requireAuth, requireBatchUnlocked, (req: AuthenticatedRequest, res) => {
     const materialId = String(req.body?.materialId || '');
     const mat = db.prepare('SELECT id FROM study_materials WHERE id = ?').get(materialId);
     if (!mat) {
@@ -1965,18 +2211,18 @@ async function startServer() {
           adminUser = db.prepare('SELECT * FROM users WHERE id = ?').get(adminUser.id) as AuthenticatedRequest['authUser'];
         }
 
-        // Normalize legacy cloud course branding and pull/push student activity in background
+        // Ensure cloud primary course uses "10th Abhay Batch 2027" + banner and sync student activity in background
         (async () => {
           try {
             const cloud = await pullBatchContent(true);
             for (const c of cloud.courses) {
-              const nextTitle = normalizeBrandText(c.title || '');
-              const nextDesc = normalizeBrandText(c.description || '');
-              if (nextTitle !== c.title || nextDesc !== c.description) {
+              const nextTitle = normalizeCourseTitle(c.title, c.id);
+              const nextBanner = normalizeCourseBanner(c.banner_url);
+              if (nextTitle !== c.title || nextBanner !== c.banner_url) {
                 await upsertBatchEntity(passcode, 'course', {
                   ...c,
                   title: nextTitle,
-                  description: nextDesc,
+                  banner_url: nextBanner,
                   updated_at: new Date().toISOString(),
                 });
               }
@@ -2031,7 +2277,7 @@ async function startServer() {
 
   function queryAdminStudentsList(q: string, cloudSynced: boolean) {
     let sql = `
-      SELECT u.id, u.student_code, u.full_name, u.mobile, u.email, u.class_name, u.batch_name, u.is_active, u.created_at,
+      SELECT u.id, u.student_code, u.full_name, u.mobile, u.email, u.class_name, u.batch_name, u.is_active, u.batch_unlocked, u.created_at,
         (SELECT COUNT(*) FROM student_progress sp
           JOIN study_materials m ON m.id = sp.material_id
           WHERE sp.user_id = u.id AND m.category = 'lectures' AND (sp.watched_seconds > 0 OR sp.completed = 1)) as watched_lectures_count,
@@ -2201,7 +2447,7 @@ async function startServer() {
         description,
         banner_url: bannerUrl,
         logo_url: '',
-        price_label: '',
+        price_label: 'Purchase',
         is_active: 1,
         created_at: nowIso,
         updated_at: nowIso,
@@ -2209,7 +2455,7 @@ async function startServer() {
 
       db.prepare(`
         INSERT INTO courses (id, title, class_name, academic_session, description, banner_url, logo_url, price_label, is_active, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, '', '', 1, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, '', 'Purchase', 1, ?, ?)
       `).run(id, title, className, academicSession, description, bannerUrl, nowIso, nowIso);
       invalidateBatchPullCache();
 
@@ -2268,7 +2514,7 @@ async function startServer() {
         description,
         banner_url: bannerUrl,
         logo_url: course.logo_url || '',
-        price_label: course.price_label || '',
+        price_label: normalizePriceLabel(course.price_label),
         is_active: 1,
         created_at: course.created_at || nowIso,
         updated_at: nowIso,
@@ -2340,21 +2586,21 @@ async function startServer() {
           const courseIso = new Date().toISOString();
           await upsertBatchEntity(cloudPasscode, 'course', {
             id: courseId,
-            title: 'Prime Study Class 10th',
+            title: DEFAULT_COURSE_TITLE,
             class_name: '10th',
             academic_session: '2026-27',
-            description: 'Default Class 10th Course',
-            banner_url: '',
+            description: 'Complete Class 10th Board Preparation Batch',
+            banner_url: DEFAULT_COURSE_BANNER,
             logo_url: '',
-            price_label: 'Included',
+            price_label: 'Purchase',
             is_active: 1,
             created_at: courseIso,
             updated_at: courseIso,
           });
           db.prepare(`
             INSERT INTO courses (id, title, class_name, academic_session, description, banner_url, logo_url, price_label, is_active, created_at, updated_at)
-            VALUES (?, 'Prime Study Class 10th', '10th', '2026-27', 'Default Class 10th Course', '', '', 'Included', 1, ?, ?)
-          `).run(courseId, courseIso, courseIso);
+            VALUES (?, ?, '10th', '2026-27', 'Complete Class 10th Board Preparation Batch', ?, '', 'Purchase', 1, ?, ?)
+          `).run(courseId, DEFAULT_COURSE_TITLE, DEFAULT_COURSE_BANNER, courseIso, courseIso);
         }
       }
       const title = String(req.body?.title || '').trim().slice(0, 160);

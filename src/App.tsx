@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { AccessKeyModal } from './components/AccessKeyModal';
 import { AdminPanel } from './components/AdminPanel';
 import { AuthScreen } from './components/AuthScreen';
 import { BottomNav } from './components/BottomNav';
@@ -30,6 +31,12 @@ import { VideoLecturePlayer } from './components/VideoLecturePlayer';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import { apiRequest, setAuthToken } from './lib/api';
 import {
+  clearDeviceSessionToken,
+  loadDeviceSessionToken,
+  saveDeviceSessionToken,
+} from './lib/persistentSession';
+import { signOutSupabaseClient, subscribeToSessionTokenChanges } from './lib/supabaseClient';
+import {
   ActiveScreen,
   AdminTab,
   Course,
@@ -41,16 +48,28 @@ import {
   TestSummary,
   User,
 } from './types';
-import { AlertCircle, ArrowLeft, Plus, RefreshCw, X } from 'lucide-react';
+import { AlertCircle, ArrowLeft, LogOut, Plus, RefreshCw, X } from 'lucide-react';
+
+const LOCKED_STUDY_SCREENS = new Set<ActiveScreen['name']>([
+  'course_dashboard',
+  'study_category',
+  'tests',
+  'live_classes',
+  'downloads',
+  'study_materials_hub',
+]);
 
 export default function App() {
   const isOnline = useOnlineStatus();
   const [authChecking, setAuthChecking] = useState(true);
   const [user, setUser] = useState<User | null>(null);
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
 
   const [screen, setScreen] = useState<ActiveScreen>({ name: 'home' });
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
+  const [accessModalOpen, setAccessModalOpen] = useState(false);
+  const [exitConfirmOpen, setExitConfirmOpen] = useState(false);
 
   const [courses, setCourses] = useState<Course[]>([]);
   const [materials, setMaterials] = useState<StudyMaterial[]>([]);
@@ -65,6 +84,53 @@ export default function App() {
   const [activePdf, setActivePdf] = useState<StudyMaterial | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
+
+  const loggingOutRef = useRef(false);
+  const isExitingRef = useRef(false);
+  const screenRef = useRef<ActiveScreen>(screen);
+  const overlayStateRef = useRef({
+    drawerOpen: false,
+    notifOpen: false,
+    accessModalOpen: false,
+    exitConfirmOpen: false,
+    hasActiveLecture: false,
+    hasActivePdf: false,
+  });
+
+  screenRef.current = screen;
+  overlayStateRef.current = {
+    drawerOpen,
+    notifOpen,
+    accessModalOpen,
+    exitConfirmOpen,
+    hasActiveLecture: Boolean(activeLecture),
+    hasActivePdf: Boolean(activePdf),
+  };
+
+  const hasBatchAccess = Boolean(user && (user.role === 'admin' || user.batchUnlocked));
+
+  const forceRemoteSessionLogout = useCallback(async (message?: string) => {
+    if (loggingOutRef.current) return;
+    loggingOutRef.current = true;
+    try {
+      await signOutSupabaseClient().catch(() => {});
+      await clearDeviceSessionToken().catch(() => {});
+      setAuthToken(null);
+      setUser(null);
+      setActiveLecture(null);
+      setActivePdf(null);
+      setAccessModalOpen(false);
+      setExitConfirmOpen(false);
+      setDrawerOpen(false);
+      setNotifOpen(false);
+      setScreen({ name: 'home' });
+      setSessionNotice(
+        message || 'You have been logged out because your account was signed in on another device.'
+      );
+    } finally {
+      loggingOutRef.current = false;
+    }
+  }, []);
 
   const loadDashboardData = useCallback(async () => {
     setIsSyncing(true);
@@ -97,16 +163,43 @@ export default function App() {
 
   useEffect(() => {
     apiRequest<{ user: User }>('/api/auth/me')
-      .then((res) => {
+      .then(async (res) => {
+        if (res.user.activeSessionToken) {
+          await saveDeviceSessionToken(res.user.activeSessionToken).catch(() => {});
+        }
         setUser(res.user);
       })
-      .catch(() => {
+      .catch(async (err) => {
+        const msg = err instanceof Error ? err.message : '';
+        if (msg.toLowerCase().includes('signed in on another device')) {
+          await signOutSupabaseClient().catch(() => {});
+          await clearDeviceSessionToken().catch(() => {});
+          setSessionNotice(msg);
+        }
         setUser(null);
       })
       .finally(() => {
         setAuthChecking(false);
       });
   }, []);
+
+  useEffect(() => {
+    const handleSessionReplacedEvent = (evt: Event) => {
+      const custom = evt as CustomEvent<{ message?: string }>;
+      void forceRemoteSessionLogout(custom.detail?.message);
+    };
+    const handleBatchLockedEvent = () => {
+      setActiveLecture(null);
+      setActivePdf(null);
+      setAccessModalOpen(true);
+    };
+    window.addEventListener('prime-study-session-replaced', handleSessionReplacedEvent);
+    window.addEventListener('prime-study-batch-locked', handleBatchLockedEvent);
+    return () => {
+      window.removeEventListener('prime-study-session-replaced', handleSessionReplacedEvent);
+      window.removeEventListener('prime-study-batch-locked', handleBatchLockedEvent);
+    };
+  }, [forceRemoteSessionLogout]);
 
   useEffect(() => {
     if (!user) return;
@@ -120,7 +213,191 @@ export default function App() {
     return () => {
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [user, loadDashboardData]);
+  }, [user?.id, user?.batchUnlocked, user?.role, loadDashboardData]);
+
+  // Single-device login enforcement for students: Realtime + periodic server/cloud check
+  useEffect(() => {
+    if (!user || user.role !== 'student') return;
+
+    let cancelled = false;
+
+    const verifyActiveSession = async () => {
+      if (cancelled) return;
+      try {
+        const localToken = await loadDeviceSessionToken();
+        const res = await apiRequest<{
+          ok?: boolean;
+          valid?: boolean;
+          user?: User;
+        }>('/api/auth/session-check');
+        if (cancelled) return;
+        if (res.valid === false) {
+          await forceRemoteSessionLogout();
+          return;
+        }
+        if (res.user) {
+          if (
+            localToken &&
+            res.user.activeSessionToken &&
+            res.user.activeSessionToken !== localToken
+          ) {
+            await forceRemoteSessionLogout();
+            return;
+          }
+          setUser((prev) => {
+            if (!prev) return prev;
+            if (
+              prev.batchUnlocked !== res.user!.batchUnlocked ||
+              prev.activeSessionToken !== res.user!.activeSessionToken
+            ) {
+              return res.user!;
+            }
+            return prev;
+          });
+        }
+      } catch (err) {
+        if (cancelled) return;
+        const msg = err instanceof Error ? err.message : '';
+        if (msg.toLowerCase().includes('signed in on another device')) {
+          await forceRemoteSessionLogout(msg);
+        }
+      }
+    };
+
+    const unsubscribeRealtime = subscribeToSessionTokenChanges(
+      user.id,
+      user.mobile,
+      async (remoteToken) => {
+        if (cancelled || !remoteToken) return;
+        const localToken = await loadDeviceSessionToken();
+        if (localToken && remoteToken !== localToken) {
+          await forceRemoteSessionLogout();
+        }
+      }
+    );
+
+    const intervalId = window.setInterval(verifyActiveSession, 8000);
+    const handleFocusOrResume = () => {
+      if (document.visibilityState === 'visible') {
+        void verifyActiveSession();
+      }
+    };
+    window.addEventListener('focus', handleFocusOrResume);
+    document.addEventListener('visibilitychange', handleFocusOrResume);
+
+    return () => {
+      cancelled = true;
+      unsubscribeRealtime();
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', handleFocusOrResume);
+      document.removeEventListener('visibilitychange', handleFocusOrResume);
+    };
+  }, [user?.id, user?.role, user?.mobile, forceRemoteSessionLogout]);
+
+  // Smart back button navigation & exit confirmation (Browser Popstate + Android Hardware Back)
+  const handleBackNavigation = useCallback(() => {
+    const overlays = overlayStateRef.current;
+    if (overlays.exitConfirmOpen) {
+      setExitConfirmOpen(false);
+      return;
+    }
+    if (overlays.hasActiveLecture) {
+      setActiveLecture(null);
+      return;
+    }
+    if (overlays.hasActivePdf) {
+      setActivePdf(null);
+      return;
+    }
+    if (overlays.accessModalOpen) {
+      setAccessModalOpen(false);
+      return;
+    }
+    if (overlays.notifOpen) {
+      setNotifOpen(false);
+      return;
+    }
+    if (overlays.drawerOpen) {
+      setDrawerOpen(false);
+      return;
+    }
+    if (screenRef.current.name !== 'home') {
+      setScreen({ name: 'home' });
+      return;
+    }
+    setExitConfirmOpen(true);
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    isExitingRef.current = false;
+
+    const currentState = window.history.state as { primeStudyGuard?: boolean } | null;
+    if (!currentState?.primeStudyGuard) {
+      window.history.pushState({ primeStudyGuard: true }, '', window.location.href);
+    }
+
+    const onPopState = () => {
+      if (isExitingRef.current) return;
+      window.history.pushState({ primeStudyGuard: true }, '', window.location.href);
+      handleBackNavigation();
+    };
+
+    const onHardwareBack = () => {
+      handleBackNavigation();
+    };
+
+    window.addEventListener('popstate', onPopState);
+    window.addEventListener('prime-study-hardware-back', onHardwareBack);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      window.removeEventListener('prime-study-hardware-back', onHardwareBack);
+    };
+  }, [user?.id, handleBackNavigation]);
+
+  const handleConfirmExitApp = () => {
+    setExitConfirmOpen(false);
+    const bridge = (window as { AndroidBridge?: { exitApp?: () => void } }).AndroidBridge;
+    if (bridge?.exitApp) {
+      bridge.exitApp();
+      return;
+    }
+    isExitingRef.current = true;
+    window.history.back();
+  };
+
+  const navigateScreen = useCallback(
+    (nextScreen: ActiveScreen) => {
+      if (!hasBatchAccess && LOCKED_STUDY_SCREENS.has(nextScreen.name)) {
+        setAccessModalOpen(true);
+        return;
+      }
+      setScreen(nextScreen);
+    },
+    [hasBatchAccess]
+  );
+
+  const handlePlayLecture = useCallback(
+    (lecture: StudyMaterial) => {
+      if (!hasBatchAccess) {
+        setAccessModalOpen(true);
+        return;
+      }
+      setActiveLecture(lecture);
+    },
+    [hasBatchAccess]
+  );
+
+  const handleOpenPdf = useCallback(
+    (mat: StudyMaterial) => {
+      if (!hasBatchAccess) {
+        setAccessModalOpen(true);
+        return;
+      }
+      setActivePdf(mat);
+    },
+    [hasBatchAccess]
+  );
 
   const handleLogout = async () => {
     try {
@@ -128,8 +405,13 @@ export default function App() {
     } catch {
       // ignore
     }
+    await signOutSupabaseClient().catch(() => {});
+    await clearDeviceSessionToken().catch(() => {});
     setAuthToken(null);
     setUser(null);
+    setSessionNotice(null);
+    setAccessModalOpen(false);
+    setExitConfirmOpen(false);
     setScreen({ name: 'home' });
     setDrawerOpen(false);
   };
@@ -137,7 +419,7 @@ export default function App() {
   const handleBottomTab = (tab: MainTab) => {
     if (tab === 'home') setScreen({ name: 'home' });
     if (tab === 'my_courses') setScreen({ name: 'my_library', initialTab: 0 });
-    if (tab === 'live_classes') setScreen({ name: 'live_classes', initialTab: 0 });
+    if (tab === 'live_classes') navigateScreen({ name: 'live_classes', initialTab: 0 });
     if (tab === 'profile') setScreen({ name: 'profile' });
   };
 
@@ -160,11 +442,11 @@ export default function App() {
       loadDashboardData();
     }
     if (notif.target_screen === 'live_classes') {
-      setScreen({ name: 'live_classes', initialTab: 0 });
+      navigateScreen({ name: 'live_classes', initialTab: 0 });
     } else if (notif.target_screen === 'tests') {
-      setScreen({ name: 'tests', initialTestId: notif.target_id || undefined });
+      navigateScreen({ name: 'tests', initialTestId: notif.target_id || undefined });
     } else if (notif.target_screen === 'course_dashboard') {
-      setScreen({ name: 'course_dashboard' });
+      navigateScreen({ name: 'course_dashboard' });
     } else if (notif.target_screen === 'course_category') {
       const cat = (notif.target_id || 'lectures') as StudyMaterial['category'];
       const labels: Record<string, string> = {
@@ -172,7 +454,7 @@ export default function App() {
         dpps: 'DPPs',
         notes: 'Notes',
       };
-      setScreen({ name: 'study_category', category: cat, title: labels[cat] || 'Study Materials' });
+      navigateScreen({ name: 'study_category', category: cat, title: labels[cat] || 'Study Materials' });
     } else {
       setScreen({ name: 'home' });
     }
@@ -184,6 +466,10 @@ export default function App() {
   };
 
   const handleWatchRecordingById = (materialId: string) => {
+    if (!hasBatchAccess) {
+      setAccessModalOpen(true);
+      return;
+    }
     const found = materials.find((m) => m.id === materialId);
     if (found) {
       setActiveLecture(found);
@@ -196,8 +482,8 @@ export default function App() {
 
   if (authChecking) {
     return (
-      <div className="min-h-screen bg-[#0A192F] text-white flex flex-col items-center justify-center gap-4 px-6">
-        <BrandMark size="lg" />
+      <div className="min-h-screen bg-[#0A192F] text-white flex flex-col items-center justify-center gap-5 px-6 py-8">
+        <BrandMark size="splash" />
         <div className="w-7 h-7 rounded-full border-2 border-amber-400 border-t-transparent animate-spin" />
         <div className="font-display text-sm font-semibold text-amber-400">Loading Prime Study...</div>
       </div>
@@ -207,9 +493,18 @@ export default function App() {
   if (!user) {
     return (
       <AuthScreen
-        onSuccess={(authenticatedUser) => {
+        sessionNotice={sessionNotice}
+        onDismissNotice={() => setSessionNotice(null)}
+        onSuccess={(authenticatedUser, sessionToken) => {
+          const tokenToPersist = sessionToken || authenticatedUser.activeSessionToken;
+          if (tokenToPersist) {
+            void saveDeviceSessionToken(tokenToPersist).catch(() => {});
+          }
+          setSessionNotice(null);
           setUser(authenticatedUser);
-          setScreen(authenticatedUser.role === 'admin' ? { name: 'admin', initialTab: 'content' } : { name: 'home' });
+          setScreen(
+            authenticatedUser.role === 'admin' ? { name: 'admin', initialTab: 'content' } : { name: 'home' }
+          );
         }}
       />
     );
@@ -267,10 +562,12 @@ export default function App() {
           continueLearning={continueLearning}
           announcements={notifications}
           unreadCount={unreadCount}
+          isBatchUnlocked={hasBatchAccess}
+          onRequestUnlock={() => setAccessModalOpen(true)}
           onOpenNotifications={() => setNotifOpen(true)}
           onOpenDrawer={() => setDrawerOpen(true)}
-          onNavigate={setScreen}
-          onPlayLecture={(lec) => setActiveLecture(lec)}
+          onNavigate={navigateScreen}
+          onPlayLecture={handlePlayLecture}
           onAddContent={isAdmin ? openAdmin : undefined}
         />
       )}
@@ -281,9 +578,11 @@ export default function App() {
           courses={courses}
           ebooks={ebooks}
           isAdmin={isAdmin}
+          isBatchUnlocked={hasBatchAccess}
+          onRequestUnlock={() => setAccessModalOpen(true)}
           onBack={() => setScreen({ name: 'home' })}
-          onViewCourse={(courseId) => setScreen({ name: 'course_dashboard', courseId })}
-          onOpenEbook={(book) => setActivePdf(book)}
+          onViewCourse={(courseId) => navigateScreen({ name: 'course_dashboard', courseId })}
+          onOpenEbook={handleOpenPdf}
           onTestCompleted={loadDashboardData}
           onAddContent={isAdmin ? openAdmin : undefined}
         />
@@ -294,10 +593,12 @@ export default function App() {
           course={activeDashboardCourse}
           unreadCount={unreadCount}
           isAdmin={isAdmin}
+          isBatchUnlocked={hasBatchAccess}
+          onRequestUnlock={() => setAccessModalOpen(true)}
           onBack={() => setScreen({ name: 'my_library', initialTab: 0 })}
           onOpenNotifications={() => setNotifOpen(true)}
-          onSelectCategory={(category, title) => setScreen({ name: 'study_category', category, title })}
-          onSelectTests={() => setScreen({ name: 'tests' })}
+          onSelectCategory={(category, title) => navigateScreen({ name: 'study_category', category, title })}
+          onSelectTests={() => navigateScreen({ name: 'tests' })}
           onAddContent={isAdmin ? () => openAdmin('content') : undefined}
         />
       )}
@@ -308,9 +609,11 @@ export default function App() {
           title={screen.title}
           materials={materials}
           isAdmin={isAdmin}
+          isBatchUnlocked={hasBatchAccess}
+          onRequestUnlock={() => setAccessModalOpen(true)}
           onBack={() => setScreen({ name: 'course_dashboard' })}
-          onPlayLecture={(lec) => setActiveLecture(lec)}
-          onOpenPdf={(mat) => setActivePdf(mat)}
+          onPlayLecture={handlePlayLecture}
+          onOpenPdf={handleOpenPdf}
           onRefresh={loadDashboardData}
           onAddContent={isAdmin ? () => openAdmin('content') : undefined}
         />
@@ -346,6 +649,8 @@ export default function App() {
             <TestsView
               initialTestId={screen.initialTestId}
               isAdmin={isAdmin}
+              isBatchUnlocked={hasBatchAccess}
+              onRequestUnlock={() => setAccessModalOpen(true)}
               onTestCompleted={loadDashboardData}
               onAddTest={isAdmin ? () => openAdmin('tests') : undefined}
             />
@@ -358,6 +663,8 @@ export default function App() {
           initialTab={screen.initialTab ?? 0}
           classes={liveClasses}
           isAdmin={isAdmin}
+          isBatchUnlocked={hasBatchAccess}
+          onRequestUnlock={() => setAccessModalOpen(true)}
           onRefresh={loadDashboardData}
           onWatchInternalRecording={handleWatchRecordingById}
           onAddLiveClass={isAdmin ? () => openAdmin('live') : undefined}
@@ -385,16 +692,29 @@ export default function App() {
       )}
 
       {screen.name === 'downloads' && (
-        <DownloadsPage onBack={() => setScreen({ name: 'home' })} onOpenPdf={(mat) => setActivePdf(mat)} />
+        <DownloadsPage
+          isBatchUnlocked={hasBatchAccess}
+          onRequestUnlock={() => setAccessModalOpen(true)}
+          onBack={() => setScreen({ name: 'home' })}
+          onOpenPdf={handleOpenPdf}
+        />
       )}
-      {screen.name === 'purchases' && <PurchaseHistoryPage onBack={() => setScreen({ name: 'home' })} />}
+      {screen.name === 'purchases' && (
+        <PurchaseHistoryPage
+          isBatchUnlocked={hasBatchAccess}
+          onRequestUnlock={() => setAccessModalOpen(true)}
+          onBack={() => setScreen({ name: 'home' })}
+        />
+      )}
       {screen.name === 'certificates' && <CertificatesPage onBack={() => setScreen({ name: 'home' })} />}
       {screen.name === 'study_materials_hub' && (
         <StudyMaterialsHubPage
           materials={materials}
           isAdmin={isAdmin}
+          isBatchUnlocked={hasBatchAccess}
+          onRequestUnlock={() => setAccessModalOpen(true)}
           onBack={() => setScreen({ name: 'home' })}
-          onOpenPdf={(mat) => setActivePdf(mat)}
+          onOpenPdf={handleOpenPdf}
           onAddContent={isAdmin ? () => openAdmin('content') : undefined}
         />
       )}
@@ -433,7 +753,7 @@ export default function App() {
         open={drawerOpen}
         user={user}
         onClose={() => setDrawerOpen(false)}
-        onNavigate={setScreen}
+        onNavigate={navigateScreen}
         onLogout={handleLogout}
       />
 
@@ -446,8 +766,60 @@ export default function App() {
         onTapNotification={handleTapNotification}
       />
 
+      {/* Batch Purchase Access Key Modal */}
+      <AccessKeyModal
+        open={accessModalOpen}
+        onClose={() => setAccessModalOpen(false)}
+        onUnlocked={(updatedUser) => {
+          setUser(updatedUser);
+          void loadDashboardData();
+        }}
+      />
+
+      {/* Exit App Confirmation Modal */}
+      {exitConfirmOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="exit-app-confirm-title"
+        >
+          <div className="w-full max-w-sm bg-white rounded-2xl border border-slate-200 shadow-2xl overflow-hidden">
+            <div className="bg-[#0A192F] text-white px-5 py-4 flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-amber-400/15 border border-amber-400/40 flex items-center justify-center shrink-0">
+                <LogOut className="w-5 h-5 text-amber-400" />
+              </div>
+              <h2 id="exit-app-confirm-title" className="font-display text-base font-bold">
+                Exit Prime Study
+              </h2>
+            </div>
+            <div className="p-5 space-y-5">
+              <p className="text-sm text-slate-700 leading-relaxed">
+                Are you sure you want to exit Prime Study?
+              </p>
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setExitConfirmOpen(false)}
+                  className="flex-1 min-h-[44px] rounded-xl border border-slate-200 text-xs font-bold text-slate-700 hover:bg-slate-50 transition"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmExitApp}
+                  className="flex-1 min-h-[44px] rounded-xl bg-[#0A192F] text-amber-400 text-xs font-bold hover:bg-[#112240] transition"
+                >
+                  Exit
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Video Lecture Player Modal */}
-      {activeLecture && (
+      {activeLecture && hasBatchAccess && (
         <VideoLecturePlayer
           lecture={activeLecture}
           relatedMaterials={materials.filter(
@@ -457,13 +829,13 @@ export default function App() {
           onProgressUpdated={loadDashboardData}
           onOpenMaterial={(mat) => {
             setActiveLecture(null);
-            setActivePdf(mat);
+            handleOpenPdf(mat);
           }}
         />
       )}
 
       {/* PDF Viewer & Offline Downloader Modal */}
-      {activePdf && (
+      {activePdf && hasBatchAccess && (
         <PdfViewerModal
           material={activePdf}
           onClose={() => setActivePdf(null)}

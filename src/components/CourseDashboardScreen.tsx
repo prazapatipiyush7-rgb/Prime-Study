@@ -10,16 +10,21 @@ import {
   FileQuestion,
   FileSpreadsheet,
   FileText,
+  KeyRound,
   Layers,
+  Lock,
   Plus,
   Video,
 } from 'lucide-react';
 import { Course, MaterialCategory } from '../types';
+import { DEFAULT_COURSE_BANNER } from './BrandMark';
 
 interface CourseDashboardScreenProps {
   course: Course | null;
   unreadCount: number;
   isAdmin?: boolean;
+  isBatchUnlocked?: boolean;
+  onRequestUnlock?: () => void;
   onBack: () => void;
   onOpenNotifications: () => void;
   onSelectCategory: (category: MaterialCategory, title: string) => void;
@@ -31,6 +36,8 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
   course,
   unreadCount,
   isAdmin = false,
+  isBatchUnlocked = false,
+  onRequestUnlock,
   onBack,
   onOpenNotifications,
   onSelectCategory,
@@ -38,6 +45,15 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
   onAddContent,
 }) => {
   const [bannerError, setBannerError] = useState(false);
+  const hasAccess = isAdmin || isBatchUnlocked;
+
+  const guardAction = (fn: () => void) => {
+    if (!hasAccess) {
+      onRequestUnlock?.();
+      return;
+    }
+    fn();
+  };
 
   // Exact 10 cards in exact order
   const cards: Array<{
@@ -50,65 +66,66 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
       title: 'Lectures',
       subtitle: 'Chapter video lessons',
       icon: Video,
-      onClick: () => onSelectCategory('lectures', 'Lectures'),
+      onClick: () => guardAction(() => onSelectCategory('lectures', 'Lectures')),
     },
     {
       title: 'Notes',
       subtitle: 'Class study PDFs',
       icon: FileText,
-      onClick: () => onSelectCategory('notes', 'Notes'),
+      onClick: () => guardAction(() => onSelectCategory('notes', 'Notes')),
     },
     {
       title: 'DPPs',
       subtitle: 'Daily Practice Problems',
       icon: FileCheck2,
-      onClick: () => onSelectCategory('dpps', 'DPPs'),
+      onClick: () => guardAction(() => onSelectCategory('dpps', 'DPPs')),
     },
     {
       title: 'PYQs',
       subtitle: 'Previous Year Questions',
       icon: BookMarked,
-      onClick: () => onSelectCategory('pyqs', 'PYQs'),
+      onClick: () => guardAction(() => onSelectCategory('pyqs', 'PYQs')),
     },
     {
       title: 'Tests',
       subtitle: 'Timed evaluation tests',
       icon: ClipboardList,
-      onClick: onSelectTests,
+      onClick: () => guardAction(onSelectTests),
     },
     {
       title: 'Assignments',
       subtitle: 'Subjective practice sheets',
       icon: ClipboardCheck,
-      onClick: () => onSelectCategory('assignments', 'Assignments'),
+      onClick: () => guardAction(() => onSelectCategory('assignments', 'Assignments')),
     },
     {
       title: 'Important Questions',
       subtitle: 'Key board questions',
       icon: FileQuestion,
-      onClick: () => onSelectCategory('important_questions', 'Important Questions'),
+      onClick: () => guardAction(() => onSelectCategory('important_questions', 'Important Questions')),
     },
     {
       title: 'Revision Materials',
       subtitle: 'Quick revision sheets',
       icon: Layers,
-      onClick: () => onSelectCategory('revision_materials', 'Revision Materials'),
+      onClick: () => guardAction(() => onSelectCategory('revision_materials', 'Revision Materials')),
     },
     {
       title: 'Sample Papers',
       subtitle: 'Exam pattern paper sets',
       icon: FileSpreadsheet,
-      onClick: () => onSelectCategory('sample_papers', 'Sample Papers'),
+      onClick: () => guardAction(() => onSelectCategory('sample_papers', 'Sample Papers')),
     },
     {
       title: 'Syllabus',
       subtitle: 'Unit & chapter overview',
       icon: BookOpen,
-      onClick: () => onSelectCategory('syllabus', 'Syllabus'),
+      onClick: () => guardAction(() => onSelectCategory('syllabus', 'Syllabus')),
     },
   ];
 
-  const hasBannerImage = Boolean(course?.banner_url && !bannerError);
+  const bannerSrc = course?.banner_url || DEFAULT_COURSE_BANNER;
+  const hasBannerImage = Boolean(bannerSrc && !bannerError);
 
   return (
     <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-slate-50 pb-24">
@@ -130,6 +147,16 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {!hasAccess && (
+              <button
+                type="button"
+                onClick={() => onRequestUnlock?.()}
+                className="min-h-[36px] px-3 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold flex items-center gap-1.5"
+              >
+                <KeyRound className="w-3.5 h-3.5 shrink-0" />
+                <span>Purchase</span>
+              </button>
+            )}
             {isAdmin && onAddContent && (
               <button
                 type="button"
@@ -162,8 +189,8 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
         <section className="relative rounded-2xl overflow-hidden bg-[#0A192F] text-white border border-slate-200">
           {hasBannerImage ? (
             <img
-              src={course!.banner_url}
-              alt={course!.title}
+              src={bannerSrc}
+              alt={course?.title || '10th Abhay Batch 2027'}
               referrerPolicy="no-referrer"
               onError={() => setBannerError(true)}
               className="w-full h-48 sm:h-60 object-cover opacity-55"
@@ -174,9 +201,20 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
           <div className="absolute inset-0 bg-gradient-to-t from-[#061021] via-[#0A192F]/70 to-transparent flex flex-col justify-end p-4 sm:p-7">
             {course ? (
               <>
-                <div className="text-xs font-semibold text-amber-400">
-                  Class {course.class_name}
-                  {course.academic_session ? ` · Academic Session ${course.academic_session}` : ''}
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="text-xs font-semibold text-amber-400">
+                    Class {course.class_name}
+                    {course.academic_session ? ` · Academic Session ${course.academic_session}` : ''}
+                  </div>
+                  {!hasAccess && (
+                    <button
+                      type="button"
+                      onClick={() => onRequestUnlock?.()}
+                      className="px-2.5 py-0.5 rounded-lg bg-amber-400 text-[#0A192F] text-[11px] font-extrabold"
+                    >
+                      Purchase
+                    </button>
+                  )}
                 </div>
                 <h2 className="font-display text-2xl sm:text-3xl font-bold text-white mt-1 truncate">
                   {course.title}
@@ -191,10 +229,12 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
               <>
                 <div className="text-xs font-semibold text-amber-400">Course Workspace</div>
                 <h2 className="font-display text-xl sm:text-2xl font-bold text-white mt-1">
-                  No courses available yet
+                  {hasAccess ? 'No courses available yet' : 'Batch Access Locked'}
                 </h2>
                 <p className="text-xs sm:text-sm text-slate-300 mt-1 max-w-2xl break-words">
-                  Select any module below to view or add study materials.
+                  {hasAccess
+                    ? 'Select any module below to view or add study materials.'
+                    : 'Enter your batch Access Key to unlock lectures, notes, DPPs, and tests.'}
                 </p>
               </>
             )}
@@ -203,7 +243,19 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
 
         {/* Responsive Grid of 10 Exact Cards */}
         <section className="space-y-3">
-          <h3 className="font-display text-base font-bold text-[#0A192F]">Course Modules</h3>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="font-display text-base font-bold text-[#0A192F]">Course Modules</h3>
+            {!hasAccess && (
+              <button
+                type="button"
+                onClick={() => onRequestUnlock?.()}
+                className="text-xs font-bold text-amber-700 hover:text-amber-800 inline-flex items-center gap-1"
+              >
+                <Lock className="w-3.5 h-3.5" />
+                <span>Purchase to Unlock All Modules</span>
+              </button>
+            )}
+          </div>
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 sm:gap-4">
             {cards.map((card, idx) => {
               const Icon = card.icon;
@@ -218,9 +270,13 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
                     <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-[#0A192F] text-amber-400 flex items-center justify-center group-hover:bg-[#112240] transition shrink-0">
                       <Icon className="w-5 h-5" />
                     </div>
-                    <span className="font-mono text-[11px] text-slate-400 tabular-nums shrink-0">
-                      {String(idx + 1).padStart(2, '0')}
-                    </span>
+                    {!hasAccess ? (
+                      <Lock className="w-4 h-4 text-amber-600 shrink-0" />
+                    ) : (
+                      <span className="font-mono text-[11px] text-slate-400 tabular-nums shrink-0">
+                        {String(idx + 1).padStart(2, '0')}
+                      </span>
+                    )}
                   </div>
                   <div className="min-w-0">
                     <div className="font-display text-sm sm:text-base font-bold text-[#0A192F] break-words leading-snug">

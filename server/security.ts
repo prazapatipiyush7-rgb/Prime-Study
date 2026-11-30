@@ -16,6 +16,7 @@ export const COOKIE_NAME = 'prime_study_session';
 export interface SessionPayload {
   userId: string;
   role: 'student' | 'admin';
+  sessionToken?: string;
   exp: number;
 }
 
@@ -43,7 +44,10 @@ export function hashOtp(mobile: string, code: string): string {
     .digest('hex');
 }
 
-export function signSessionToken(payload: Omit<SessionPayload, 'exp'>, ttlMs = 1000 * 60 * 60 * 24 * 14): string {
+export function signSessionToken(
+  payload: Omit<SessionPayload, 'exp'>,
+  ttlMs = 1000 * 60 * 60 * 24 * 30
+): string {
   const fullPayload: SessionPayload = {
     ...payload,
     exp: Date.now() + ttlMs,
@@ -106,7 +110,7 @@ export function parseCookies(cookieHeader: string | undefined): Record<string, s
 }
 
 export function setSessionCookie(res: Response, token: string): void {
-  const maxAgeSec = 60 * 60 * 24 * 14;
+  const maxAgeSec = 60 * 60 * 24 * 30;
   res.setHeader(
     'Set-Cookie',
     `${COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`
@@ -178,7 +182,7 @@ export function normalizeMobile(input: unknown): string | null {
 
 export function isValidHttpOrLocalUrl(urlStr: string): boolean {
   if (!urlStr) return true;
-  if (urlStr.startsWith('/api/files/') || urlStr.startsWith('/src/assets/')) return true;
+  if (urlStr.startsWith('/api/files/') || urlStr.startsWith('/src/assets/') || urlStr.startsWith('/assets/')) return true;
   try {
     const parsed = new URL(urlStr);
     return parsed.protocol === 'http:' || parsed.protocol === 'https:';

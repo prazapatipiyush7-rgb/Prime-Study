@@ -9,6 +9,8 @@ import {
   Download,
   FileText,
   HelpCircle,
+  KeyRound,
+  Lock,
   Plus,
   Receipt,
   ShieldCheck,
@@ -46,13 +48,19 @@ const PageFrame: React.FC<DrawerSubpageProps> = ({ title, onBack, children }) =>
 );
 
 export const DownloadsPage: React.FC<{
+  isBatchUnlocked?: boolean;
+  onRequestUnlock?: () => void;
   onBack: () => void;
   onOpenPdf: (material: StudyMaterial) => void;
-}> = ({ onBack, onOpenPdf }) => {
+}> = ({ isBatchUnlocked = false, onRequestUnlock, onBack, onOpenPdf }) => {
   const [downloads, setDownloads] = useState<StudyMaterial[]>([]);
   const [loading, setLoading] = useState(true);
 
   const load = async () => {
+    if (!isBatchUnlocked) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
       const res = await apiRequest<{ downloads: StudyMaterial[] }>('/api/downloads');
@@ -64,7 +72,7 @@ export const DownloadsPage: React.FC<{
 
   useEffect(() => {
     load();
-  }, []);
+  }, [isBatchUnlocked]);
 
   const handleRemove = async (mat: StudyMaterial) => {
     await removeOfflineCachedFile(mat.file_url || `/api/files/pdf/${mat.id}`);
@@ -74,7 +82,21 @@ export const DownloadsPage: React.FC<{
 
   return (
     <PageFrame title="My Downloads" onBack={onBack}>
-      {loading ? (
+      {!isBatchUnlocked ? (
+        <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center space-y-3">
+          <Lock className="w-8 h-8 text-amber-500 mx-auto" />
+          <h2 className="font-display text-base font-bold text-[#0A192F]">Downloads Locked</h2>
+          <p className="text-xs text-slate-500">Enter your Access Key to unlock offline study downloads.</p>
+          <button
+            type="button"
+            onClick={() => onRequestUnlock?.()}
+            className="min-h-[42px] px-5 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold inline-flex items-center gap-1.5"
+          >
+            <KeyRound className="w-4 h-4" />
+            <span>Purchase</span>
+          </button>
+        </div>
+      ) : loading ? (
         <div className="h-32 rounded-2xl bg-slate-200 animate-pulse" />
       ) : downloads.length === 0 ? (
         <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center">
@@ -123,7 +145,11 @@ export const DownloadsPage: React.FC<{
   );
 };
 
-export const PurchaseHistoryPage: React.FC<{ onBack: () => void }> = ({ onBack }) => {
+export const PurchaseHistoryPage: React.FC<{
+  isBatchUnlocked?: boolean;
+  onRequestUnlock?: () => void;
+  onBack: () => void;
+}> = ({ isBatchUnlocked = false, onRequestUnlock, onBack }) => {
   const [purchases, setPurchases] = useState<PurchaseItem[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -131,43 +157,66 @@ export const PurchaseHistoryPage: React.FC<{ onBack: () => void }> = ({ onBack }
     apiRequest<{ purchases: PurchaseItem[] }>('/api/profile/purchases')
       .then((res) => setPurchases(res.purchases))
       .finally(() => setLoading(false));
-  }, []);
+  }, [isBatchUnlocked]);
 
   return (
     <PageFrame title="Purchase History" onBack={onBack}>
-      {loading ? (
-        <div className="h-32 rounded-2xl bg-slate-200 animate-pulse" />
-      ) : purchases.length === 0 ? (
-        <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-sm text-slate-500">
-          No batch enrollments found.
-        </div>
-      ) : (
-        <div className="space-y-3">
-          {purchases.map((p) => (
-            <div key={p.id} className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 sm:gap-4">
-              <div className="flex items-center gap-3.5 min-w-0 flex-1">
-                <div className="w-11 h-11 rounded-xl bg-[#0A192F] text-amber-400 flex items-center justify-center shrink-0">
-                  <Receipt className="w-5 h-5" />
-                </div>
-                <div className="min-w-0">
-                  <div className="font-display text-base font-bold text-[#0A192F] break-words">
-                    {p.course_title || 'Prime Study'} (Class {p.class_name || '10th'})
-                  </div>
-                  <div className="text-xs text-slate-500 mt-0.5 tabular-nums break-words">
-                    Order: {p.order_code} · Session {p.academic_session} · {new Date(p.purchased_at).toLocaleDateString()}
-                  </div>
-                </div>
-              </div>
-              <div className="text-right shrink-0">
-                <div className="font-display text-sm font-bold text-[#0A192F] tabular-nums">
-                  {p.amount_inr === 0 ? 'Enrolled' : `INR ${p.amount_inr}`}
-                </div>
-                <div className="text-xs font-semibold text-emerald-700">{p.status}</div>
+      <div className="space-y-4">
+        {!isBatchUnlocked && (
+          <div className="bg-[#0A192F] text-white rounded-2xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-amber-400">Prime Study Batch Locked</div>
+              <div className="text-xs text-slate-300 mt-0.5">
+                Enter your Access Key to unlock full access across all your devices.
               </div>
             </div>
-          ))}
-        </div>
-      )}
+            <button
+              type="button"
+              onClick={() => onRequestUnlock?.()}
+              className="min-h-[40px] px-4 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold inline-flex items-center gap-1.5 shrink-0"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              <span>Purchase</span>
+            </button>
+          </div>
+        )}
+
+        {loading ? (
+          <div className="h-32 rounded-2xl bg-slate-200 animate-pulse" />
+        ) : purchases.length === 0 ? (
+          <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-sm text-slate-500">
+            No batch purchases found yet.
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {purchases.map((p) => (
+              <div key={p.id} className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 sm:gap-4">
+                <div className="flex items-center gap-3.5 min-w-0 flex-1">
+                  <div className="w-11 h-11 rounded-xl bg-[#0A192F] text-amber-400 flex items-center justify-center shrink-0">
+                    <Receipt className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="font-display text-base font-bold text-[#0A192F] break-words">
+                      {p.course_title || '10th Abhay Batch 2027'} (Class {p.class_name || '10th'})
+                    </div>
+                    <div className="text-xs text-slate-500 mt-0.5 tabular-nums break-words">
+                      Order: {p.order_code} · Session {p.academic_session} · {new Date(p.purchased_at).toLocaleDateString()}
+                    </div>
+                  </div>
+                </div>
+                <div className="text-right shrink-0">
+                  <div className="font-display text-sm font-bold text-[#0A192F] tabular-nums">
+                    {isBatchUnlocked ? 'Unlocked' : 'Purchase'}
+                  </div>
+                  <div className={`text-xs font-semibold ${isBatchUnlocked ? 'text-emerald-700' : 'text-amber-600'}`}>
+                    {isBatchUnlocked ? 'Active' : p.status}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </PageFrame>
   );
 };
@@ -223,14 +272,33 @@ export const CertificatesPage: React.FC<{ onBack: () => void }> = ({ onBack }) =
 export const StudyMaterialsHubPage: React.FC<{
   materials: StudyMaterial[];
   isAdmin?: boolean;
+  isBatchUnlocked?: boolean;
+  onRequestUnlock?: () => void;
   onBack: () => void;
   onOpenPdf: (m: StudyMaterial) => void;
   onAddContent?: () => void;
-}> = ({ materials, isAdmin = false, onBack, onOpenPdf, onAddContent }) => {
+}> = ({ materials, isAdmin = false, isBatchUnlocked = false, onRequestUnlock, onBack, onOpenPdf, onAddContent }) => {
+  const hasAccess = isAdmin || isBatchUnlocked;
   const docs = materials.filter((m) => m.category !== 'lectures');
   return (
     <PageFrame title="Study Materials" onBack={onBack}>
-      {docs.length === 0 ? (
+      {!hasAccess ? (
+        <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center max-w-xl mx-auto space-y-3">
+          <Lock className="w-9 h-9 text-amber-500 mx-auto" />
+          <h2 className="font-display text-base font-bold text-[#0A192F]">Study Materials Locked</h2>
+          <p className="text-xs text-slate-500">
+            Enter your Prime Study Access Key to unlock notes, DPPs, PYQs, sample papers, and e-books.
+          </p>
+          <button
+            type="button"
+            onClick={() => onRequestUnlock?.()}
+            className="min-h-[42px] px-5 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold inline-flex items-center gap-1.5"
+          >
+            <KeyRound className="w-4 h-4" />
+            <span>Purchase</span>
+          </button>
+        </div>
+      ) : docs.length === 0 ? (
         <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center max-w-xl mx-auto">
           <FileText className="w-9 h-9 text-slate-400 mx-auto" />
           <h2 className="font-display text-base font-bold text-[#0A192F] mt-3">

@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, Award, CheckCircle2, ClipboardList, Clock, Play, Plus, XCircle } from 'lucide-react';
+import { ArrowLeft, Award, CheckCircle2, ClipboardList, Clock, KeyRound, Lock, Play, Plus, XCircle } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { TestDetail, TestSummary } from '../types';
 
 interface TestsViewProps {
   initialTestId?: string;
   isAdmin?: boolean;
+  isBatchUnlocked?: boolean;
+  onRequestUnlock?: () => void;
   onTestCompleted?: () => void;
   onAddTest?: () => void;
 }
@@ -36,9 +38,12 @@ interface SubmissionResult {
 export const TestsView: React.FC<TestsViewProps> = ({
   initialTestId,
   isAdmin = false,
+  isBatchUnlocked = false,
+  onRequestUnlock,
   onTestCompleted,
   onAddTest,
 }) => {
+  const hasAccess = isAdmin || isBatchUnlocked;
   const [tests, setTests] = useState<TestSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -50,6 +55,10 @@ export const TestsView: React.FC<TestsViewProps> = ({
   const [result, setResult] = useState<SubmissionResult | null>(null);
 
   const loadTests = async () => {
+    if (!hasAccess) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setError(null);
     try {
@@ -64,7 +73,7 @@ export const TestsView: React.FC<TestsViewProps> = ({
 
   useEffect(() => {
     loadTests();
-  }, []);
+  }, [hasAccess]);
 
   useEffect(() => {
     if (initialTestId && tests.length > 0 && !activeTest) {
@@ -122,6 +131,26 @@ export const TestsView: React.FC<TestsViewProps> = ({
       setSubmitting(false);
     }
   };
+
+  if (!hasAccess) {
+    return (
+      <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center max-w-xl mx-auto space-y-3">
+        <Lock className="w-9 h-9 text-amber-500 mx-auto" />
+        <h4 className="font-display text-base font-bold text-[#0A192F]">Tests Locked</h4>
+        <p className="text-xs text-slate-500">
+          Enter your Prime Study Access Key to unlock and attempt all board tests.
+        </p>
+        <button
+          type="button"
+          onClick={() => onRequestUnlock?.()}
+          className="min-h-[42px] px-5 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold inline-flex items-center gap-1.5"
+        >
+          <KeyRound className="w-4 h-4" />
+          <span>Purchase</span>
+        </button>
+      </div>
+    );
+  }
 
   if (loading && tests.length === 0 && !activeTest) {
     return (

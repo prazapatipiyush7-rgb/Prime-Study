@@ -1,12 +1,15 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   ArrowRight,
   Bell,
   BookOpen,
+  KeyRound,
+  Lock,
   Megaphone,
   Menu,
   Play,
   Plus,
+  TrendingUp,
   Video,
 } from 'lucide-react';
 import {
@@ -18,7 +21,7 @@ import {
   StudyMaterial,
   User,
 } from '../types';
-import { BrandMark } from './BrandMark';
+import { BrandMark, DEFAULT_COURSE_BANNER, DEFAULT_COURSE_TITLE } from './BrandMark';
 
 interface HomeScreenProps {
   user: User;
@@ -27,6 +30,8 @@ interface HomeScreenProps {
   continueLearning: StudyMaterial[];
   announcements: NotificationItem[];
   unreadCount: number;
+  isBatchUnlocked?: boolean;
+  onRequestUnlock?: () => void;
   onOpenNotifications: () => void;
   onOpenDrawer: () => void;
   onNavigate: (screen: ActiveScreen) => void;
@@ -48,20 +53,33 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   continueLearning,
   announcements,
   unreadCount,
+  isBatchUnlocked = false,
+  onRequestUnlock,
   onOpenNotifications,
   onOpenDrawer,
   onNavigate,
   onPlayLecture,
   onAddContent,
 }) => {
-  const firstName = user.fullName.trim().split(/\s+/)[0] || user.fullName;
+  const [bannerError, setBannerError] = useState(false);
   const greeting = getTimeGreeting();
   const isAdmin = user.role === 'admin';
+  const hasAccess = isAdmin || isBatchUnlocked;
+  const courseTitle = course?.title || DEFAULT_COURSE_TITLE;
+  const courseBanner = course?.banner_url || DEFAULT_COURSE_BANNER;
 
   const lecturePct =
     progress && progress.totalLectures > 0
       ? Math.round((progress.completedLectures / progress.totalLectures) * 100)
       : 0;
+
+  const guardAction = (fn: () => void) => {
+    if (!hasAccess) {
+      onRequestUnlock?.();
+      return;
+    }
+    fn();
+  };
 
   return (
     <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-slate-50 pb-24">
@@ -71,9 +89,9 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           <div className="flex items-center gap-3 min-w-0 flex-1">
             <BrandMark size="sm" />
             <div className="min-w-0 flex-1">
-              <div className="text-[11px] font-semibold text-amber-400 tracking-wide truncate">Prime Study</div>
-              <h1 className="font-display text-base sm:text-lg font-bold text-white truncate">
-                {greeting}, {firstName}!
+              <div className="text-xs font-semibold text-amber-400 leading-tight">{greeting},</div>
+              <h1 className="font-display text-base sm:text-lg font-bold text-white leading-tight break-words">
+                {user.fullName}
               </h1>
             </div>
           </div>
@@ -105,55 +123,89 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       </header>
 
       <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5 space-y-6">
-        {/* Welcome / Active Course Hero */}
-        <section className="bg-gradient-to-br from-[#0A192F] via-[#112240] to-[#0A192F] text-white rounded-2xl p-4 sm:p-7 border border-[#1B3358] flex flex-col md:flex-row md:items-center justify-between gap-5">
-          <div className="max-w-xl min-w-0">
-            {course ? (
-              <>
+        {/* Course Dashboard / Featured Batch Card */}
+        <section className="bg-gradient-to-br from-[#0A192F] via-[#112240] to-[#0A192F] text-white rounded-2xl border border-[#1B3358] overflow-hidden grid lg:grid-cols-12 items-center">
+          <div className="lg:col-span-6 w-full aspect-video bg-[#061021] overflow-hidden">
+            {!bannerError ? (
+              <img
+                src={courseBanner}
+                alt={courseTitle}
+                referrerPolicy="no-referrer"
+                onError={() => setBannerError(true)}
+                className="w-full h-full object-cover"
+              />
+            ) : (
+              <div className="w-full h-full bg-gradient-to-br from-[#061021] via-[#112240] to-[#0A192F] flex flex-col items-center justify-center p-6 text-center">
+                <BookOpen className="w-10 h-10 text-amber-400 mb-2" />
+                <span className="font-display text-lg font-bold text-white">{courseTitle}</span>
+              </div>
+            )}
+          </div>
+
+          <div className="lg:col-span-6 p-4 sm:p-6 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              {course ? (
                 <div className="text-xs font-semibold text-amber-400">
                   Class {course.class_name}
                   {course.academic_session ? ` · Session ${course.academic_session}` : ''}
                 </div>
-                <h2 className="font-display text-2xl sm:text-3xl font-bold text-white mt-1.5 [text-wrap:balance] break-words">
-                  {course.title}
-                </h2>
-                {course.description && (
-                  <p className="text-xs sm:text-sm text-slate-300 mt-2 leading-relaxed break-words">
-                    {course.description}
-                  </p>
-                )}
-              </>
-            ) : (
-              <>
-                <div className="text-xs font-semibold text-amber-400">Prime Study</div>
-                <h2 className="font-display text-2xl sm:text-3xl font-bold text-white mt-1.5 [text-wrap:balance] break-words">
-                  No courses available yet
-                </h2>
-                <p className="text-xs sm:text-sm text-slate-300 mt-2 leading-relaxed break-words">
-                  {isAdmin
-                    ? 'Add your first course, lecture, note, or test to start publishing study materials.'
-                    : 'Real courses, lectures, notes, and tests will appear here once added.'}
-                </p>
-              </>
-            )}
+              ) : (
+                <div className="text-xs font-semibold text-amber-400">Class 10th · Session 2026-27</div>
+              )}
+              {!hasAccess && (
+                <button
+                  type="button"
+                  onClick={() => onRequestUnlock?.()}
+                  className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-amber-400 text-[#0A192F] text-[11px] font-extrabold tracking-wide hover:bg-amber-300 transition"
+                >
+                  <Lock className="w-3 h-3 shrink-0" />
+                  <span>Purchase</span>
+                </button>
+              )}
+            </div>
+
+            <h2 className="font-display text-2xl sm:text-3xl font-bold text-white mt-1.5 [text-wrap:balance] break-words">
+              {courseTitle}
+            </h2>
+            <p className="text-xs sm:text-sm text-slate-300 mt-2 leading-relaxed break-words">
+              {course?.description ||
+                (!hasAccess
+                  ? 'Enter your batch Access Key to unlock all live classes, lectures, notes, DPPs, and board tests.'
+                  : 'Complete Class 10th board preparation with live classes, recorded lectures, notes, DPPs, and mock tests.')}
+            </p>
 
             <div className="mt-4 flex flex-wrap items-center gap-2.5 sm:gap-3">
+              {!hasAccess ? (
+                <button
+                  type="button"
+                  onClick={() => onRequestUnlock?.()}
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-amber-400 text-[#0A192F] font-bold text-xs sm:text-sm flex items-center gap-2 hover:bg-amber-300 transition shadow-sm"
+                >
+                  <KeyRound className="w-4 h-4 shrink-0" />
+                  <span>Purchase</span>
+                  <ArrowRight className="w-4 h-4 shrink-0" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => onNavigate({ name: 'course_dashboard', courseId: course?.id })}
+                  className="min-h-[44px] px-4 sm:px-5 py-2.5 rounded-xl bg-amber-400 text-[#0A192F] font-semibold text-xs sm:text-sm flex items-center gap-2 hover:bg-amber-300 transition"
+                >
+                  <BookOpen className="w-4 h-4 shrink-0" />
+                  <span>Open Course Dashboard</span>
+                  <ArrowRight className="w-4 h-4 shrink-0" />
+                </button>
+              )}
+
               <button
                 type="button"
-                onClick={() => onNavigate({ name: 'course_dashboard', courseId: course?.id })}
-                className="min-h-[44px] px-4 sm:px-5 py-2.5 rounded-xl bg-amber-400 text-[#0A192F] font-semibold text-xs sm:text-sm flex items-center gap-2 hover:bg-amber-300 transition"
+                onClick={() => guardAction(() => onNavigate({ name: 'live_classes', initialTab: 0 }))}
+                className="min-h-[44px] px-4 py-2.5 rounded-xl bg-white/10 text-white font-semibold text-xs sm:text-sm hover:bg-white/15 transition inline-flex items-center gap-1.5"
               >
-                <BookOpen className="w-4 h-4 shrink-0" />
-                <span>Open Course Dashboard</span>
-                <ArrowRight className="w-4 h-4 shrink-0" />
+                {!hasAccess && <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+                <span>Live Classes</span>
               </button>
-              <button
-                type="button"
-                onClick={() => onNavigate({ name: 'live_classes', initialTab: 0 })}
-                className="min-h-[44px] px-4 py-2.5 rounded-xl bg-white/10 text-white font-semibold text-xs sm:text-sm hover:bg-white/15 transition"
-              >
-                Live Classes
-              </button>
+
               {isAdmin && onAddContent && (
                 <button
                   type="button"
@@ -166,35 +218,47 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               )}
             </div>
           </div>
+        </section>
 
-          {/* Student Learning Progress Summary */}
-          <div className="bg-[#061021]/80 border border-white/10 rounded-2xl p-4 sm:p-5 w-full md:w-80 shrink-0 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-amber-400 min-w-0 truncate">Student Learning Progress</span>
-              <span className="font-mono text-xs font-bold text-white tabular-nums shrink-0">{lecturePct}%</span>
+        {/* Separate Student Learning Progress Card */}
+        <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <TrendingUp className="w-5 h-5 text-amber-500 shrink-0" />
+              <h3 className="font-display text-base font-bold text-[#0A192F] truncate">
+                Student Learning Progress
+              </h3>
             </div>
-            <div className="w-full h-2 rounded-full bg-white/10 overflow-hidden">
-              <div className="h-full bg-amber-400 rounded-full transition-all" style={{ width: `${lecturePct}%` }} />
+            <span className="font-mono text-xs sm:text-sm font-bold text-[#0A192F] tabular-nums shrink-0">
+              {lecturePct}%
+            </span>
+          </div>
+
+          <div className="w-full h-2.5 rounded-full bg-slate-100 overflow-hidden">
+            <div
+              className="h-full bg-amber-400 rounded-full transition-all"
+              style={{ width: `${lecturePct}%` }}
+            />
+          </div>
+
+          <div className="grid grid-cols-3 gap-2.5 sm:gap-3 pt-0.5 text-center">
+            <div className="bg-slate-50 border border-slate-100 rounded-xl py-2.5 px-2 min-w-0">
+              <div className="font-display text-sm sm:text-base font-bold text-[#0A192F] tabular-nums truncate">
+                {progress?.completedLectures ?? 0}/{progress?.totalLectures ?? 0}
+              </div>
+              <div className="text-[11px] font-medium text-slate-500 truncate mt-0.5">Lectures</div>
             </div>
-            <div className="grid grid-cols-3 gap-2 pt-1 text-center">
-              <div className="bg-white/5 rounded-xl py-2 px-1 min-w-0">
-                <div className="font-display text-sm sm:text-base font-bold text-white tabular-nums truncate">
-                  {progress?.completedLectures ?? 0}/{progress?.totalLectures ?? 0}
-                </div>
-                <div className="text-[11px] text-slate-400 truncate">Lectures</div>
+            <div className="bg-slate-50 border border-slate-100 rounded-xl py-2.5 px-2 min-w-0">
+              <div className="font-display text-sm sm:text-base font-bold text-amber-600 tabular-nums truncate">
+                {progress?.completedDpps ?? 0}/{progress?.totalDpps ?? 0}
               </div>
-              <div className="bg-white/5 rounded-xl py-2 px-1 min-w-0">
-                <div className="font-display text-sm sm:text-base font-bold text-amber-400 tabular-nums truncate">
-                  {progress?.completedDpps ?? 0}/{progress?.totalDpps ?? 0}
-                </div>
-                <div className="text-[11px] text-slate-400 truncate">DPPs</div>
+              <div className="text-[11px] font-medium text-slate-500 truncate mt-0.5">DPPs</div>
+            </div>
+            <div className="bg-slate-50 border border-slate-100 rounded-xl py-2.5 px-2 min-w-0">
+              <div className="font-display text-sm sm:text-base font-bold text-[#0A192F] tabular-nums truncate">
+                {progress?.avgScorePercent ?? 0}%
               </div>
-              <div className="bg-white/5 rounded-xl py-2 px-1 min-w-0">
-                <div className="font-display text-sm sm:text-base font-bold text-white tabular-nums truncate">
-                  {progress?.avgScorePercent ?? 0}%
-                </div>
-                <div className="text-[11px] text-slate-400 truncate">Test Avg</div>
-              </div>
+              <div className="text-[11px] font-medium text-slate-500 truncate mt-0.5">Test Avg</div>
             </div>
           </div>
         </section>
@@ -205,13 +269,31 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             <h3 className="font-display text-lg font-bold text-[#0A192F] min-w-0 truncate">Continue Learning</h3>
             <button
               type="button"
-              onClick={() => onNavigate({ name: 'study_category', category: 'lectures', title: 'Lectures' })}
-              className="text-xs font-semibold text-[#0A192F] hover:text-amber-600 shrink-0"
+              onClick={() =>
+                guardAction(() => onNavigate({ name: 'study_category', category: 'lectures', title: 'Lectures' }))
+              }
+              className="text-xs font-semibold text-[#0A192F] hover:text-amber-600 shrink-0 inline-flex items-center gap-1"
             >
-              All Lectures
+              {!hasAccess && <Lock className="w-3 h-3 text-amber-600 shrink-0" />}
+              <span>All Lectures</span>
             </button>
           </div>
-          {continueLearning.length === 0 ? (
+          {!hasAccess ? (
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 text-xs sm:text-sm text-slate-600 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Lock className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>Batch study materials are locked. Unlock access with your batch key to start watching lectures.</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => onRequestUnlock?.()}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-bold shrink-0 self-start sm:self-auto inline-flex items-center gap-1.5"
+              >
+                <KeyRound className="w-3.5 h-3.5 shrink-0" />
+                <span>Purchase</span>
+              </button>
+            </div>
+          ) : continueLearning.length === 0 ? (
             <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 text-xs sm:text-sm text-slate-500 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <span>No lectures in progress yet.</span>
               <button
@@ -232,7 +314,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                   <button
                     key={lec.id}
                     type="button"
-                    onClick={() => onPlayLecture(lec)}
+                    onClick={() => guardAction(() => onPlayLecture(lec))}
                     className="min-w-0 w-full text-left bg-white rounded-2xl border border-slate-200 overflow-hidden hover:border-[#0A192F] transition group"
                   >
                     <div className="relative aspect-video bg-[#0A192F]">
