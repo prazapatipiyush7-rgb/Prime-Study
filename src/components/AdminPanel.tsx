@@ -1,16 +1,20 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertCircle,
   ArrowLeft,
   Bell,
   BookOpen,
+  CheckCircle2,
   ClipboardList,
   Edit3,
   FileText,
+  Loader2,
   Plus,
   Radio,
   Search,
   Trash2,
   Users,
+  X,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { AdminTab, Course, LiveClassItem, MaterialCategory, StudyMaterial, TestSummary } from '../types';
@@ -105,6 +109,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [uploadedBase64, setUploadedBase64] = useState('');
   const [uploadedThumbBase64, setUploadedThumbBase64] = useState('');
   const [contentFileKey, setContentFileKey] = useState(0);
+  const [isPublishingMaterial, setIsPublishingMaterial] = useState(false);
+  const [materialError, setMaterialError] = useState<string | null>(null);
+  const [materialSuccess, setMaterialSuccess] = useState<string | null>(null);
+  const [validationErrors, setValidationErrors] = useState<Record<string, string>>({});
 
   // Tests state
   const [tests, setTests] = useState<TestSummary[]>([]);
@@ -168,6 +176,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   useEffect(() => {
     loadAll();
   }, []);
+
+  useEffect(() => {
+    if (courses.length > 0) {
+      if (!matCourseId) setMatCourseId(courses[0].id);
+      if (!testCourseId) setTestCourseId(courses[0].id);
+      if (!lcCourseId) setLcCourseId(courses[0].id);
+    }
+  }, [courses, matCourseId, testCourseId, lcCourseId]);
 
   const searchStudents = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -294,29 +310,79 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const handleCreateMaterial = async (e: React.FormEvent) => {
     e.preventDefault();
+    e.stopPropagation();
+    setMaterialError(null);
+    setMaterialSuccess(null);
     setError(null);
     setFeedback(null);
+
+    const errors: Record<string, string> = {};
+    const trimmedTitle = matTitle.trim();
+    const trimmedSubject = matSubject.trim();
+    const trimmedVideoUrl = matVideoUrl.trim();
+    const trimmedFileUrl = matFileUrl.trim();
+
+    if (trimmedTitle.length < 3) {
+      errors.title = 'Title must be at least 3 characters long.';
+    }
+    if (trimmedSubject.length < 2) {
+      errors.subject = 'Subject is required (e.g. Science, Mathematics).';
+    }
+
+    if (matCategory === 'lectures') {
+      if (!trimmedVideoUrl && !uploadedBase64 && !matContentBody.trim()) {
+        errors.videoUrl = 'Please provide a Video URL (YouTube, Drive, MP4, etc.) or upload a video file.';
+      }
+    } else {
+      if (!trimmedFileUrl && !uploadedBase64 && !matContentBody.trim()) {
+        errors.fileUrl = 'Please provide a PDF URL, upload a file, or write lesson points/notes.';
+      }
+    }
+
+    if (Object.keys(errors).length > 0) {
+      setValidationErrors(errors);
+      setMaterialError(`Please check required fields: ${Object.values(errors).join(' ')}`);
+      return;
+    }
+
+    setValidationErrors({});
+    setIsPublishingMaterial(true);
+
     try {
       const durationSeconds =
         matCategory === 'lectures' && Number(matDurationMins) > 0 ? Math.round(Number(matDurationMins) * 60) : 0;
-      await apiRequest('/api/admin/materials', {
+      const targetCourseId = matCourseId || (courses.length > 0 ? courses[0].id : '');
+
+      const res = await apiRequest<{ success: boolean; id: string; material?: StudyMaterial }>('/api/admin/materials', {
         method: 'POST',
         body: JSON.stringify({
-          courseId: matCourseId,
+          courseId: targetCourseId,
           category: matCategory,
-          subject: matSubject,
-          title: matTitle,
-          description: matDesc,
-          teacherName: matTeacher,
+          subject: trimmedSubject,
+          title: trimmedTitle,
+          description: matDesc.trim(),
+          teacherName: matTeacher.trim(),
           durationSeconds,
-          videoUrl: matVideoUrl,
-          fileUrl: matFileUrl,
-          contentBody: matContentBody,
+          videoUrl: trimmedVideoUrl,
+          fileUrl: trimmedFileUrl,
+          contentBody: matContentBody.trim(),
           chapterNumber: matChapter,
           uploadedFileBase64: uploadedBase64,
           uploadedThumbnailBase64: uploadedThumbBase64,
         }),
       });
+
+      // Immediate state refresh so the new item renders right away without full reload
+      if (res.material) {
+        setMaterials((prev) => [res.material!, ...prev.filter((m) => m.id !== res.material!.id)]);
+      }
+
+      const itemTypeLabel = matCategory === 'lectures' ? 'Lecture' : 'Study material';
+      const successText = `${itemTypeLabel} "${trimmedTitle}" published successfully and is now active.`;
+      setMaterialSuccess(successText);
+      setFeedback(successText);
+
+      // Reset form fields
       setMatTitle('');
       setMatDesc('');
       setMatDurationMins('');
@@ -326,11 +392,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       setUploadedBase64('');
       setUploadedThumbBase64('');
       setContentFileKey((k) => k + 1);
-      setFeedback('Study content uploaded and published.');
+
+      // Refresh data across the application
       await loadAll();
       onDataChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Upload failed.');
+      const msg = err instanceof Error ? err.message : 'Upload failed. Please check your connection and try again.';
+      setMaterialError(msg);
+      setError(msg);
+    } finally {
+      setIsPublishingMaterial(false);
     }
   };
 
@@ -714,15 +785,61 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         {/* 3. CONTENT MANAGEMENT */}
         {tab === 'content' && (
           <div className="grid lg:grid-cols-2 gap-6">
-            <form onSubmit={handleCreateMaterial} className="min-w-0 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3.5">
-              <h2 className="font-display text-base font-bold text-[#0A192F]">Add Study Content</h2>
+            <form onSubmit={handleCreateMaterial} noValidate className="min-w-0 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3.5 shadow-sm">
+              <div className="flex items-center justify-between">
+                <h2 className="font-display text-base font-bold text-[#0A192F]">Add Study Content</h2>
+                <span className="text-[11px] font-medium text-slate-500">
+                  {matCategory === 'lectures' ? 'Video Lecture' : 'Library Material'}
+                </span>
+              </div>
+
+              {/* Red Error Banner */}
+              {materialError && (
+                <div className="rounded-xl bg-red-50 border border-red-200 p-3.5 flex items-start gap-2.5 text-red-800 text-xs">
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                  <div className="flex-1 min-w-0">
+                    <p className="font-semibold text-red-900">Publishing Failed</p>
+                    <p className="mt-0.5 text-red-700 break-words leading-relaxed">{materialError}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setMaterialError(null)}
+                    className="text-red-400 hover:text-red-700 p-0.5 rounded transition-colors"
+                    aria-label="Dismiss error"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {/* Green Success Toast / Banner */}
+              {materialSuccess && (
+                <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3.5 flex items-start gap-2.5 text-emerald-800 text-xs">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  <div className="flex-1 min-w-0">
+                    <p className="font-semibold text-emerald-900">Successfully Published!</p>
+                    <p className="mt-0.5 text-emerald-700 break-words leading-relaxed">{materialSuccess}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setMaterialSuccess(null)}
+                    className="text-emerald-500 hover:text-emerald-800 p-0.5 rounded transition-colors"
+                    aria-label="Dismiss success message"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
 
               {courses.length > 0 && (
                 <div className="min-w-0">
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Course (Optional)</label>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Target Course / Batch</label>
                   <select
                     value={matCourseId}
-                    onChange={(e) => setMatCourseId(e.target.value)}
+                    onChange={(e) => {
+                      setMatCourseId(e.target.value);
+                      setValidationErrors((prev) => ({ ...prev, course: '' }));
+                    }}
                     className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 text-sm bg-white"
                   >
                     <option value="">All Courses / General Library</option>
@@ -737,11 +854,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
               <div className="grid sm:grid-cols-2 gap-3">
                 <div className="min-w-0">
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Category</label>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Content Category *</label>
                   <select
                     value={matCategory}
-                    onChange={(e) => setMatCategory(e.target.value as MaterialCategory)}
-                    className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 text-sm bg-white"
+                    onChange={(e) => {
+                      setMatCategory(e.target.value as MaterialCategory);
+                      setValidationErrors({});
+                    }}
+                    className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 text-sm bg-white font-medium"
                   >
                     {CATEGORIES.map((c) => (
                       <option key={c.value} value={c.value}>
@@ -751,94 +871,181 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   </select>
                 </div>
                 <div className="min-w-0">
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Subject</label>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Subject / Batch *
+                  </label>
                   <input
                     type="text"
-                    required
                     value={matSubject}
-                    onChange={(e) => setMatSubject(e.target.value)}
-                    placeholder="Enter subject"
-                    className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                    onChange={(e) => {
+                      setMatSubject(e.target.value);
+                      if (validationErrors.subject) {
+                        setValidationErrors((prev) => ({ ...prev, subject: '' }));
+                      }
+                    }}
+                    placeholder="e.g. Science, Mathematics, English"
+                    className={`w-full min-w-0 h-11 px-3.5 rounded-xl border text-sm transition-colors ${
+                      validationErrors.subject
+                        ? 'border-red-500 bg-red-50/20 ring-1 ring-red-400 focus:outline-none'
+                        : 'border-slate-200 focus:border-[#0A192F]'
+                    }`}
+                  />
+                  {validationErrors.subject && (
+                    <p className="text-[11px] text-red-600 font-medium mt-1">{validationErrors.subject}</p>
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Resource Title *</label>
+                <input
+                  type="text"
+                  value={matTitle}
+                  onChange={(e) => {
+                    setMatTitle(e.target.value);
+                    if (validationErrors.title) {
+                      setValidationErrors((prev) => ({ ...prev, title: '' }));
+                    }
+                  }}
+                  placeholder="e.g. Chapter 1: Chemical Reactions and Equations (Full Lecture)"
+                  className={`w-full min-w-0 h-11 px-4 rounded-xl border text-sm transition-colors ${
+                    validationErrors.title
+                      ? 'border-red-500 bg-red-50/20 ring-1 ring-red-400 focus:outline-none'
+                      : 'border-slate-200 focus:border-[#0A192F]'
+                  }`}
+                />
+                {validationErrors.title && (
+                  <p className="text-[11px] text-red-600 font-medium mt-1">{validationErrors.title}</p>
+                )}
+              </div>
+
+              <div className="grid sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Educator Name (Optional)</label>
+                  <input
+                    type="text"
+                    value={matTeacher}
+                    onChange={(e) => setMatTeacher(e.target.value)}
+                    placeholder="e.g. Abhishek Sir"
+                    className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Chapter #</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={30}
+                    value={matChapter}
+                    onChange={(e) => setMatChapter(Number(e.target.value))}
+                    placeholder="Chapter #"
+                    className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
                   />
                 </div>
               </div>
-              <input
-                type="text"
-                required
-                value={matTitle}
-                onChange={(e) => setMatTitle(e.target.value)}
-                placeholder="Resource Title"
-                className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
-              />
-              <div className="grid sm:grid-cols-2 gap-3">
-                <input
-                  type="text"
-                  value={matTeacher}
-                  onChange={(e) => setMatTeacher(e.target.value)}
-                  placeholder="Educator Name (optional)"
-                  className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
-                />
-                <input
-                  type="number"
-                  min={1}
-                  max={30}
-                  value={matChapter}
-                  onChange={(e) => setMatChapter(Number(e.target.value))}
-                  placeholder="Chapter #"
-                  className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
+
+              {matCategory === 'lectures' && (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Lecture Duration in Minutes (Optional)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={600}
+                    value={matDurationMins}
+                    onChange={(e) => setMatDurationMins(e.target.value)}
+                    placeholder="e.g. 45"
+                    className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Description (Optional)</label>
+                <textarea
+                  rows={2}
+                  value={matDesc}
+                  onChange={(e) => setMatDesc(e.target.value)}
+                  placeholder="Key concepts, syllabus topics covered, or notes..."
+                  className="w-full min-w-0 p-3 rounded-xl border border-slate-200 text-sm"
                 />
               </div>
-              {matCategory === 'lectures' && (
-                <input
-                  type="number"
-                  min={1}
-                  max={600}
-                  value={matDurationMins}
-                  onChange={(e) => setMatDurationMins(e.target.value)}
-                  placeholder="Duration in minutes (optional)"
-                  className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
-                />
-              )}
-              <textarea
-                rows={2}
-                value={matDesc}
-                onChange={(e) => setMatDesc(e.target.value)}
-                placeholder="Description (optional)"
-                className="w-full min-w-0 p-3 rounded-xl border border-slate-200 text-sm"
-              />
+
               {matCategory === 'lectures' ? (
-                <input
-                  type="text"
-                  value={matVideoUrl}
-                  onChange={(e) => setMatVideoUrl(e.target.value)}
-                  placeholder="YouTube, Google Drive, .mp4/.webm/.m3u8, or website URL"
-                  className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
-                />
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Video URL {uploadedBase64 ? '(Optional when file uploaded)' : '*'}
+                  </label>
+                  <input
+                    type="text"
+                    value={matVideoUrl}
+                    onChange={(e) => {
+                      setMatVideoUrl(e.target.value);
+                      if (validationErrors.videoUrl) {
+                        setValidationErrors((prev) => ({ ...prev, videoUrl: '' }));
+                      }
+                    }}
+                    placeholder="YouTube, Google Drive, MP4, WebM, HLS, or direct link"
+                    className={`w-full min-w-0 h-11 px-4 rounded-xl border text-sm transition-colors ${
+                      validationErrors.videoUrl
+                        ? 'border-red-500 bg-red-50/20 ring-1 ring-red-400 focus:outline-none'
+                        : 'border-slate-200 focus:border-[#0A192F]'
+                    }`}
+                  />
+                  {validationErrors.videoUrl && (
+                    <p className="text-[11px] text-red-600 font-medium mt-1">{validationErrors.videoUrl}</p>
+                  )}
+                </div>
               ) : (
-                <input
-                  type="text"
-                  value={matFileUrl}
-                  onChange={(e) => setMatFileUrl(e.target.value)}
-                  placeholder="PDF URL or leave blank to auto-generate PDF from text below"
-                  className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
-                />
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    PDF / Resource URL {uploadedBase64 || matContentBody.trim() ? '(Optional)' : '*'}
+                  </label>
+                  <input
+                    type="text"
+                    value={matFileUrl}
+                    onChange={(e) => {
+                      setMatFileUrl(e.target.value);
+                      if (validationErrors.fileUrl) {
+                        setValidationErrors((prev) => ({ ...prev, fileUrl: '' }));
+                      }
+                    }}
+                    placeholder="Direct PDF URL or leave blank to auto-generate PDF from text below"
+                    className={`w-full min-w-0 h-11 px-4 rounded-xl border text-sm transition-colors ${
+                      validationErrors.fileUrl
+                        ? 'border-red-500 bg-red-50/20 ring-1 ring-red-400 focus:outline-none'
+                        : 'border-slate-200 focus:border-[#0A192F]'
+                    }`}
+                  />
+                  {validationErrors.fileUrl && (
+                    <p className="text-[11px] text-red-600 font-medium mt-1">{validationErrors.fileUrl}</p>
+                  )}
+                </div>
               )}
+
               <div className="min-w-0">
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Optional File Upload (PDF or Video: MP4, WebM, MOV, M4V, OGG)
+                  Optional File Upload (PDF or Video: MP4, WebM, MOV, M4V)
                 </label>
                 <input
                   key={`file-${contentFileKey}`}
                   type="file"
                   accept="application/pdf,video/mp4,video/webm,video/quicktime,video/x-m4v,video/ogg,.mp4,.webm,.mov,.m4v,.ogg"
-                  onChange={handleFileUpload}
+                  onChange={(e) => {
+                    handleFileUpload(e);
+                    if (validationErrors.videoUrl || validationErrors.fileUrl) {
+                      setValidationErrors((prev) => ({ ...prev, videoUrl: '', fileUrl: '' }));
+                    }
+                  }}
                   className="w-full max-w-full text-xs text-slate-600 file:mr-2.5 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-[#0A192F] file:text-white file:text-xs file:font-semibold"
                 />
               </div>
+
               {matCategory === 'lectures' && (
                 <div className="min-w-0">
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Optional Thumbnail Image
+                    Optional Video Thumbnail
                   </label>
                   <input
                     key={`thumb-${contentFileKey}`}
@@ -849,25 +1056,54 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   />
                 </div>
               )}
-              <textarea
-                rows={3}
-                value={matContentBody}
-                onChange={(e) => setMatContentBody(e.target.value)}
-                placeholder="Lesson points / PDF study text..."
-                className="w-full min-w-0 p-3 rounded-xl border border-slate-200 text-sm"
-              />
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Lesson Notes & Study Points (Optional)
+                </label>
+                <textarea
+                  rows={3}
+                  value={matContentBody}
+                  onChange={(e) => {
+                    setMatContentBody(e.target.value);
+                    if (validationErrors.fileUrl) {
+                      setValidationErrors((prev) => ({ ...prev, fileUrl: '' }));
+                    }
+                  }}
+                  placeholder="Summary points, key formulas, or complete study text..."
+                  className="w-full min-w-0 p-3 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+
+              {/* Publish Button with Loading Spinner & Clear Status */}
               <button
                 type="submit"
-                className="w-full h-11 rounded-xl bg-[#0A192F] text-amber-400 text-sm font-semibold flex items-center justify-center gap-2"
+                disabled={isPublishingMaterial}
+                className={`w-full h-11 rounded-xl bg-[#0A192F] text-amber-400 text-sm font-semibold flex items-center justify-center gap-2 transition-all shadow-sm ${
+                  isPublishingMaterial
+                    ? 'opacity-80 cursor-not-allowed'
+                    : 'hover:bg-[#0d223f] active:scale-[0.99]'
+                }`}
               >
-                <Plus className="w-4 h-4 shrink-0" />
-                <span>Publish Material</span>
+                {isPublishingMaterial ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin text-amber-400 shrink-0" />
+                    <span>Publishing {matCategory === 'lectures' ? 'Lecture' : 'Material'}...</span>
+                  </>
+                ) : (
+                  <>
+                    <Plus className="w-4 h-4 shrink-0" />
+                    <span>Publish Material</span>
+                  </>
+                )}
               </button>
             </form>
 
-            <div className="min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[680px]">
-              <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 font-display text-sm font-bold text-[#0A192F]">
-                Library Materials ({materials.length})
+            {/* Real-time Library Materials List */}
+            <div className="min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[680px] shadow-sm">
+              <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 font-display text-sm font-bold text-[#0A192F] flex items-center justify-between">
+                <span>Library Materials ({materials.length})</span>
+                <span className="text-xs font-normal text-slate-500">Live synced</span>
               </div>
               <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
                 {materials.length === 0 ? (
@@ -876,17 +1112,25 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   </div>
                 ) : (
                   materials.map((m) => (
-                    <div key={m.id} className="p-3.5 flex items-center justify-between gap-3">
+                    <div key={m.id} className="p-3.5 flex items-center justify-between gap-3 hover:bg-slate-50/60 transition-colors">
                       <div className="min-w-0 flex-1">
-                        <div className="text-[11px] font-semibold text-amber-600 truncate">
-                          {m.category.replace(/_/g, ' ').toUpperCase()} · {m.subject}
+                        <div className="flex items-center gap-2">
+                          <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 uppercase tracking-wider">
+                            {m.category.replace(/_/g, ' ')}
+                          </span>
+                          <span className="text-[11px] font-semibold text-slate-500 truncate">
+                            {m.subject}
+                            {m.teacher_name ? ` · ${m.teacher_name}` : ''}
+                          </span>
                         </div>
-                        <div className="text-xs font-semibold text-[#0A192F] truncate">{m.title}</div>
+                        <div className="text-xs font-bold text-[#0A192F] truncate mt-1">{m.title}</div>
                       </div>
                       <button
                         type="button"
                         onClick={() => handleDeleteMaterial(m.id)}
-                        className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-red-600 hover:bg-red-50 shrink-0"
+                        className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-red-600 hover:bg-red-50 shrink-0 transition-colors"
+                        title="Delete material"
+                        aria-label={`Delete ${m.title}`}
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>

@@ -22,6 +22,9 @@ export interface Course {
   banner_url: string;
   logo_url: string;
   price_label: string;
+  is_active?: number | boolean;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export type MaterialCategory =
