@@ -70,6 +70,7 @@ export default function App() {
   const [notifOpen, setNotifOpen] = useState(false);
   const [accessModalOpen, setAccessModalOpen] = useState(false);
   const [exitConfirmOpen, setExitConfirmOpen] = useState(false);
+  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
 
   const [courses, setCourses] = useState<Course[]>([]);
   const [materials, setMaterials] = useState<StudyMaterial[]>([]);
@@ -419,7 +420,12 @@ export default function App() {
     [hasBatchAccess]
   );
 
-  const handleLogout = async () => {
+  const handleLogout = () => {
+    setDrawerOpen(false);
+    setLogoutConfirmOpen(true);
+  };
+
+  const executeLogout = async () => {
     try {
       await apiRequest('/api/auth/logout', { method: 'POST' });
     } catch {
@@ -432,6 +438,7 @@ export default function App() {
     setSessionNotice(null);
     setAccessModalOpen(false);
     setExitConfirmOpen(false);
+    setLogoutConfirmOpen(false);
     setScreen({ name: 'home' });
     setDrawerOpen(false);
   };
@@ -502,12 +509,12 @@ export default function App() {
 
   if (!isOnline) {
     return (
-      <div className="min-h-screen bg-[#0A192F] text-white flex flex-col items-center justify-center gap-6 px-6 py-10 text-center select-none">
+      <div className="min-h-screen bg-[#0A192F] text-white flex flex-col items-center justify-center gap-6 px-6 py-10 text-center select-none animate-fadeIn">
         <BrandMark size="splash" />
         <div className="space-y-2 max-w-md">
           <h1 className="font-display text-2xl sm:text-3xl font-bold text-white">No Internet Connection</h1>
           <p className="text-sm text-slate-300 leading-relaxed">
-            Please connect to a network to proceed. Prime Study requires an active internet connection to run.
+            No Internet Connection. Please check your network and try again.
           </p>
         </div>
         <button
@@ -516,7 +523,7 @@ export default function App() {
           className="min-h-[48px] px-8 rounded-2xl bg-amber-400 text-[#0A192F] font-bold text-sm flex items-center gap-2.5 hover:bg-amber-300 transition shadow-xl"
         >
           <RefreshCw className="w-4 h-4 shrink-0" />
-          <span>Try again and Restart</span>
+          <span>Retry</span>
         </button>
       </div>
     );
@@ -854,6 +861,48 @@ export default function App() {
                   className="flex-1 min-h-[44px] rounded-xl bg-[#0A192F] text-amber-400 text-xs font-bold hover:bg-[#112240] transition"
                 >
                   Exit
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Logout Confirmation Modal */}
+      {logoutConfirmOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 animate-fadeIn"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="logout-confirm-title"
+        >
+          <div className="w-full max-w-sm bg-white rounded-2xl border border-slate-200 shadow-2xl overflow-hidden">
+            <div className="bg-[#0A192F] text-white px-5 py-4 flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-amber-400/15 border border-amber-400/40 flex items-center justify-center shrink-0">
+                <LogOut className="w-5 h-5 text-amber-400" />
+              </div>
+              <h2 id="logout-confirm-title" className="font-display text-base font-bold">
+                Logout
+              </h2>
+            </div>
+            <div className="p-5 space-y-5">
+              <p className="text-sm text-slate-700 leading-relaxed">
+                Are you sure you want to logout?
+              </p>
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setLogoutConfirmOpen(false)}
+                  className="flex-1 min-h-[44px] rounded-xl border border-slate-200 text-xs font-bold text-slate-700 hover:bg-slate-50 transition"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={executeLogout}
+                  className="flex-1 min-h-[44px] rounded-xl bg-[#0A192F] text-amber-400 text-xs font-bold hover:bg-[#112240] transition"
+                >
+                  Logout
                 </button>
               </div>
             </div>

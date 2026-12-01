@@ -270,13 +270,7 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
                     <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-[#0A192F] text-amber-400 flex items-center justify-center group-hover:bg-[#112240] transition shrink-0">
                       <Icon className="w-5 h-5" />
                     </div>
-                    {!hasAccess ? (
-                      <Lock className="w-4 h-4 text-amber-600 shrink-0" />
-                    ) : (
-                      <span className="font-mono text-[11px] text-slate-400 tabular-nums shrink-0">
-                        {String(idx + 1).padStart(2, '0')}
-                      </span>
-                    )}
+                    {!hasAccess && <Lock className="w-4 h-4 text-amber-600 shrink-0" />}
                   </div>
                   <div className="min-w-0">
                     <div className="font-display text-sm sm:text-base font-bold text-[#0A192F] break-words leading-snug">
