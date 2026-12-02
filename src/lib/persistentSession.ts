@@ -3,6 +3,7 @@ const STORE_NAME = 'session_kv';
 const DB_VERSION = 1;
 
 const DEVICE_TOKEN_KEY = 'device_session_token';
+const AUTH_TOKEN_KEY = 'auth_session_jwt';
 const NATIVE_STATE_KEY = 'native_auth_state';
 
 function openPersistentDb(): Promise<IDBDatabase> {
@@ -82,6 +83,45 @@ export async function loadDeviceSessionToken(): Promise<string | null> {
 
 export async function clearDeviceSessionToken(): Promise<void> {
   await idbDelete(DEVICE_TOKEN_KEY);
+}
+
+export async function saveAuthSessionToken(token: string): Promise<void> {
+  if (!token) {
+    await idbDelete(AUTH_TOKEN_KEY);
+    return;
+  }
+  await idbSet(AUTH_TOKEN_KEY, token);
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem('prime_study_auth_jwt', token);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export async function loadAuthSessionToken(): Promise<string | null> {
+  const fromIdb = await idbGet<string>(AUTH_TOKEN_KEY);
+  if (fromIdb) return fromIdb;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage.getItem('prime_study_auth_jwt');
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+export async function clearAuthSessionToken(): Promise<void> {
+  await idbDelete(AUTH_TOKEN_KEY);
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem('prime_study_auth_jwt');
+    }
+  } catch {
+    // ignore storage errors
+  }
 }
 
 export async function saveNativeDbState<T>(state: T): Promise<void> {

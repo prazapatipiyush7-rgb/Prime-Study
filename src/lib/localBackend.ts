@@ -12,6 +12,8 @@ import {
   StudentTestAttempt,
   StudentWatchedLecture,
   StudyMaterial,
+  SupportTicket,
+  TestAttachment,
   TestDetail,
   TestQuestion,
   TestSummary,
@@ -38,6 +40,8 @@ import {
   upsertBatchEntity,
   verifyBatchAdminPasscode,
 } from './supabaseBatch';
+import { fetchLatestAppUpdate, saveAppUpdateDirectToSupabaseTable } from './appUpdates';
+import { CURRENT_APP_VERSION, isSafeApkDownloadUrl } from './appVersion';
 
 const DEFAULT_COURSE_TITLE = '10th Abhay Batch 2027';
 const DEFAULT_COURSE_BANNER = '/assets/aistudio/7275359_125_abhay_10th_banner_app_2026_cd7af1a2.png';
@@ -50,6 +54,14 @@ function normalizeBrandText(value: unknown): string {
   return raw
     .replace(/ABHAY\s+BATCH/gi, 'Prime Study')
     .replace(/Abhay\s+Batch/gi, 'Prime Study');
+}
+
+function normalizeStudentBatchName(value: unknown): string {
+  const raw = String(value ?? '').trim();
+  if (!raw || /^prime\s*study$/i.test(raw)) {
+    return 'Abhay Batch';
+  }
+  return raw;
 }
 
 function normalizeCourseTitle(value: unknown, courseId?: unknown): string {
@@ -70,10 +82,13 @@ function normalizeCourseBanner(value: unknown): string {
   return raw || DEFAULT_COURSE_BANNER;
 }
 
-function normalizePriceLabel(raw: unknown): string {
+function normalizePriceLabel(raw: unknown, accessKey?: string): string {
+  if (accessKey !== undefined && !String(accessKey).trim()) {
+    return 'Free Course';
+  }
   const val = String(raw || '').trim();
-  if (!val || /free/i.test(val) || /included/i.test(val)) {
-    return 'Purchase';
+  if (!val || /included/i.test(val)) {
+    return accessKey && String(accessKey).trim() ? 'Purchase' : 'Free Course';
   }
   return val;
 }
@@ -104,10 +119,12 @@ interface StoredTest {
   title: string;
   subject: string;
   description: string;
+  thumbnail_url?: string;
   duration_minutes: number;
   total_marks: number;
   scheduled_date: string;
   questions: TestQuestion[];
+  attachments?: TestAttachment[];
   is_published: boolean;
   created_at: string;
 }
@@ -116,9 +133,11 @@ interface StoredAttempt {
   id: string;
   test_id: string;
   user_id: string;
+  answers?: Record<string, number>;
   score: number;
   total_marks: number;
   correct_count: number;
+  wrong_count?: number;
   total_questions: number;
   time_taken_seconds: number;
   submitted_at: string;
@@ -146,7 +165,11 @@ interface StoredSupportTicket {
   subject: string;
   message: string;
   status: string;
+  admin_reply?: string;
+  replied_at?: string;
+  resolved_at?: string;
   created_at: string;
+  updated_at?: string;
 }
 
 interface MemoryDatabase {
@@ -190,27 +213,59 @@ function normalizeMobile(raw: string): string {
 
 function sanitizeUser(u: StoredUser): User {
   const { password: _pw, ...rest } = u;
+  const unlockedIds = Array.isArray(u.unlockedCourseIds) ? u.unlockedCourseIds : [];
   return {
     ...rest,
-    batchUnlocked: u.role === 'admin' || Boolean(u.batchUnlocked),
+    batchName: normalizeStudentBatchName(u.batchName),
+    batchUnlocked: u.role === 'admin' || Boolean(u.batchUnlocked) || unlockedIds.length > 0,
+    unlockedCourseIds: unlockedIds,
     activeSessionToken: u.activeSessionToken || '',
   };
 }
 
 function isStoredUserUnlocked(user: StoredUser): boolean {
-  return user.role === 'admin' || Boolean(user.batchUnlocked);
+  const unlockedIds = Array.isArray(user.unlockedCourseIds) ? user.unlockedCourseIds : [];
+  return user.role === 'admin' || Boolean(user.batchUnlocked) || unlockedIds.length > 0;
 }
 
-function assertBatchUnlockedLocal(user: StoredUser): void {
-  if (!isStoredUserUnlocked(user)) {
+function isCourseUnlockedForLocalUser(user: StoredUser, courseId: string, courseAccessKey?: string): boolean {
+  if (user.role === 'admin') return true;
+  const trimmedKey = String(courseAccessKey || '').trim();
+  if (!trimmedKey) {
+    // Courses without an admin-set access key are Free Courses open to all students
+    return true;
+  }
+  const unlockedSet = new Set(Array.isArray(user.unlockedCourseIds) ? user.unlockedCourseIds : []);
+  if (unlockedSet.has(courseId)) return true;
+  if (trimmedKey === 'PRIMESTUDY999+' && Boolean(user.batchUnlocked)) return true;
+  return false;
+}
+
+function isEntityUnlockedForLocalUser(db: MemoryDatabase, user: StoredUser, courseId: string): boolean {
+  if (user.role === 'admin') return true;
+  const cid = String(courseId || '').trim();
+  if (cid) {
+    const course = db.courses.find((c) => c.id === cid);
+    if (course) {
+      return isCourseUnlockedForLocalUser(user, course.id, course.access_key);
+    }
+  }
+  return isStoredUserUnlocked(user);
+}
+
+function assertEntityUnlockedLocal(db: MemoryDatabase, user: StoredUser, courseId: string): void {
+  if (!isEntityUnlockedForLocalUser(db, user, courseId)) {
     if (typeof window !== 'undefined') {
       window.dispatchEvent(
         new CustomEvent('prime-study-batch-locked', {
-          detail: { message: 'Please enter your Access Key to unlock study resources.' },
+          detail: {
+            courseId: courseId || undefined,
+            message: 'Please enter the Access Key to unlock this course and its study resources.',
+          },
         })
       );
     }
-    throw new Error('Batch locked. Enter your Access Key to unlock all study resources.');
+    throw new Error('Course locked. Enter the Access Key to unlock study resources.');
   }
 }
 
@@ -360,6 +415,15 @@ function requireCloudAdminPasscode(db: MemoryDatabase): string {
   requireAdminUser(db);
   const passcode = activeAdminPasscodeMemory.trim();
   if (!passcode) {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('prime-study-admin-reverify', {
+          detail: {
+            message: 'Please verify your Server Admin Passcode to publish cloud updates.',
+          },
+        })
+      );
+    }
     throw new Error('ADMIN_CLOUD_SESSION_EXPIRED: Please verify your Server Admin Passcode to publish cloud updates.');
   }
   return passcode;
@@ -386,16 +450,19 @@ interface LocalStudentActivitySnapshot {
     full_name: string;
     mobile: string;
     email: string;
+    avatar_url?: string;
     class_name: string;
     batch_name: string;
     is_active: number;
     batch_unlocked?: number;
+    unlocked_course_ids?: string[];
     active_session_token?: string;
     created_at: string;
   };
   watchedLectures: StudentWatchedLecture[];
   testAttempts: StudentTestAttempt[];
   completedDpps: StudentCompletedDpp[];
+  supportTickets?: StoredSupportTicket[];
   syncedAt: string;
 }
 
@@ -464,6 +531,17 @@ function buildLocalStudentSnapshot(db: MemoryDatabase, userId: string): LocalStu
     .filter((x): x is StudentCompletedDpp => x !== null)
     .sort((a, b) => b.completed_at.localeCompare(a.completed_at));
 
+  const supportTickets: StoredSupportTicket[] = db.tickets
+    .filter((t) => t.user_id === user.id)
+    .map((t) => ({
+      ...t,
+      admin_reply: t.admin_reply || '',
+      replied_at: t.replied_at || '',
+      resolved_at: t.resolved_at || '',
+      updated_at: t.updated_at || t.created_at,
+    }))
+    .sort((a, b) => b.created_at.localeCompare(a.created_at));
+
   return {
     student: {
       id: user.id,
@@ -471,16 +549,19 @@ function buildLocalStudentSnapshot(db: MemoryDatabase, userId: string): LocalStu
       full_name: user.fullName,
       mobile: user.mobile,
       email: user.email,
+      avatar_url: user.avatarUrl || '',
       class_name: user.className,
-      batch_name: normalizeBrandText(user.batchName || 'Prime Study'),
+      batch_name: normalizeStudentBatchName(user.batchName),
       is_active: user.isActive ? 1 : 0,
       batch_unlocked: user.batchUnlocked ? 1 : 0,
+      unlocked_course_ids: Array.isArray(user.unlockedCourseIds) ? user.unlockedCourseIds : [],
       active_session_token: user.activeSessionToken || '',
       created_at: user.createdAt,
     },
     watchedLectures,
     testAttempts,
     completedDpps,
+    supportTickets,
     syncedAt: new Date().toISOString(),
   };
 }
@@ -495,6 +576,7 @@ async function syncSingleStudentToCloud(db: MemoryDatabase, userId: string): Pro
     full_name: snapshot.student.full_name,
     mobile: snapshot.student.mobile,
     email: snapshot.student.email,
+    avatar_url: snapshot.student.avatar_url || '',
     role: 'student',
     class_name: snapshot.student.class_name,
     batch_name: snapshot.student.batch_name,
@@ -531,11 +613,12 @@ function mergeRemoteSnapshotIntoMemory(db: MemoryDatabase, snapshot: LocalStuden
       email: st.email || '',
       password: '',
       role: 'student',
-      avatarUrl: '',
+      avatarUrl: st.avatar_url || '',
       className: st.class_name || '10th',
-      batchName: normalizeBrandText(st.batch_name || 'Prime Study'),
+      batchName: normalizeStudentBatchName(st.batch_name),
       isActive: st.is_active !== 0,
       batchUnlocked: st.batch_unlocked === 1,
+      unlockedCourseIds: Array.isArray(st.unlocked_course_ids) ? st.unlocked_course_ids : [],
       activeSessionToken: st.active_session_token || '',
       createdAt: st.created_at || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -543,6 +626,11 @@ function mergeRemoteSnapshotIntoMemory(db: MemoryDatabase, snapshot: LocalStuden
     db.users.push(user);
   } else {
     if (st.batch_unlocked === 1) user.batchUnlocked = true;
+    if (st.avatar_url && !user.avatarUrl) user.avatarUrl = st.avatar_url;
+    if (Array.isArray(st.unlocked_course_ids)) {
+      const merged = new Set([...(user.unlockedCourseIds || []), ...st.unlocked_course_ids]);
+      user.unlockedCourseIds = Array.from(merged);
+    }
     if (st.active_session_token && snapshot.syncedAt > (user.updatedAt || '')) {
       user.activeSessionToken = st.active_session_token;
     }
@@ -600,6 +688,55 @@ function mergeRemoteSnapshotIntoMemory(db: MemoryDatabase, snapshot: LocalStuden
       });
     }
   }
+
+  for (const tkt of snapshot.supportTickets || []) {
+    if (!tkt?.id) continue;
+    mergeLocalSupportTicket(db, targetUserId, tkt);
+  }
+}
+
+function mergeLocalSupportTicket(
+  db: MemoryDatabase,
+  targetUserId: string,
+  incoming: Partial<StoredSupportTicket> & { id: string }
+): void {
+  const existing = db.tickets.find((t) => t.id === incoming.id);
+  const inReply = String(incoming.admin_reply || '');
+  const inStatus = String(incoming.status || 'Open');
+  const inCreated = String(incoming.created_at || new Date().toISOString());
+  const inUpdated = String(incoming.updated_at || inCreated);
+
+  if (!existing) {
+    db.tickets.unshift({
+      id: incoming.id,
+      user_id: targetUserId,
+      subject: String(incoming.subject || 'Support Query'),
+      message: String(incoming.message || ''),
+      status: inStatus,
+      admin_reply: inReply,
+      replied_at: String(incoming.replied_at || ''),
+      resolved_at: String(incoming.resolved_at || ''),
+      created_at: inCreated,
+      updated_at: inUpdated,
+    });
+    return;
+  }
+
+  const incomingHasMoreResolution =
+    (Boolean(inReply) && !existing.admin_reply) || (inStatus === 'Resolved' && existing.status !== 'Resolved');
+  const incomingIsNewerAndSafe =
+    inUpdated > (existing.updated_at || existing.created_at) && !(existing.admin_reply && !inReply);
+
+  if (incomingHasMoreResolution || incomingIsNewerAndSafe) {
+    existing.admin_reply = inReply || existing.admin_reply || '';
+    existing.status = inStatus === 'Open' && existing.status !== 'Open' ? existing.status : inStatus;
+    existing.replied_at = String(incoming.replied_at || existing.replied_at || '');
+    existing.resolved_at =
+      existing.status === 'Resolved'
+        ? String(incoming.resolved_at || existing.resolved_at || new Date().toISOString())
+        : existing.resolved_at || '';
+    existing.updated_at = inUpdated > (existing.updated_at || '') ? inUpdated : existing.updated_at;
+  }
 }
 
 async function syncAllStudentsWithCloud(
@@ -616,6 +753,17 @@ async function syncAllStudentsWithCloud(
         const parsed = JSON.parse(row.message) as LocalStudentActivitySnapshot;
         mergeRemoteSnapshotIntoMemory(db, parsed);
         pulledCount += 1;
+      } catch {
+        // skip invalid entry
+      }
+    }
+    for (const row of cloud.notifications.filter((n) => n.type === 'support_ticket_sync')) {
+      try {
+        const parsed = JSON.parse(row.message) as Partial<StoredSupportTicket> & { id?: string };
+        const ticketUserId = String(parsed.user_id || row.target_id || '');
+        if (parsed.id && ticketUserId) {
+          mergeLocalSupportTicket(db, ticketUserId, { ...parsed, id: parsed.id });
+        }
       } catch {
         // skip invalid entry
       }
@@ -640,21 +788,57 @@ async function syncAllStudentsWithCloud(
 async function syncCloudToMemoryDb(db: MemoryDatabase, forceRefresh = false): Promise<void> {
   const cloud = await pullBatchContent(forceRefresh);
 
+  const courseMetaMap = new Map<string, { access_key?: string }>();
+  const testMetaMap = new Map<string, { thumbnail_url?: string; attachments?: TestAttachment[] }>();
+  const notifMetaMap = new Map<string, { thumbnail_url?: string }>();
+  for (const row of cloud.notifications) {
+    if (row.type === 'entity_meta_sync') {
+      try {
+        const parsed = JSON.parse(String(row.message || '{}')) as {
+          kind?: string;
+          entityType?: string;
+          access_key?: string;
+          thumbnail_url?: string;
+          attachments?: TestAttachment[];
+        };
+        const kind = parsed.kind || parsed.entityType;
+        if (kind === 'course') {
+          courseMetaMap.set(String(row.target_id), { access_key: String(parsed.access_key || '') });
+        } else if (kind === 'test') {
+          testMetaMap.set(String(row.target_id), {
+            thumbnail_url: String(parsed.thumbnail_url || ''),
+            attachments: Array.isArray(parsed.attachments) ? parsed.attachments : [],
+          });
+        } else if (kind === 'notification') {
+          notifMetaMap.set(String(row.target_id), { thumbnail_url: String(parsed.thumbnail_url || '') });
+        }
+      } catch {
+        // skip invalid meta
+      }
+    }
+  }
+
   db.courses = cloud.courses
     .filter((c) => c.is_active === undefined || c.is_active === 1 || c.is_active === true)
-    .map((c) => ({
-      id: String(c.id),
-      title: normalizeCourseTitle(c.title, c.id),
-      class_name: String(c.class_name || '10th'),
-      academic_session: String(c.academic_session || ''),
-      description: String(c.description || ''),
-      banner_url: normalizeCourseBanner(c.banner_url),
-      logo_url: String(c.logo_url || ''),
-      price_label: normalizePriceLabel(c.price_label),
-      is_active: c.is_active ?? 1,
-      created_at: String(c.created_at || ''),
-      updated_at: String(c.updated_at || ''),
-    }));
+    .map((c) => {
+      const meta = courseMetaMap.get(String(c.id));
+      const accessKey = String(meta?.access_key ?? c.access_key ?? '').trim();
+      return {
+        id: String(c.id),
+        title: normalizeCourseTitle(c.title, c.id),
+        class_name: String(c.class_name || '10th'),
+        academic_session: String(c.academic_session || ''),
+        description: String(c.description || ''),
+        banner_url: normalizeCourseBanner(c.banner_url),
+        logo_url: String(c.logo_url || ''),
+        price_label: normalizePriceLabel(c.price_label, accessKey),
+        access_key: accessKey,
+        has_access_key: Boolean(accessKey),
+        is_active: c.is_active ?? 1,
+        created_at: String(c.created_at || ''),
+        updated_at: String(c.updated_at || ''),
+      };
+    });
 
   db.materials = cloud.materials.map((m) => ({
     id: String(m.id),
@@ -706,16 +890,19 @@ async function syncCloudToMemoryDb(db: MemoryDatabase, forceRefresh = false): Pr
     } catch {
       parsedQuestions = [];
     }
+    const meta = testMetaMap.get(String(t.id));
     return {
       id: String(t.id),
       course_id: String(t.course_id || ''),
       title: normalizeBrandText(t.title || ''),
       subject: String(t.subject || ''),
       description: normalizeBrandText(t.description || ''),
+      thumbnail_url: String(meta?.thumbnail_url ?? t.thumbnail_url ?? '').trim(),
       duration_minutes: Number(t.duration_minutes || 30),
       total_marks: Number(t.total_marks || 0),
       scheduled_date: String(t.scheduled_date || ''),
       questions: parsedQuestions,
+      attachments: Array.isArray(meta?.attachments) ? meta.attachments : [],
       is_published: t.is_published === undefined ? true : Boolean(t.is_published),
       created_at: String(t.created_at || new Date().toISOString()),
     };
@@ -723,17 +910,27 @@ async function syncCloudToMemoryDb(db: MemoryDatabase, forceRefresh = false): Pr
 
   const personalNotifications = db.notifications.filter((n) => Boolean(n.user_id));
   const cloudBroadcasts = cloud.notifications
-    .filter((n) => !n.user_id && n.type !== 'student_activity_sync')
-    .map((n) => ({
-      id: String(n.id),
-      user_id: null,
-      type: String(n.type || 'announcement'),
-      title: normalizeBrandText(n.title || ''),
-      message: normalizeBrandText(n.message || ''),
-      target_screen: String(n.target_screen || 'home'),
-      target_id: String(n.target_id || ''),
-      created_at: String(n.created_at || new Date().toISOString()),
-    }));
+    .filter(
+      (n) =>
+        !n.user_id &&
+        n.type !== 'student_activity_sync' &&
+        n.type !== 'entity_meta_sync' &&
+        n.type !== 'support_ticket_sync'
+    )
+    .map((n) => {
+      const meta = notifMetaMap.get(String(n.id));
+      return {
+        id: String(n.id),
+        user_id: null,
+        type: String(n.type || 'announcement'),
+        title: normalizeBrandText(n.title || ''),
+        message: normalizeBrandText(n.message || ''),
+        thumbnail_url: String(meta?.thumbnail_url ?? n.thumbnail_url ?? '').trim(),
+        target_screen: String(n.target_screen || 'home'),
+        target_id: String(n.target_id || ''),
+        created_at: String(n.created_at || new Date().toISOString()),
+      };
+    });
 
   db.notifications = [...cloudBroadcasts, ...personalNotifications].sort((a, b) =>
     b.created_at.localeCompare(a.created_at)
@@ -815,9 +1012,6 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     if (!/^\d{10}$/.test(mobile)) {
       throw new Error('Enter a valid 10-digit mobile number.');
     }
-    if (purpose === 'signup' && db.users.some((u) => u.mobile === mobile)) {
-      throw new Error('This mobile number is already registered. Please sign in.');
-    }
     if (purpose === 'reset' && !db.users.some((u) => u.mobile === mobile)) {
       throw new Error('No account found with this mobile number.');
     }
@@ -893,9 +1087,10 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         role: 'student',
         avatarUrl: '',
         className: '10th',
-        batchName: 'Prime Study',
+        batchName: 'Abhay Batch',
         isActive: true,
         batchUnlocked: false,
+        unlockedCourseIds: [],
         activeSessionToken: deviceSessionToken,
         createdAt: nowIso,
         updatedAt: nowIso,
@@ -903,29 +1098,45 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       db.users.push(user);
     } else {
       if (!user.isActive) throw new Error('Account is inactive.');
+      if (!user.fullName || /^Student \d{4}$/.test(user.fullName)) {
+        user.fullName = fullName;
+      }
+      if (email && !user.email) {
+        user.email = email;
+      }
+      if (password) {
+        user.password = password;
+      }
       user.activeSessionToken = deviceSessionToken;
       user.updatedAt = nowIso;
     }
 
-    // Restore batch unlock if unlocked previously on another device
-    if (!user.batchUnlocked) {
+    // Restore batch/course unlock if unlocked previously on another device
+    try {
       const remoteProfile = await fetchUserProfileFromSupabase(user.id, user.mobile);
       if (remoteProfile?.batch_unlocked) {
         user.batchUnlocked = true;
-      } else {
-        try {
-          const cloud = await pullBatchContent(true);
-          for (const row of cloud.notifications.filter((n) => n.type === 'student_activity_sync')) {
-            const parsed = JSON.parse(row.message) as LocalStudentActivitySnapshot;
-            if (parsed.student?.mobile === user.mobile && parsed.student?.batch_unlocked === 1) {
-              user.batchUnlocked = true;
-              break;
-            }
+      }
+      if (remoteProfile?.avatar_url && !user.avatarUrl) {
+        user.avatarUrl = remoteProfile.avatar_url;
+      }
+      const cloud = await pullBatchContent(false);
+      for (const row of cloud.notifications.filter((n) => n.type === 'student_activity_sync')) {
+        const parsed = JSON.parse(row.message) as LocalStudentActivitySnapshot;
+        if (parsed.student?.mobile === user.mobile) {
+          if (parsed.student?.batch_unlocked === 1) user.batchUnlocked = true;
+          if (Array.isArray(parsed.student?.unlocked_course_ids)) {
+            const merged = new Set([...(user.unlockedCourseIds || []), ...parsed.student.unlocked_course_ids]);
+            user.unlockedCourseIds = Array.from(merged);
           }
-        } catch {
-          // ignore offline pull failure
+          if (parsed.student?.avatar_url && !user.avatarUrl) {
+            user.avatarUrl = parsed.student.avatar_url;
+          }
+          break;
         }
       }
+    } catch {
+      // ignore offline pull failure
     }
 
     db.currentUserId = user.id;
@@ -976,7 +1187,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
           role: 'student',
           avatarUrl: '',
           className: '10th',
-          batchName: 'Prime Study',
+          batchName: 'Abhay Batch',
           isActive: true,
           batchUnlocked: false,
           activeSessionToken: '',
@@ -1111,16 +1322,24 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     return { valid: true, user: sanitizeUser(user) } as T;
   }
 
-  if (pathname === '/api/batch/unlock' && method === 'POST') {
+  if (pathname.startsWith('/api/courses/') && pathname.endsWith('/unlock') && method === 'POST') {
     const user = requireCurrentUser(db);
+    const courseId = pathname.split('/')[3];
+    await syncCloudToMemoryDb(db);
+    const course = db.courses.find((c) => c.id === courseId);
+    if (!course) throw new Error('Course not found.');
     const submittedKey = String(body.accessKey ?? body.key ?? '').trim();
-    if (!submittedKey) {
-      throw new Error('Please enter your Access Key.');
+    if (!submittedKey) throw new Error('Please enter your Access Key.');
+    const requiredKey = String(course.access_key || '').trim() || 'PRIMESTUDY999+';
+    if (submittedKey !== requiredKey) {
+      throw new Error('Invalid Access Key for this course. Please verify and try again.');
     }
-    if (submittedKey !== 'PRIMESTUDY999+') {
-      throw new Error('Invalid Access Key. Please enter a valid Prime Study Access Key.');
+    const unlockedSet = new Set(Array.isArray(user.unlockedCourseIds) ? user.unlockedCourseIds : []);
+    unlockedSet.add(courseId);
+    user.unlockedCourseIds = Array.from(unlockedSet);
+    if (!course.access_key || course.access_key === 'PRIMESTUDY999+') {
+      user.batchUnlocked = true;
     }
-    user.batchUnlocked = true;
     user.updatedAt = nowIso;
     await persistNativeState();
     await syncUserProfileToSupabase({
@@ -1129,9 +1348,72 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       full_name: user.fullName,
       mobile: user.mobile,
       email: user.email,
+      avatar_url: user.avatarUrl || '',
       role: user.role,
       class_name: user.className,
-      batch_name: user.batchName || 'Prime Study',
+      batch_name: normalizeStudentBatchName(user.batchName),
+      batch_unlocked: Boolean(user.batchUnlocked),
+      active_session_token: user.activeSessionToken || db.currentDeviceSessionToken || '',
+      updated_at: nowIso,
+    }).catch(() => {});
+    if (user.role === 'student') {
+      syncSingleStudentToCloud(db, user.id).catch(() => {});
+    }
+    return {
+      success: true,
+      message: `${course.title} unlocked! All course materials are now available.`,
+      user: sanitizeUser(user),
+    } as T;
+  }
+
+  if (pathname === '/api/batch/unlock' && method === 'POST') {
+    const user = requireCurrentUser(db);
+    const submittedKey = String(body.accessKey ?? body.key ?? '').trim();
+    const courseId = String(body.courseId || '').trim();
+    if (!submittedKey) {
+      throw new Error('Please enter your Access Key.');
+    }
+    if (courseId) {
+      await syncCloudToMemoryDb(db);
+      const course = db.courses.find((c) => c.id === courseId);
+      if (course && course.access_key && course.access_key !== 'PRIMESTUDY999+') {
+        if (submittedKey !== course.access_key) {
+          throw new Error('Invalid Access Key for this course. Please enter the correct course key.');
+        }
+        const unlockedSet = new Set(Array.isArray(user.unlockedCourseIds) ? user.unlockedCourseIds : []);
+        unlockedSet.add(courseId);
+        user.unlockedCourseIds = Array.from(unlockedSet);
+        user.updatedAt = nowIso;
+        await persistNativeState();
+        if (user.role === 'student') syncSingleStudentToCloud(db, user.id).catch(() => {});
+        return {
+          success: true,
+          message: `${course.title} unlocked! All study resources are now available.`,
+          user: sanitizeUser(user),
+        } as T;
+      }
+    }
+    if (submittedKey !== 'PRIMESTUDY999+') {
+      throw new Error('Invalid Access Key. Please enter a valid Prime Study Access Key.');
+    }
+    user.batchUnlocked = true;
+    if (courseId) {
+      const unlockedSet = new Set(Array.isArray(user.unlockedCourseIds) ? user.unlockedCourseIds : []);
+      unlockedSet.add(courseId);
+      user.unlockedCourseIds = Array.from(unlockedSet);
+    }
+    user.updatedAt = nowIso;
+    await persistNativeState();
+    await syncUserProfileToSupabase({
+      id: user.id,
+      student_code: user.studentCode,
+      full_name: user.fullName,
+      mobile: user.mobile,
+      email: user.email,
+      avatar_url: user.avatarUrl || '',
+      role: user.role,
+      class_name: user.className,
+      batch_name: normalizeStudentBatchName(user.batchName),
       batch_unlocked: true,
       active_session_token: user.activeSessionToken || db.currentDeviceSessionToken || '',
       updated_at: nowIso,
@@ -1148,6 +1430,22 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
 
   if (pathname === '/api/admin/claim' && method === 'POST') {
     throw new Error('Admin Portal uses the Supabase Server Admin Passcode. Please sign in with your passcode.');
+  }
+
+  if (pathname === '/api/admin/reverify' && method === 'POST') {
+    const admin = requireAdminUser(db);
+    const passcode = String(body.passcode || '').trim();
+    if (!passcode) throw new Error('Enter the Server Admin Passcode.');
+    await verifyBatchAdminPasscode(passcode);
+    activeAdminPasscodeMemory = passcode;
+    admin.updatedAt = nowIso;
+    await persistNativeState();
+    return {
+      success: true,
+      message: 'Admin session re-verified.',
+      user: sanitizeUser(admin),
+      token: `mem_${admin.id}`,
+    } as T;
   }
 
   if (pathname === '/api/admin/login' && method === 'POST') {
@@ -1170,9 +1468,10 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         role: 'admin',
         avatarUrl: '',
         className: '10th',
-        batchName: 'Prime Study',
+        batchName: 'Abhay Batch',
         isActive: true,
         batchUnlocked: true,
+        unlockedCourseIds: [],
         activeSessionToken: '',
         createdAt: nowIso,
         updatedAt: nowIso,
@@ -1180,7 +1479,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       db.users.push(admin);
     } else {
       admin.fullName = 'Prime Study Administrator';
-      admin.batchName = 'Prime Study';
+      admin.batchName = 'Abhay Batch';
       admin.batchUnlocked = true;
       admin.updatedAt = nowIso;
     }
@@ -1251,22 +1550,40 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
   }
 
   // ==================== COURSES & MATERIALS (SUPABASE CLOUD) ====================
+  const forceRefreshParam = params.get('refresh') === '1';
+
   if (pathname === '/api/courses' && method === 'GET') {
-    requireCurrentUser(db);
-    await syncCloudToMemoryDb(db);
-    return { courses: db.courses } as T;
+    const user = requireCurrentUser(db);
+    await syncCloudToMemoryDb(db, forceRefreshParam);
+    const isAdmin = user.role === 'admin';
+    const courses = db.courses.map((c) => {
+      const hasCustomKey = Boolean(c.access_key && c.access_key.trim().length > 0);
+      const isUnlocked = isCourseUnlockedForLocalUser(user, c.id, c.access_key);
+      return {
+        ...c,
+        price_label: hasCustomKey ? normalizePriceLabel(c.price_label, c.access_key) : 'Free Course',
+        access_key: isAdmin ? c.access_key || '' : undefined,
+        has_access_key: hasCustomKey,
+        is_locked: !isUnlocked,
+      };
+    });
+    return { courses } as T;
   }
 
   if (pathname === '/api/materials' && method === 'GET') {
     const user = requireCurrentUser(db);
-    if (!isStoredUserUnlocked(user)) {
-      return { materials: [], locked: true } as T;
-    }
-    await syncCloudToMemoryDb(db);
+    await syncCloudToMemoryDb(db, forceRefreshParam);
     const cat = params.get('category');
     const subj = params.get('subject');
+    const courseFilter = params.get('courseId');
     const list = db.materials
-      .filter((m) => (!cat ? true : m.category === cat) && (!subj || subj === 'All' ? true : m.subject === subj))
+      .filter(
+        (m) =>
+          (!cat ? true : m.category === cat) &&
+          (!subj || subj === 'All' ? true : m.subject === subj) &&
+          (!courseFilter ? true : m.course_id === courseFilter) &&
+          isEntityUnlockedForLocalUser(db, user, m.course_id)
+      )
       .map((m) => {
         const prog = db.progress.find((p) => p.user_id === user.id && p.material_id === m.id);
         const dl = db.downloads.find((d) => d.user_id === user.id && d.material_id === m.id);
@@ -1279,16 +1596,16 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
           downloaded_at: dl?.downloaded_at,
         };
       });
-    return { materials: list } as T;
+    return { materials: list, locked: !isStoredUserUnlocked(user) && list.length === 0 } as T;
   }
 
   if (pathname.startsWith('/api/materials/') && method === 'GET') {
     const user = requireCurrentUser(db);
-    assertBatchUnlockedLocal(user);
     const id = pathname.split('/').pop()!;
     await syncCloudToMemoryDb(db, true);
     const mat = db.materials.find((m) => m.id === id);
     if (!mat) throw new Error('Material not found');
+    assertEntityUnlockedLocal(db, user, mat.course_id);
     const prog = db.progress.find((p) => p.user_id === user.id && p.material_id === mat.id);
     const dl = db.downloads.find((d) => d.user_id === user.id && d.material_id === mat.id);
     return {
@@ -1305,39 +1622,119 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
   // ==================== TESTS (SUPABASE CLOUD) ====================
   if (pathname === '/api/tests' && method === 'GET') {
     const user = requireCurrentUser(db);
-    if (!isStoredUserUnlocked(user)) {
-      return { tests: [], locked: true } as T;
-    }
-    await syncCloudToMemoryDb(db);
+    await syncCloudToMemoryDb(db, forceRefreshParam);
     const tests: TestSummary[] = db.tests
-      .filter((t) => t.is_published)
+      .filter((t) => t.is_published && isEntityUnlockedForLocalUser(db, user, t.course_id))
       .map((t) => {
         const userAttempts = db.attempts.filter((a) => a.user_id === user.id && a.test_id === t.id);
         const latest = userAttempts[userAttempts.length - 1];
         return {
           id: t.id,
+          course_id: t.course_id,
           title: t.title,
           subject: t.subject,
           description: t.description,
+          thumbnail_url: t.thumbnail_url || '',
           duration_minutes: t.duration_minutes,
           total_marks: t.total_marks,
           scheduled_date: t.scheduled_date,
           question_count: t.questions.length,
+          attachments: t.attachments || [],
           latest_score: latest ? latest.score : null,
           last_attempted_at: latest ? latest.submitted_at : null,
           attempt_count: userAttempts.length,
         };
       });
-    return { tests } as T;
+    return { tests, locked: !isStoredUserUnlocked(user) && tests.length === 0 } as T;
+  }
+
+  if (pathname.startsWith('/api/tests/') && pathname.endsWith('/result') && method === 'GET') {
+    const user = requireCurrentUser(db);
+    const testId = pathname.split('/')[3];
+    await syncCloudToMemoryDb(db, forceRefreshParam);
+    const test = db.tests.find((t) => t.id === testId);
+    if (!test) throw new Error('Test not found');
+    assertEntityUnlockedLocal(db, user, test.course_id);
+
+    const userAttempts = db.attempts.filter((a) => a.user_id === user.id && a.test_id === test.id);
+    const latest = userAttempts[userAttempts.length - 1];
+    if (!latest) throw new Error('No completed attempt found for this test.');
+
+    const savedAnswers = latest.answers || {};
+    const breakdown = test.questions.map((q) => {
+      const chosen = typeof savedAnswers[q.id] === 'number' ? savedAnswers[q.id] : -1;
+      const isSkipped = chosen === -1;
+      const isCorrect = !isSkipped && chosen === (q.correctIndex ?? 0);
+      return {
+        questionId: q.id,
+        question: q.question,
+        options: q.options,
+        chosenIndex: chosen,
+        correctIndex: q.correctIndex ?? 0,
+        isCorrect,
+        isSkipped,
+        marks: q.marks,
+        explanation: q.explanation || '',
+      };
+    });
+
+    const totalQuestions = test.questions.length;
+    const correctCount = Number(latest.correct_count || 0);
+    const wrongCount =
+      typeof latest.wrong_count === 'number'
+        ? latest.wrong_count
+        : breakdown.filter((b) => !b.isSkipped && !b.isCorrect).length;
+    const unattemptedCount = Math.max(0, totalQuestions - correctCount - wrongCount);
+    const attemptedCount = correctCount + wrongCount;
+    const percentage = test.total_marks > 0 ? Math.round((latest.score / test.total_marks) * 1000) / 10 : 0;
+    const accuracyPercent = attemptedCount > 0 ? Math.round((correctCount / attemptedCount) * 1000) / 10 : 0;
+
+    const certTitle = `Merit Achievement — ${test.title}`;
+    const existingCert = db.certificates.find((c) => c.user_id === user.id && c.title === certTitle);
+
+    return {
+      test: {
+        id: test.id,
+        course_id: test.course_id,
+        title: test.title,
+        subject: test.subject,
+        description: test.description,
+        duration_minutes: test.duration_minutes,
+        total_marks: test.total_marks,
+        scheduled_date: test.scheduled_date,
+        attachments: test.attachments || [],
+      },
+      attempt: {
+        id: latest.id,
+        score: latest.score,
+        total_marks: latest.total_marks,
+        correct_count: correctCount,
+        wrong_count: wrongCount,
+        unattempted_count: unattemptedCount,
+        total_questions: totalQuestions,
+        percentage,
+        accuracy_percent: accuracyPercent,
+        time_taken_seconds: latest.time_taken_seconds,
+        submitted_at: latest.submitted_at,
+      },
+      breakdown,
+      newCertificate: existingCert
+        ? { title: existingCert.title, certificate_code: existingCert.certificate_code }
+        : null,
+    } as T;
   }
 
   if (pathname.startsWith('/api/tests/') && pathname.endsWith('/submit') && method === 'POST') {
     const user = requireCurrentUser(db);
-    assertBatchUnlockedLocal(user);
     const testId = pathname.split('/')[3];
     await syncCloudToMemoryDb(db);
     const test = db.tests.find((t) => t.id === testId);
     if (!test) throw new Error('Test not found');
+    assertEntityUnlockedLocal(db, user, test.course_id);
+
+    if (user.role !== 'admin' && db.attempts.some((a) => a.user_id === user.id && a.test_id === test.id)) {
+      throw new Error('You have already submitted this test. Open See Results to inspect your score and analysis.');
+    }
 
     const answers = (body.answers as Record<string, number>) || {};
     const timeTakenSeconds = Number(body.timeTakenSeconds || 60);
@@ -1346,8 +1743,9 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     let wrongCount = 0;
     const breakdown = test.questions.map((q) => {
       const chosen = typeof answers[q.id] === 'number' ? answers[q.id] : -1;
-      const isCorrect = chosen === q.correctIndex;
-      if (chosen !== -1) {
+      const isSkipped = chosen === -1;
+      const isCorrect = !isSkipped && chosen === q.correctIndex;
+      if (!isSkipped) {
         if (isCorrect) {
           score += q.marks;
           correctCount += 1;
@@ -1362,6 +1760,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         chosenIndex: chosen,
         correctIndex: q.correctIndex ?? 0,
         isCorrect,
+        isSkipped,
         marks: q.marks,
         explanation: q.explanation || '',
       };
@@ -1372,15 +1771,23 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       id: attemptId,
       test_id: test.id,
       user_id: user.id,
+      answers,
       score,
       total_marks: test.total_marks,
       correct_count: correctCount,
+      wrong_count: wrongCount,
       total_questions: test.questions.length,
       time_taken_seconds: timeTakenSeconds,
       submitted_at: nowIso,
     });
 
+    const totalQuestions = test.questions.length;
+    const unattemptedCount = Math.max(0, totalQuestions - correctCount - wrongCount);
+    const attemptedCount = correctCount + wrongCount;
     const pct = test.total_marks > 0 ? (score / test.total_marks) * 100 : 0;
+    const percentage = Math.round(pct * 10) / 10;
+    const accuracyPercent = attemptedCount > 0 ? Math.round((correctCount / attemptedCount) * 1000) / 10 : 0;
+
     let newCertificate: { title: string; certificate_code: string } | null = null;
     if (pct >= 60) {
       const certTitle = `Merit Achievement — ${test.title}`;
@@ -1405,12 +1812,27 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     }
 
     return {
+      test: {
+        id: test.id,
+        course_id: test.course_id,
+        title: test.title,
+        subject: test.subject,
+        description: test.description,
+        duration_minutes: test.duration_minutes,
+        total_marks: test.total_marks,
+        scheduled_date: test.scheduled_date,
+        attachments: test.attachments || [],
+      },
       attempt: {
         id: attemptId,
         score,
         total_marks: test.total_marks,
         correct_count: correctCount,
         wrong_count: wrongCount,
+        unattempted_count: unattemptedCount,
+        total_questions: totalQuestions,
+        percentage,
+        accuracy_percent: accuracyPercent,
         time_taken_seconds: timeTakenSeconds,
         submitted_at: nowIso,
       },
@@ -1421,20 +1843,23 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
 
   if (pathname.startsWith('/api/tests/') && method === 'GET') {
     const user = requireCurrentUser(db);
-    assertBatchUnlockedLocal(user);
     const testId = pathname.split('/').pop()!;
     await syncCloudToMemoryDb(db, true);
     const test = db.tests.find((t) => t.id === testId);
     if (!test) throw new Error('Test not found');
+    assertEntityUnlockedLocal(db, user, test.course_id);
     const isAdmin = user.role === 'admin';
     const detail: TestDetail = {
       id: test.id,
+      course_id: test.course_id,
       title: test.title,
       subject: test.subject,
       description: test.description,
+      thumbnail_url: test.thumbnail_url || '',
       duration_minutes: test.duration_minutes,
       total_marks: test.total_marks,
       scheduled_date: test.scheduled_date,
+      attachments: test.attachments || [],
       questions: test.questions.map((q) => ({
         id: q.id,
         question: q.question,
@@ -1449,27 +1874,27 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
   // ==================== LIVE CLASSES (SUPABASE CLOUD) ====================
   if (pathname === '/api/live-classes' && method === 'GET') {
     const user = requireCurrentUser(db);
-    if (!isStoredUserUnlocked(user)) {
-      return { classes: [], locked: true } as T;
-    }
-    await syncCloudToMemoryDb(db);
+    await syncCloudToMemoryDb(db, forceRefreshParam);
     const isAdmin = user.role === 'admin';
-    const classes = db.liveClasses.map((lc) => {
-      const effStatus = computeEffectiveStatus(lc);
-      return {
-        ...lc,
-        effective_status: effStatus,
-        has_reminder: db.reminders.some((r) => r.user_id === user.id && r.live_class_id === lc.id),
-        meeting_url: isAdmin || effStatus === 'live' ? lc.meeting_url : '',
-      };
-    });
-    return { classes } as T;
+    const classes = db.liveClasses
+      .filter((lc) => isEntityUnlockedForLocalUser(db, user, lc.course_id))
+      .map((lc) => {
+        const effStatus = computeEffectiveStatus(lc);
+        return {
+          ...lc,
+          effective_status: effStatus,
+          has_reminder: db.reminders.some((r) => r.user_id === user.id && r.live_class_id === lc.id),
+          meeting_url: isAdmin || effStatus === 'live' ? lc.meeting_url : '',
+        };
+      });
+    return { classes, locked: !isStoredUserUnlocked(user) && classes.length === 0 } as T;
   }
 
   if (pathname.startsWith('/api/live-classes/') && pathname.endsWith('/reminder') && method === 'POST') {
     const user = requireCurrentUser(db);
-    assertBatchUnlockedLocal(user);
     const lcId = pathname.split('/')[3];
+    const lc = db.liveClasses.find((x) => x.id === lcId);
+    assertEntityUnlockedLocal(db, user, lc?.course_id || '');
     const existingIdx = db.reminders.findIndex((r) => r.user_id === user.id && r.live_class_id === lcId);
     let hasReminder = false;
     if (existingIdx >= 0) {
@@ -1485,7 +1910,10 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
   // ==================== PROGRESS & DOWNLOADS ====================
   if (pathname === '/api/progress' && method === 'GET') {
     const user = requireCurrentUser(db);
-    if (!isStoredUserUnlocked(user)) {
+    await syncCloudToMemoryDb(db, forceRefreshParam);
+    const unlockedMaterials = db.materials.filter((m) => isEntityUnlockedForLocalUser(db, user, m.course_id));
+    const unlockedTests = db.tests.filter((t) => isEntityUnlockedForLocalUser(db, user, t.course_id));
+    if (!isStoredUserUnlocked(user) && unlockedMaterials.length === 0 && unlockedTests.length === 0) {
       const emptySummary: ProgressSummary = {
         totalLectures: 0,
         completedLectures: 0,
@@ -1497,9 +1925,8 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       };
       return { summary: emptySummary, continueLearning: [], locked: true } as T;
     }
-    await syncCloudToMemoryDb(db);
-    const lectures = db.materials.filter((m) => m.category === 'lectures');
-    const dpps = db.materials.filter((m) => m.category === 'dpps');
+    const lectures = unlockedMaterials.filter((m) => m.category === 'lectures');
+    const dpps = unlockedMaterials.filter((m) => m.category === 'dpps');
     const userProg = db.progress.filter((p) => p.user_id === user.id);
     const completedLectures = lectures.filter((l) => userProg.some((p) => p.material_id === l.id && p.completed === 1)).length;
     const completedDpps = dpps.filter((d) => userProg.some((p) => p.material_id === d.id && p.dpp_completed === 1)).length;
@@ -1518,7 +1945,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       completedLectures,
       totalDpps: dpps.length,
       completedDpps,
-      totalTests: db.tests.length,
+      totalTests: unlockedTests.length,
       attemptedTests: attemptedTestIds.size,
       avgScorePercent,
     };
@@ -1535,8 +1962,9 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
 
   if (pathname === '/api/progress/lecture' && method === 'POST') {
     const user = requireCurrentUser(db);
-    assertBatchUnlockedLocal(user);
     const materialId = String(body.materialId || '');
+    const mat = db.materials.find((m) => m.id === materialId);
+    assertEntityUnlockedLocal(db, user, mat?.course_id || '');
     const watchedSeconds = Number(body.watchedSeconds || 0);
     const durationSeconds = Number(body.durationSeconds || 0);
     const completed = body.completed ? 1 : 0;
@@ -1566,8 +1994,9 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
 
   if (pathname === '/api/progress/dpp' && method === 'POST') {
     const user = requireCurrentUser(db);
-    assertBatchUnlockedLocal(user);
     const materialId = String(body.materialId || '');
+    const mat = db.materials.find((m) => m.id === materialId);
+    assertEntityUnlockedLocal(db, user, mat?.course_id || '');
     const completed = body.completed ? 1 : 0;
     const existing = db.progress.find((p) => p.user_id === user.id && p.material_id === materialId);
     if (existing) {
@@ -1593,23 +2022,22 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
 
   if (pathname === '/api/downloads' && method === 'GET') {
     const user = requireCurrentUser(db);
-    if (!isStoredUserUnlocked(user)) {
-      return { downloads: [], locked: true } as T;
-    }
     const userDls = db.downloads.filter((d) => d.user_id === user.id);
     const downloads = userDls
       .map((d) => {
         const mat = db.materials.find((m) => m.id === d.material_id);
-        return mat ? { ...mat, is_downloaded: 1, downloaded_at: d.downloaded_at } : null;
+        if (!mat || !isEntityUnlockedForLocalUser(db, user, mat.course_id)) return null;
+        return { ...mat, is_downloaded: 1, downloaded_at: d.downloaded_at };
       })
       .filter(Boolean);
-    return { downloads } as T;
+    return { downloads, locked: !isStoredUserUnlocked(user) && downloads.length === 0 } as T;
   }
 
   if (pathname === '/api/downloads' && method === 'POST') {
     const user = requireCurrentUser(db);
-    assertBatchUnlockedLocal(user);
     const materialId = String(body.materialId || '');
+    const mat = db.materials.find((m) => m.id === materialId);
+    assertEntityUnlockedLocal(db, user, mat?.course_id || '');
     if (!db.downloads.some((d) => d.user_id === user.id && d.material_id === materialId)) {
       db.downloads.push({ user_id: user.id, material_id: materialId, downloaded_at: nowIso });
       await persistNativeState();
@@ -1628,9 +2056,15 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
   // ==================== NOTIFICATIONS & SUPPORT ====================
   if (pathname === '/api/notifications' && method === 'GET') {
     const user = requireCurrentUser(db);
-    await syncCloudToMemoryDb(db);
+    await syncCloudToMemoryDb(db, forceRefreshParam);
     const items: NotificationItem[] = db.notifications
-      .filter((n) => !n.user_id || n.user_id === user.id)
+      .filter(
+        (n) =>
+          (!n.user_id || n.user_id === user.id) &&
+          n.type !== 'entity_meta_sync' &&
+          n.type !== 'student_activity_sync' &&
+          n.type !== 'support_ticket_sync'
+      )
       .map((n) => ({
         ...n,
         is_read: db.notificationReads.some((r) => r.user_id === user.id && r.notification_id === n.id) ? 1 : 0,
@@ -1660,21 +2094,77 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
 
   if (pathname === '/api/support' && method === 'GET') {
     const user = requireCurrentUser(db);
-    return { tickets: db.tickets.filter((t) => t.user_id === user.id) } as T;
+    try {
+      const cloud = await pullBatchContent(true);
+      for (const row of cloud.notifications) {
+        if (row.type === 'support_ticket_sync') {
+          const parsed = JSON.parse(row.message) as Partial<StoredSupportTicket> & { id?: string };
+          const ticketUserId = String(parsed.user_id || row.target_id || '');
+          if (parsed.id && ticketUserId === user.id) {
+            mergeLocalSupportTicket(db, user.id, { ...parsed, id: parsed.id });
+          }
+        } else if (row.type === 'student_activity_sync') {
+          const parsed = JSON.parse(row.message) as LocalStudentActivitySnapshot;
+          if (parsed.student?.id === user.id) {
+            for (const tkt of parsed.supportTickets || []) {
+              if (tkt?.id) mergeLocalSupportTicket(db, user.id, tkt);
+            }
+          }
+        }
+      }
+      await persistNativeState();
+    } catch {
+      // ignore offline sync warning
+    }
+    const tickets = db.tickets
+      .filter((t) => t.user_id === user.id)
+      .map((t) => ({
+        ...t,
+        admin_reply: t.admin_reply || '',
+        replied_at: t.replied_at || '',
+        resolved_at: t.resolved_at || '',
+        updated_at: t.updated_at || t.created_at,
+      }))
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
+    return { tickets } as T;
   }
 
   if (pathname === '/api/support' && method === 'POST') {
     const user = requireCurrentUser(db);
+    const subject = String(body.subject || 'General Inquiry').trim();
+    const message = String(body.message || '').trim();
+    if (subject.length < 3 || message.length < 5) {
+      throw new Error('Please provide both a subject and message.');
+    }
     const ticket: StoredSupportTicket = {
       id: genId('tkt'),
       user_id: user.id,
-      subject: String(body.subject || 'General Inquiry').trim(),
-      message: String(body.message || '').trim(),
+      subject: subject.slice(0, 120),
+      message: message.slice(0, 2000),
       status: 'Open',
+      admin_reply: '',
+      replied_at: '',
+      resolved_at: '',
       created_at: nowIso,
+      updated_at: nowIso,
     };
     db.tickets.unshift(ticket);
-    return { ticket } as T;
+    await persistNativeState();
+    syncSingleStudentToCloud(db, user.id).catch(() => {});
+    const passcode = activeAdminPasscodeMemory.trim();
+    if (passcode) {
+      upsertBatchEntity(passcode, 'notification', {
+        id: `tkt_sync_${ticket.id}`,
+        user_id: '__student_activity__',
+        type: 'support_ticket_sync',
+        title: ticket.subject,
+        message: JSON.stringify(ticket),
+        target_screen: 'admin',
+        target_id: user.id,
+        created_at: nowIso,
+      }).catch(() => {});
+    }
+    return { success: true, id: ticket.id, ticket } as T;
   }
 
   // ==================== ADMIN (DIRECT SUPABASE CLOUD MUTATIONS) ====================
@@ -1705,6 +2195,8 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         const watchedLectures = snap?.watchedLectures || [];
         const testAttempts = snap?.testAttempts || [];
         const completedDpps = snap?.completedDpps || [];
+        const studentTickets = snap?.supportTickets || [];
+        const openTicketsCount = studentTickets.filter((t) => t.status !== 'Resolved').length;
         const avgScore =
           testAttempts.length > 0
             ? Math.round(testAttempts.reduce((acc, a) => acc + a.percentage, 0) / testAttempts.length)
@@ -1713,6 +2205,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
           ...watchedLectures.map((l) => l.last_accessed_at),
           ...testAttempts.map((a) => a.submitted_at),
           ...completedDpps.map((d) => d.completed_at),
+          ...studentTickets.map((t) => t.updated_at || t.created_at),
         ]
           .filter(Boolean)
           .sort();
@@ -1722,8 +2215,9 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
           full_name: u.fullName,
           mobile: u.mobile,
           email: u.email,
+          avatar_url: u.avatarUrl || '',
           class_name: u.className,
-          batch_name: normalizeBrandText(u.batchName || 'Prime Study'),
+          batch_name: normalizeStudentBatchName(u.batchName),
           is_active: u.isActive ? 1 : 0,
           batch_unlocked: u.batchUnlocked ? 1 : 0,
           created_at: u.createdAt,
@@ -1734,8 +2228,11 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
           avg_test_score_percent: avgScore,
           last_activity_at: timestamps.length > 0 ? timestamps[timestamps.length - 1] : null,
           cloud_synced: cloudSynced,
+          open_tickets_count: openTicketsCount,
+          total_tickets_count: studentTickets.length,
         };
-      });
+      })
+      .sort((a, b) => (b.open_tickets_count || 0) - (a.open_tickets_count || 0));
 
   if (pathname === '/api/admin/students' && method === 'GET') {
     requireAdminUser(db);
@@ -1780,14 +2277,133 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         avg_test_score_percent: 0,
         last_activity_at: null,
         cloud_synced: syncInfo.cloudSynced,
+        open_tickets_count: (snap.supportTickets || []).filter((t) => t.status !== 'Resolved').length,
+        total_tickets_count: (snap.supportTickets || []).length,
       },
       watchedLectures: snap.watchedLectures,
       testAttempts: snap.testAttempts,
       completedDpps: snap.completedDpps,
+      supportTickets: snap.supportTickets || [],
       cloudSynced: syncInfo.cloudSynced,
       syncNote: syncInfo.cloudSyncError || (syncInfo.cloudSynced ? 'Synced with Supabase cloud' : 'Local memory view'),
     };
     return detail as T;
+  }
+
+  if (pathname === '/api/admin/support' && method === 'GET') {
+    requireAdminUser(db);
+    await syncAllStudentsWithCloud(db, false);
+    const tickets: SupportTicket[] = db.tickets
+      .map((t) => {
+        const student = db.users.find((u) => u.id === t.user_id);
+        return {
+          ...t,
+          admin_reply: t.admin_reply || '',
+          replied_at: t.replied_at || '',
+          resolved_at: t.resolved_at || '',
+          updated_at: t.updated_at || t.created_at,
+          student_name: student?.fullName || 'Student',
+          student_code: student?.studentCode || '',
+          student_mobile: student?.mobile || '',
+          student_avatar_url: student?.avatarUrl || '',
+        };
+      })
+      .sort((a, b) => {
+        const rank = (s: string) => (s === 'Open' ? 0 : s === 'Replied' ? 1 : 2);
+        const rDiff = rank(a.status) - rank(b.status);
+        if (rDiff !== 0) return rDiff;
+        return (b.updated_at || b.created_at).localeCompare(a.updated_at || a.created_at);
+      });
+    return { tickets } as T;
+  }
+
+  if (pathname.startsWith('/api/admin/support/') && method === 'PATCH') {
+    requireAdminUser(db);
+    const id = pathname.split('/').pop()!;
+    const existing = db.tickets.find((t) => t.id === id);
+    if (!existing) throw new Error('Support ticket not found.');
+
+    const incomingReply =
+      typeof body.adminReply === 'string'
+        ? body.adminReply.trim().slice(0, 2000)
+        : typeof body.admin_reply === 'string'
+          ? body.admin_reply.trim().slice(0, 2000)
+          : existing.admin_reply || '';
+    const markResolved = Boolean(body.markResolved);
+    const requestedStatus = typeof body.status === 'string' ? body.status.trim() : '';
+
+    if (requestedStatus && !['Open', 'Replied', 'Resolved'].includes(requestedStatus)) {
+      throw new Error('Invalid ticket status.');
+    }
+
+    let nextStatus = existing.status;
+    if (markResolved) {
+      nextStatus = 'Resolved';
+    } else if (requestedStatus) {
+      nextStatus = requestedStatus;
+    } else if (incomingReply) {
+      nextStatus = existing.status === 'Resolved' ? 'Resolved' : 'Replied';
+    }
+
+    if (!incomingReply && nextStatus === existing.status) {
+      throw new Error('Please write a reply message or select a status update.');
+    }
+
+    const nextRepliedAt = incomingReply
+      ? incomingReply !== (existing.admin_reply || '')
+        ? nowIso
+        : existing.replied_at || nowIso
+      : existing.replied_at || '';
+    const nextResolvedAt = nextStatus === 'Resolved' ? existing.resolved_at || nowIso : '';
+
+    existing.status = nextStatus;
+    existing.admin_reply = incomingReply;
+    existing.replied_at = nextRepliedAt;
+    existing.resolved_at = nextResolvedAt;
+    existing.updated_at = nowIso;
+
+    const student = db.users.find((u) => u.id === existing.user_id);
+    const enriched: SupportTicket = {
+      ...existing,
+      student_name: student?.fullName || 'Student',
+      student_code: student?.studentCode || '',
+      student_mobile: student?.mobile || '',
+      student_avatar_url: student?.avatarUrl || '',
+    };
+
+    const notifTitle =
+      nextStatus === 'Resolved'
+        ? `Ticket Solved: ${existing.subject}`
+        : `Support Reply: ${existing.subject}`;
+    const notifMsg = incomingReply || 'Your support ticket has been marked as solved by the Admin.';
+    db.notifications.unshift({
+      id: genId('notif'),
+      user_id: existing.user_id,
+      type: 'support_reply',
+      title: notifTitle,
+      message: notifMsg.slice(0, 500),
+      target_screen: 'help_support',
+      target_id: existing.id,
+      created_at: nowIso,
+    });
+
+    await persistNativeState();
+    const passcode = activeAdminPasscodeMemory.trim();
+    if (passcode) {
+      upsertBatchEntity(passcode, 'notification', {
+        id: `tkt_sync_${existing.id}`,
+        user_id: '__student_activity__',
+        type: 'support_ticket_sync',
+        title: existing.subject,
+        message: JSON.stringify(enriched),
+        target_screen: 'help_support',
+        target_id: existing.user_id,
+        created_at: nowIso,
+      }).catch(() => {});
+      syncSingleStudentToCloud(db, existing.user_id).catch(() => {});
+    }
+
+    return { success: true, ticket: enriched } as T;
   }
 
   if (pathname.startsWith('/api/admin/students/') && method === 'PATCH') {
@@ -1808,6 +2424,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     if (title.length < 2) throw new Error('Course title is required.');
 
     const id = genId('crs');
+    const accessKey = String(body.accessKey ?? body.access_key ?? '').trim();
     let bannerUrl = normalizeProvidedUrl(String(body.bannerUrl || body.banner_url || ''));
     const uploadedBannerBase64 =
       typeof body.uploadedBannerBase64 === 'string' ? body.uploadedBannerBase64 : '';
@@ -1816,6 +2433,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       bannerUrl = uploaded.publicUrl;
     }
 
+    const priceLabel = accessKey ? 'Purchase' : 'Free Course';
     const cloudRecord = {
       id,
       title,
@@ -1824,12 +2442,24 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       description: String(body.description || '').trim(),
       banner_url: bannerUrl,
       logo_url: '',
-      price_label: 'Purchase',
+      price_label: priceLabel,
       is_active: 1,
       created_at: nowIso,
       updated_at: nowIso,
     };
     await upsertBatchEntity(passcode, 'course', cloudRecord);
+    if (accessKey) {
+      await upsertBatchEntity(passcode, 'notification', {
+        id: `meta_${id}`,
+        user_id: '__entity_meta__',
+        type: 'entity_meta_sync',
+        title: `meta:course:${id}`,
+        message: JSON.stringify({ entityType: 'course', access_key: accessKey }),
+        target_screen: 'admin',
+        target_id: id,
+        created_at: nowIso,
+      });
+    }
 
     const course: Course = {
       id,
@@ -1839,7 +2469,9 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       description: cloudRecord.description,
       banner_url: cloudRecord.banner_url,
       logo_url: '',
-      price_label: 'Purchase',
+      price_label: priceLabel,
+      access_key: accessKey,
+      has_access_key: Boolean(accessKey),
     };
     db.courses.push(course);
     invalidateBatchPullCache();
@@ -1854,6 +2486,10 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
 
     const title = String(body.title || c.title).trim();
     if (title.length < 2) throw new Error('Course title is required.');
+    const accessKey =
+      body.accessKey !== undefined || body.access_key !== undefined
+        ? String(body.accessKey ?? body.access_key ?? '').trim()
+        : String(c.access_key || '');
 
     let bannerUrl =
       body.bannerUrl !== undefined ? normalizeProvidedUrl(String(body.bannerUrl || '')) : c.banner_url;
@@ -1864,6 +2500,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       bannerUrl = uploaded.publicUrl;
     }
 
+    const priceLabel = accessKey ? 'Purchase' : 'Free Course';
     const cloudRecord = {
       id,
       title,
@@ -1872,18 +2509,35 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       description: String(body.description ?? c.description).trim(),
       banner_url: bannerUrl,
       logo_url: c.logo_url || '',
-      price_label: c.price_label || '',
+      price_label: priceLabel,
       is_active: 1,
       created_at: c.created_at || nowIso,
       updated_at: nowIso,
     };
     await upsertBatchEntity(passcode, 'course', cloudRecord);
+    if (accessKey) {
+      await upsertBatchEntity(passcode, 'notification', {
+        id: `meta_${id}`,
+        user_id: '__entity_meta__',
+        type: 'entity_meta_sync',
+        title: `meta:course:${id}`,
+        message: JSON.stringify({ entityType: 'course', access_key: accessKey }),
+        target_screen: 'admin',
+        target_id: id,
+        created_at: nowIso,
+      });
+    } else {
+      await deleteBatchEntity(passcode, 'notification', `meta_${id}`).catch(() => {});
+    }
 
     c.title = cloudRecord.title;
     c.class_name = cloudRecord.class_name;
     c.academic_session = cloudRecord.academic_session;
     c.description = cloudRecord.description;
     c.banner_url = cloudRecord.banner_url;
+    c.price_label = priceLabel;
+    c.access_key = accessKey;
+    c.has_access_key = Boolean(accessKey);
     invalidateBatchPullCache();
     return { success: true, course: c } as T;
   }
@@ -1892,6 +2546,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     const passcode = requireCloudAdminPasscode(db);
     const id = pathname.split('/').pop()!;
     await deleteBatchEntity(passcode, 'course', id);
+    await deleteBatchEntity(passcode, 'notification', `meta_${id}`).catch(() => {});
     db.courses = db.courses.filter((x) => x.id !== id);
     invalidateBatchPullCache();
     return { success: true } as T;
@@ -2064,9 +2719,28 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     const title = String(body.title || '').trim();
     const subject = String(body.subject || '').trim();
     const rawQuestions = Array.isArray(body.questions) ? (body.questions as TestQuestion[]) : [];
-    if (title.length < 3 || subject.length < 2 || rawQuestions.length === 0) {
-      throw new Error('Test title, subject, and at least one question are required.');
+    const existingAttachments: TestAttachment[] = Array.isArray(body.attachments)
+      ? (body.attachments as Array<Record<string, unknown>>)
+          .filter((a) => a && typeof a === 'object' && String(a.url || '').trim())
+          .map((a, idx) => ({
+            id: String(a.id || genId(`att${idx}`)),
+            name: String(a.name || `Test File ${idx + 1}`).trim(),
+            url: String(a.url || '').trim(),
+            mimeType: String(a.mimeType || 'application/octet-stream').trim(),
+            sizeLabel: String(a.sizeLabel || '').trim(),
+          }))
+      : [];
+    const uploadedFiles = Array.isArray(body.uploadedFiles)
+      ? (body.uploadedFiles as Array<{ name?: string; dataUrl?: string; mimeType?: string; sizeLabel?: string }>)
+      : [];
+
+    if (title.length < 3 || subject.length < 2) {
+      throw new Error('Test title and subject are required.');
     }
+    if (rawQuestions.length === 0 && existingAttachments.length === 0 && uploadedFiles.length === 0) {
+      throw new Error('Add at least one question or upload a test PDF/file.');
+    }
+
     const questions: TestQuestion[] = rawQuestions.map((q, idx) => ({
       id: q.id || `q_${idx + 1}_${Date.now().toString(36)}`,
       question: String(q.question || '').trim(),
@@ -2075,28 +2749,66 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       marks: Math.max(1, Math.min(20, Number(q.marks || 4))),
       explanation: String(q.explanation || '').trim(),
     }));
-    const totalMarks = questions.reduce((acc, q) => acc + Number(q.marks || 4), 0);
+    const totalMarks =
+      questions.length > 0
+        ? questions.reduce((acc, q) => acc + Number(q.marks || 4), 0)
+        : Math.max(0, Math.min(1000, Number(body.totalMarks ?? 0)));
     const durationMinutes = Number(body.durationMinutes ?? body.duration_minutes ?? 30);
+    const id = genId('test');
+    let thumbnailUrl = normalizeProvidedUrl(String(body.thumbnailUrl ?? body.thumbnail_url ?? ''));
+    const uploadedThumbBase64 =
+      typeof body.uploadedThumbnailBase64 === 'string' ? body.uploadedThumbnailBase64 : '';
+    if (uploadedThumbBase64.startsWith('data:image/')) {
+      const uploadedThumb = await uploadBatchFile(passcode, uploadedThumbBase64, `${id}_thumb`);
+      thumbnailUrl = uploadedThumb.publicUrl;
+    }
+
+    const uploadedAttachments: TestAttachment[] = [];
+    for (let i = 0; i < uploadedFiles.length; i += 1) {
+      const f = uploadedFiles[i];
+      if (!f || !f.dataUrl) continue;
+      const fileName = String(f.name || `test_file_${i + 1}`).trim();
+      const uploaded = await uploadBatchFile(passcode, f.dataUrl, `${id}_att_${existingAttachments.length + i + 1}`, fileName);
+      uploadedAttachments.push({
+        id: genId('attf'),
+        name: fileName,
+        url: uploaded.publicUrl,
+        mimeType: String(f.mimeType || 'application/octet-stream'),
+        sizeLabel: String(f.sizeLabel || ''),
+      });
+    }
+    const finalAttachments = [...existingAttachments, ...uploadedAttachments];
+
     const test: StoredTest = {
-      id: genId('test'),
+      id,
       course_id: String(body.courseId ?? body.course_id ?? '').trim(),
       title,
       subject,
       description: String(body.description || '').trim(),
+      thumbnail_url: thumbnailUrl,
       duration_minutes: durationMinutes,
       total_marks: totalMarks,
       scheduled_date: String(body.scheduledDate ?? body.scheduled_date ?? nowIso.slice(0, 10)),
       questions,
+      attachments: finalAttachments,
       is_published: true,
       created_at: nowIso,
     };
+
+    const notifSummary =
+      questions.length > 0 && finalAttachments.length > 0
+        ? `${totalMarks} Marks · ${questions.length} Questions · ${finalAttachments.length} File(s)`
+        : questions.length > 0
+          ? `${totalMarks} Marks · ${durationMinutes} mins`
+          : `${finalAttachments.length} File(s) attached${totalMarks > 0 ? ` · ${totalMarks} Marks` : ''}`;
 
     const notif = {
       id: genId('notif'),
       user_id: null,
       type: 'new_test',
       title: `New Test Published: ${title}`,
-      message: `${subject} (${totalMarks} Marks · ${durationMinutes} mins) is now available in Tests.`,
+      message: `${subject} (${notifSummary}) is now available in Tests.`,
+      thumbnail_url: thumbnailUrl,
       target_screen: 'tests',
       target_id: test.id,
       created_at: nowIso,
@@ -2115,6 +2827,39 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       is_published: 1,
       created_at: test.created_at,
     });
+    if (thumbnailUrl || finalAttachments.length > 0) {
+      await upsertBatchEntity(passcode, 'notification', {
+        id: `meta_${test.id}`,
+        user_id: '__entity_meta__',
+        type: 'entity_meta_sync',
+        title: `meta:test:${test.id}`,
+        message: JSON.stringify({
+          kind: 'test',
+          entityType: 'test',
+          thumbnail_url: thumbnailUrl,
+          attachments: finalAttachments,
+        }),
+        target_screen: 'admin',
+        target_id: test.id,
+        created_at: nowIso,
+      });
+    }
+    if (thumbnailUrl) {
+      await upsertBatchEntity(passcode, 'notification', {
+        id: `meta_${notif.id}`,
+        user_id: '__entity_meta__',
+        type: 'entity_meta_sync',
+        title: `meta:notification:${notif.id}`,
+        message: JSON.stringify({
+          kind: 'notification',
+          entityType: 'notification',
+          thumbnail_url: thumbnailUrl,
+        }),
+        target_screen: 'admin',
+        target_id: notif.id,
+        created_at: nowIso,
+      });
+    }
     await upsertBatchEntity(passcode, 'notification', notif);
 
     db.tests.unshift(test);
@@ -2132,9 +2877,31 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     const title = String(body.title ?? existing.title).trim();
     const subject = String(body.subject ?? existing.subject).trim();
     const rawQuestions = Array.isArray(body.questions) ? (body.questions as TestQuestion[]) : existing.questions;
-    if (title.length < 3 || subject.length < 2 || rawQuestions.length === 0) {
-      throw new Error('Test title, subject, and at least one question are required.');
+    const baseExistingAttachments: TestAttachment[] =
+      body.attachments !== undefined
+        ? (Array.isArray(body.attachments)
+            ? (body.attachments as Array<Record<string, unknown>>)
+                .filter((a) => a && typeof a === 'object' && String(a.url || '').trim())
+                .map((a, idx) => ({
+                  id: String(a.id || genId(`att${idx}`)),
+                  name: String(a.name || `Test File ${idx + 1}`).trim(),
+                  url: String(a.url || '').trim(),
+                  mimeType: String(a.mimeType || 'application/octet-stream').trim(),
+                  sizeLabel: String(a.sizeLabel || '').trim(),
+                }))
+            : [])
+        : existing.attachments || [];
+    const uploadedFiles = Array.isArray(body.uploadedFiles)
+      ? (body.uploadedFiles as Array<{ name?: string; dataUrl?: string; mimeType?: string; sizeLabel?: string }>)
+      : [];
+
+    if (title.length < 3 || subject.length < 2) {
+      throw new Error('Test title and subject are required.');
     }
+    if (rawQuestions.length === 0 && baseExistingAttachments.length === 0 && uploadedFiles.length === 0) {
+      throw new Error('Add at least one question or upload a test PDF/file.');
+    }
+
     const questions: TestQuestion[] = rawQuestions.map((q, idx) => ({
       id: q.id || `q_${idx + 1}_${Date.now().toString(36)}`,
       question: String(q.question || '').trim(),
@@ -2143,8 +2910,43 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       marks: Math.max(1, Math.min(20, Number(q.marks || 4))),
       explanation: String(q.explanation || '').trim(),
     }));
-    const totalMarks = questions.reduce((acc, q) => acc + Number(q.marks || 4), 0);
+    const totalMarks =
+      questions.length > 0
+        ? questions.reduce((acc, q) => acc + Number(q.marks || 4), 0)
+        : Math.max(0, Math.min(1000, Number(body.totalMarks ?? existing.total_marks ?? 0)));
     const durationMinutes = Number(body.durationMinutes ?? existing.duration_minutes);
+
+    let thumbnailUrl =
+      body.thumbnailUrl !== undefined
+        ? normalizeProvidedUrl(String(body.thumbnailUrl || ''))
+        : String(existing.thumbnail_url || '');
+    const uploadedThumbBase64 =
+      typeof body.uploadedThumbnailBase64 === 'string' ? body.uploadedThumbnailBase64 : '';
+    if (uploadedThumbBase64.startsWith('data:image/')) {
+      const uploadedThumb = await uploadBatchFile(passcode, uploadedThumbBase64, `${id}_thumb`);
+      thumbnailUrl = uploadedThumb.publicUrl;
+    }
+
+    const uploadedAttachments: TestAttachment[] = [];
+    for (let i = 0; i < uploadedFiles.length; i += 1) {
+      const f = uploadedFiles[i];
+      if (!f || !f.dataUrl) continue;
+      const fileName = String(f.name || `test_file_${i + 1}`).trim();
+      const uploaded = await uploadBatchFile(
+        passcode,
+        f.dataUrl,
+        `${id}_att_${baseExistingAttachments.length + i + 1}`,
+        fileName
+      );
+      uploadedAttachments.push({
+        id: genId('attf'),
+        name: fileName,
+        url: uploaded.publicUrl,
+        mimeType: String(f.mimeType || 'application/octet-stream'),
+        sizeLabel: String(f.sizeLabel || ''),
+      });
+    }
+    const finalAttachments = [...baseExistingAttachments, ...uploadedAttachments];
 
     const updated: StoredTest = {
       ...existing,
@@ -2152,10 +2954,12 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       title,
       subject,
       description: String(body.description ?? existing.description).trim(),
+      thumbnail_url: thumbnailUrl,
       duration_minutes: durationMinutes,
       total_marks: totalMarks,
       scheduled_date: String(body.scheduledDate ?? existing.scheduled_date),
       questions,
+      attachments: finalAttachments,
     };
 
     await upsertBatchEntity(passcode, 'test', {
@@ -2171,6 +2975,25 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       is_published: 1,
       created_at: updated.created_at,
     });
+    if (thumbnailUrl || finalAttachments.length > 0) {
+      await upsertBatchEntity(passcode, 'notification', {
+        id: `meta_${updated.id}`,
+        user_id: '__entity_meta__',
+        type: 'entity_meta_sync',
+        title: `meta:test:${updated.id}`,
+        message: JSON.stringify({
+          kind: 'test',
+          entityType: 'test',
+          thumbnail_url: thumbnailUrl,
+          attachments: finalAttachments,
+        }),
+        target_screen: 'admin',
+        target_id: updated.id,
+        created_at: nowIso,
+      });
+    } else {
+      await deleteBatchEntity(passcode, 'notification', `meta_${updated.id}`).catch(() => {});
+    }
 
     const idx = db.tests.findIndex((t) => t.id === id);
     if (idx !== -1) db.tests[idx] = updated;
@@ -2182,6 +3005,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     const passcode = requireCloudAdminPasscode(db);
     const id = pathname.split('/').pop()!;
     await deleteBatchEntity(passcode, 'test', id);
+    await deleteBatchEntity(passcode, 'notification', `meta_${id}`).catch(() => {});
     db.tests = db.tests.filter((t) => t.id !== id);
     invalidateBatchPullCache();
     return { success: true } as T;
@@ -2234,12 +3058,25 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       type: lc.effective_status === 'live' ? 'live_starting' : 'live_upcoming',
       title: lc.effective_status === 'live' ? `Live Now: ${title}` : `Scheduled Live Class: ${title}`,
       message: `${subject}${teacherName ? ` by ${teacherName}` : ''}. Tap to open Live Classes.`,
+      thumbnail_url: thumbnailUrl,
       target_screen: 'live_classes',
       target_id: lc.id,
       created_at: nowIso,
     };
 
     await upsertBatchEntity(passcode, 'live_class', cloudRecord);
+    if (thumbnailUrl) {
+      await upsertBatchEntity(passcode, 'notification', {
+        id: `meta_${notif.id}`,
+        user_id: '__entity_meta__',
+        type: 'entity_meta_sync',
+        title: `meta:notification:${notif.id}`,
+        message: JSON.stringify({ entityType: 'notification', thumbnail_url: thumbnailUrl }),
+        target_screen: 'admin',
+        target_id: notif.id,
+        created_at: nowIso,
+      });
+    }
     await upsertBatchEntity(passcode, 'notification', notif);
 
     db.liveClasses.unshift(lc);
@@ -2268,13 +3105,22 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     const nextMeeting =
       body.meetingUrl !== undefined ? normalizeProvidedUrl(String(body.meetingUrl)) : lc.meeting_url;
 
+    let nextThumbnail =
+      body.thumbnailUrl !== undefined ? normalizeProvidedUrl(String(body.thumbnailUrl || '')) : lc.thumbnail_url;
+    const uploadedThumbBase64 =
+      typeof body.uploadedThumbnailBase64 === 'string' ? body.uploadedThumbnailBase64 : '';
+    if (uploadedThumbBase64.startsWith('data:image/')) {
+      const uploadedThumb = await uploadBatchFile(passcode, uploadedThumbBase64, `${id}_thumb`);
+      nextThumbnail = uploadedThumb.publicUrl;
+    }
+
     const cloudRecord = {
       id: lc.id,
       course_id: nextCourseId,
       title: nextTitle,
       subject: nextSubject,
       teacher_name: nextTeacher,
-      thumbnail_url: lc.thumbnail_url,
+      thumbnail_url: nextThumbnail,
       scheduled_start: nextStart,
       scheduled_end: nextEnd,
       status_override: nextStatus,
@@ -2295,10 +3141,23 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         type: 'live_starting',
         title: `Live Class Starting Now: ${lc.title}`,
         message: `${lc.subject} with ${lc.teacher_name} has started! Join now.`,
+        thumbnail_url: nextThumbnail,
         target_screen: 'live_classes',
         target_id: lc.id,
         created_at: nowIso,
       };
+      if (nextThumbnail) {
+        await upsertBatchEntity(passcode, 'notification', {
+          id: `meta_${notif.id}`,
+          user_id: '__entity_meta__',
+          type: 'entity_meta_sync',
+          title: `meta:notification:${notif.id}`,
+          message: JSON.stringify({ entityType: 'notification', thumbnail_url: nextThumbnail }),
+          target_screen: 'admin',
+          target_id: notif.id,
+          created_at: nowIso,
+        });
+      }
       await upsertBatchEntity(passcode, 'notification', notif);
       db.notifications.unshift(notif);
     }
@@ -2318,16 +3177,38 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
 
   if (pathname === '/api/admin/notifications' && method === 'POST') {
     const passcode = requireCloudAdminPasscode(db);
+    const id = genId('notif');
+    let thumbnailUrl = normalizeProvidedUrl(String(body.thumbnailUrl ?? body.thumbnail_url ?? ''));
+    const uploadedThumbBase64 =
+      typeof body.uploadedThumbnailBase64 === 'string' ? body.uploadedThumbnailBase64 : '';
+    if (uploadedThumbBase64.startsWith('data:image/')) {
+      const uploadedThumb = await uploadBatchFile(passcode, uploadedThumbBase64, `${id}_thumb`);
+      thumbnailUrl = uploadedThumb.publicUrl;
+    }
+
     const notif = {
-      id: genId('notif'),
+      id,
       user_id: null,
       type: String(body.type || 'announcement'),
       title: String(body.title || 'Announcement').trim(),
       message: String(body.message || '').trim(),
+      thumbnail_url: thumbnailUrl,
       target_screen: String(body.targetScreen ?? body.target_screen ?? 'home'),
       target_id: String(body.targetId ?? body.target_id ?? ''),
       created_at: nowIso,
     };
+    if (thumbnailUrl) {
+      await upsertBatchEntity(passcode, 'notification', {
+        id: `meta_${id}`,
+        user_id: '__entity_meta__',
+        type: 'entity_meta_sync',
+        title: `meta:notification:${id}`,
+        message: JSON.stringify({ entityType: 'notification', thumbnail_url: thumbnailUrl }),
+        target_screen: 'admin',
+        target_id: id,
+        created_at: nowIso,
+      });
+    }
     await upsertBatchEntity(passcode, 'notification', notif);
     db.notifications.unshift(notif);
     invalidateBatchPullCache();
@@ -2338,6 +3219,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     const passcode = requireCloudAdminPasscode(db);
     const id = pathname.split('/').pop()!;
     await deleteBatchEntity(passcode, 'notification', id);
+    await deleteBatchEntity(passcode, 'notification', `meta_${id}`).catch(() => {});
     db.notifications = db.notifications.filter((n) => n.id !== id);
     invalidateBatchPullCache();
     return { success: true } as T;
@@ -2364,6 +3246,79 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       };
     });
     return { results } as T;
+  }
+
+  if (pathname === '/api/app-update' && method === 'GET') {
+    const res = await fetchLatestAppUpdate({ forceRefresh: params.get('refresh') === '1' });
+    return { update: res.update, currentVersion: CURRENT_APP_VERSION } as T;
+  }
+
+  if (pathname === '/api/admin/app-update' && method === 'GET') {
+    requireAdminUser(db);
+    const res = await fetchLatestAppUpdate({ forceRefresh: true });
+    return { update: res.update, currentVersion: CURRENT_APP_VERSION } as T;
+  }
+
+  if (pathname === '/api/admin/app-update' && method === 'POST') {
+    const passcode = requireCloudAdminPasscode(db);
+    const version = String(body.version || '').trim().replace(/^v/i, '').slice(0, 32);
+    const releaseNotes = String(body.releaseNotes ?? body.release_notes ?? '').trim().slice(0, 4000);
+    const apkUrl = String(body.apkUrl ?? body.apk_url ?? '').trim().slice(0, 1000);
+    const enablePopup = Boolean(body.enablePopup ?? body.enable_popup);
+    const forceUpdate = Boolean(body.forceUpdate ?? body.force_update);
+
+    if (!version || !/^\d+(\.\d+){0,3}$/.test(version)) {
+      throw new Error('Enter a valid semantic version number (for example: 1.1.0).');
+    }
+    if (apkUrl && !isSafeApkDownloadUrl(apkUrl)) {
+      throw new Error('APK download link must be a valid http(s) URL.');
+    }
+    if (enablePopup && !apkUrl) {
+      throw new Error('Upload an .apk file or paste a direct .apk link before enabling the popup.');
+    }
+
+    const nowIso = new Date().toISOString();
+    const savedTable = await saveAppUpdateDirectToSupabaseTable({
+      version,
+      releaseNotes,
+      apkUrl,
+      enablePopup,
+      forceUpdate,
+    });
+    await upsertBatchEntity(passcode, 'notification', {
+      id: 'meta_app_update_latest',
+      user_id: '__entity_meta__',
+      type: 'entity_meta_sync',
+      title: `App Update v${version}`,
+      message: JSON.stringify({
+        kind: 'app_update',
+        id: 'latest',
+        version,
+        release_notes: releaseNotes,
+        apk_url: apkUrl,
+        enable_popup: enablePopup,
+        force_update: forceUpdate,
+        updated_at: nowIso,
+      }),
+      target_screen: 'admin',
+      target_id: 'app_update_latest',
+      created_at: nowIso,
+    });
+    invalidateBatchPullCache();
+    return {
+      success: true,
+      savedToSupabaseTable: savedTable,
+      savedToCloudSync: true,
+      update: {
+        id: 'latest',
+        version,
+        release_notes: releaseNotes,
+        apk_url: apkUrl,
+        enable_popup: enablePopup,
+        force_update: forceUpdate,
+        updated_at: nowIso,
+      },
+    } as T;
   }
 
   throw new Error(`Unsupported local endpoint: ${method} ${pathname}`);

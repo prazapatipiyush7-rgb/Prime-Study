@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
   --font-display: 'Outfit', system-ui, -apple-system, sans-serif;
@@ -49,6 +50,13 @@
 
   body {
     overflow-wrap: break-word;
+    background-color: #f8fafc;
+    color: #0f172a;
+  }
+
+  html.dark body {
+    background-color: #020617;
+    color: #f1f5f9;
   }
 
   h1, h2, h3, h4, .font-display {
@@ -72,3 +80,70 @@
   scrollbar-width: none;
 }
 
+@keyframes psFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes psSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes psScaleIn {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes psCardEnter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fadeIn {
+  animation: psFadeIn 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-slideUp {
+  animation: psSlideUp 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-scaleIn {
+  animation: psScaleIn 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-cardEnter {
+  animation: psCardEnter 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-fadeIn,
+  .animate-slideUp,
+  .animate-scaleIn,
+  .animate-cardEnter {
+    animation: none !important;
+    transition: none !important;
+  }
+}

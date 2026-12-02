@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowRight, CheckCircle2, KeyRound, Phone, ShieldCheck, User as UserIcon } from 'lucide-react';
 import { apiRequest, setAuthToken } from '../lib/api';
+import { saveAuthSessionToken } from '../lib/persistentSession';
 import { User } from '../types';
 import { BrandMark } from './BrandMark';
 
@@ -105,6 +106,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ sessionNotice, onDismiss
         }),
       });
       setAuthToken(res.token);
+      if (res.token) {
+        await saveAuthSessionToken(res.token).catch(() => {});
+      }
       onSuccess(res.user, res.sessionToken || res.user.activeSessionToken);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Verification failed.');
@@ -125,6 +129,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ sessionNotice, onDismiss
         }),
       });
       setAuthToken(res.token);
+      if (res.token) {
+        await saveAuthSessionToken(res.token).catch(() => {});
+      }
       onSuccess(res.user);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Admin authentication failed.');
@@ -142,7 +149,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ sessionNotice, onDismiss
   };
 
   return (
-    <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-[#0A192F] text-white flex flex-col lg:flex-row">
+    <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-[#0A192F] text-white flex flex-col lg:flex-row animate-fadeIn">
       {/* Left Hero Column */}
       <div className="w-full lg:w-5/12 bg-gradient-to-br from-[#061021] via-[#0A192F] to-[#112240] p-5 sm:p-10 lg:p-12 flex flex-col justify-between border-b lg:border-b-0 lg:border-r border-white/10">
         <div className="min-w-0">
@@ -184,15 +191,15 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ sessionNotice, onDismiss
       </div>
 
       {/* Right Auth Form Column */}
-      <div className="flex-1 min-w-0 bg-slate-50 text-slate-900 flex items-center justify-center p-4 sm:p-10">
-        <div className="w-full max-w-md bg-white rounded-2xl border border-slate-200 p-4 sm:p-8 shadow-sm min-w-0">
+      <div className="flex-1 min-w-0 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex items-center justify-center p-4 sm:p-10">
+        <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-8 shadow-sm min-w-0 animate-slideUp">
           {/* Two Options / Tabs: Sign Up & Admin Portal */}
-          <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl mb-5 sm:mb-6">
+          <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl mb-5 sm:mb-6">
             <button
               type="button"
               onClick={() => switchTab('signup')}
               className={`min-w-0 px-3 py-2.5 text-xs font-semibold rounded-lg transition-colors text-center leading-tight ${
-                tab === 'signup' ? 'bg-[#0A192F] text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                tab === 'signup' ? 'bg-[#0A192F] text-white shadow-sm' : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
               Student Sign Up / Login
@@ -201,7 +208,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ sessionNotice, onDismiss
               type="button"
               onClick={() => switchTab('admin')}
               className={`min-w-0 px-3 py-2.5 text-xs font-semibold rounded-lg transition-colors text-center leading-tight ${
-                tab === 'admin' ? 'bg-[#0A192F] text-amber-400 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                tab === 'admin' ? 'bg-[#0A192F] text-amber-400 shadow-sm' : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
               Admin Portal
@@ -209,13 +216,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ sessionNotice, onDismiss
           </div>
 
           {sessionNotice && (
-            <div className="mb-4 rounded-xl bg-amber-50 border border-amber-300 px-3.5 py-3 text-xs font-semibold text-amber-900 flex items-start justify-between gap-2 break-words">
+            <div className="mb-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 px-3.5 py-3 text-xs font-semibold text-amber-900 dark:text-amber-200 flex items-start justify-between gap-2 break-words">
               <span>{sessionNotice}</span>
               {onDismissNotice && (
                 <button
                   type="button"
                   onClick={onDismissNotice}
-                  className="text-amber-700 hover:text-amber-950 font-bold shrink-0"
+                  className="text-amber-700 dark:text-amber-300 hover:text-amber-950 font-bold shrink-0"
                   aria-label="Dismiss alert"
                 >
                   ×
@@ -224,14 +231,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ sessionNotice, onDismiss
             </div>
           )}
           {error && (
-            <div className="mb-4 rounded-xl bg-red-50 border border-red-200 px-3.5 py-3 text-xs font-medium text-red-700 break-words">
+            <div className="mb-4 rounded-xl bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 px-3.5 py-3 text-xs font-medium text-red-700 dark:text-red-300 break-words">
               {error}
             </div>
           )}
           {infoMsg && (
-            <div className="mb-4 rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-3 text-xs font-medium text-emerald-800 break-words">
+            <div className="mb-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 px-3.5 py-3 text-xs font-medium text-emerald-800 dark:text-emerald-300 break-words">
               <div className="flex items-start gap-2">
-                <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 mt-0.5" />
+                <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400 mt-0.5" />
                 <span className="min-w-0">{infoMsg}</span>
               </div>
             </div>
@@ -241,15 +248,15 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ sessionNotice, onDismiss
           {tab === 'signup' && (
             <form onSubmit={otpSent ? handleVerifyAndAuth : handleRequestOtp} className="space-y-4">
               <div>
-                <h3 className="font-display text-xl font-bold text-[#0A192F]">Student Access</h3>
-                <p className="text-xs text-slate-500 mt-1">
+                <h3 className="font-display text-xl font-bold text-[#0A192F] dark:text-white">Student Access</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                   Enter your mobile number to sign up or continue with your existing Prime Study account securely via OTP.
                 </p>
               </div>
 
               {!otpSent && (
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Full Name (For New Students)</label>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Full Name (For New Students)</label>
                   <div className="relative">
                     <UserIcon className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                     <input
@@ -257,14 +264,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ sessionNotice, onDismiss
                       value={fullName}
                       onChange={(e) => setFullName(e.target.value)}
                       placeholder="Enter your full name (optional for existing users)"
-                      className="w-full h-11 pl-10 pr-4 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-amber-400"
+                      className="w-full h-11 pl-10 pr-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-sm focus:outline-none focus:ring-2 focus:ring-amber-400"
                     />
                   </div>
                 </div>
               )}
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Mobile Number</label>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Mobile Number</label>
                 <div className="relative">
                   <Phone className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                   <input
@@ -276,7 +283,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ sessionNotice, onDismiss
                     value={mobile}
                     onChange={(e) => handleMobileChange(e.target.value)}
                     placeholder="10-digit mobile number"
-                    className="w-full h-11 pl-10 pr-4 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-amber-400 disabled:bg-slate-100"
+                    className="w-full h-11 pl-10 pr-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-sm focus:outline-none focus:ring-2 focus:ring-amber-400 disabled:bg-slate-100 dark:disabled:bg-slate-800/60"
                   />
                 </div>
               </div>
@@ -284,7 +291,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ sessionNotice, onDismiss
               {otpSent && (
                 <div>
                   <div className="flex items-center justify-between mb-1">
-                    <label className="block text-xs font-semibold text-slate-700">Enter 6-Digit OTP</label>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">Enter 6-Digit OTP</label>
                     <button
                       type="button"
                       onClick={() => {
@@ -293,7 +300,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ sessionNotice, onDismiss
                         setSessionId('');
                         resetMessages();
                       }}
-                      className="text-xs font-semibold text-[#0A192F] hover:underline"
+                      className="text-xs font-semibold text-[#0A192F] dark:text-amber-400 hover:underline"
                     >
                       Change Mobile Number
                     </button>
@@ -306,7 +313,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ sessionNotice, onDismiss
                     value={otp}
                     onChange={(e) => setOtp(e.target.value.replace(/\D/g, ''))}
                     placeholder="Enter 6-digit OTP code"
-                    className="w-full h-12 px-4 rounded-xl border border-amber-400 bg-amber-50/40 font-mono text-base tracking-widest text-center focus:outline-none focus:ring-2 focus:ring-amber-400"
+                    className="w-full h-12 px-4 rounded-xl border border-amber-400 bg-amber-50/40 dark:bg-amber-950/30 text-slate-900 dark:text-white font-mono text-base tracking-widest text-center focus:outline-none focus:ring-2 focus:ring-amber-400"
                   />
                 </div>
               )}
@@ -314,7 +321,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ sessionNotice, onDismiss
               <button
                 type="submit"
                 disabled={loading || mobile.length !== 10}
-                className="w-full h-12 rounded-xl bg-[#0A192F] text-white font-semibold text-sm flex items-center justify-center gap-2 hover:bg-[#112240] active:scale-[0.99] transition disabled:opacity-50"
+                className="w-full h-12 rounded-xl bg-[#0A192F] dark:bg-amber-400 text-white dark:text-[#0A192F] font-semibold text-sm flex items-center justify-center gap-2 hover:bg-[#112240] dark:hover:bg-amber-300 active:scale-[0.99] transition disabled:opacity-50"
               >
                 <span>
                   {loading
@@ -323,7 +330,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ sessionNotice, onDismiss
                       ? 'Verify OTP & Continue'
                       : 'Send Mobile Verification OTP'}
                 </span>
-                <ArrowRight className="w-4 h-4 text-amber-400" />
+                <ArrowRight className="w-4 h-4 text-amber-400 dark:text-[#0A192F]" />
               </button>
             </form>
           )}
@@ -336,13 +343,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ sessionNotice, onDismiss
                   <ShieldCheck className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="font-display text-lg font-bold text-[#0A192F]">Administrator Sign In</h3>
-                  <p className="text-xs text-slate-500 mt-0.5">Restricted access for Prime Study faculty &amp; administrators.</p>
+                  <h3 className="font-display text-lg font-bold text-[#0A192F] dark:text-white">Administrator Sign In</h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">Restricted access for Prime Study faculty &amp; administrators.</p>
                 </div>
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Server Admin Passcode</label>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Server Admin Passcode</label>
                 <div className="relative">
                   <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                   <input
@@ -351,7 +358,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ sessionNotice, onDismiss
                     value={adminPasscode}
                     onChange={(e) => setAdminPasscode(e.target.value)}
                     placeholder="Enter ADMIN_PASSCODE"
-                    className="w-full h-11 pl-10 pr-4 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-amber-400"
+                    className="w-full h-11 pl-10 pr-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-sm focus:outline-none focus:ring-2 focus:ring-amber-400"
                   />
                 </div>
               </div>
@@ -359,7 +366,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ sessionNotice, onDismiss
               <button
                 type="submit"
                 disabled={loading}
-                className="w-full h-12 rounded-xl bg-[#0A192F] text-amber-400 font-semibold text-sm hover:bg-[#112240] transition disabled:opacity-50"
+                className="w-full h-12 rounded-xl bg-[#0A192F] dark:bg-amber-400 text-amber-400 dark:text-[#0A192F] font-semibold text-sm hover:bg-[#112240] dark:hover:bg-amber-300 transition disabled:opacity-50"
               >
                 {loading ? 'Verifying...' : 'Access Admin Panel'}
               </button>

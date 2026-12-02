@@ -1,9 +1,13 @@
 import 'dotenv/config';
 import express from 'express';
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { generateVAPIDKeys, sendNotification, setVapidDetails } from 'web-push';
 import { createServer as createViteServer } from 'vite';
 import { db, UPLOADS_DIR, generateId, nextStudentCode } from './server/db.ts';
 import {
@@ -27,15 +31,189 @@ import {
   uploadBatchFile,
   upsertBatchEntity,
   verifyBatchAdminPasscode,
-  type BatchEntityType,
 } from './src/lib/supabaseBatch.ts';
-import { fetchUserProfileFromSupabase, syncUserProfileToSupabase } from './src/lib/supabaseClient.ts';
+import {
+  SUPABASE_PROJECT_URL,
+  fetchUserProfileFromSupabase,
+  getSupabasePublicAnonKey,
+  syncUserProfileToSupabase,
+} from './src/lib/supabaseClient.ts';
+import { CURRENT_APP_VERSION } from './src/lib/appVersion.ts';
 
 let activeCloudAdminPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
 let inflightSqliteSync: Promise<void> | null = null;
 
 function getServerCloudAdminPasscode(): string {
   return process.env.ADMIN_PASSCODE?.trim() || activeCloudAdminPasscode;
+}
+
+function resolveVapidSubject(rawSubject?: string): string {
+  const candidate = (rawSubject || '').trim();
+  if (candidate) {
+    if (/^https?:\/\//i.test(candidate)) {
+      try {
+        new URL(candidate);
+        return candidate;
+      } catch {
+        // invalid URL; fall back below
+      }
+    } else if (/^mailto:[^@\s]+@[^@\s]+\.[^@\s]+$/i.test(candidate)) {
+      try {
+        new URL(candidate);
+        return candidate;
+      } catch {
+        // invalid mailto URL; fall back below
+      }
+    } else if (/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(candidate)) {
+      return `mailto:${candidate}`;
+    }
+    console.warn('Invalid VAPID_SUBJECT provided; falling back to default mailto:support@primestudy.edu');
+  }
+  return 'mailto:support@primestudy.edu';
+}
+
+function applyVapidDetails(subject: string, publicKey: string, privateKey: string): boolean {
+  try {
+    setVapidDetails(subject, publicKey, privateKey);
+    return true;
+  } catch {
+    try {
+      setVapidDetails('mailto:support@primestudy.edu', publicKey, privateKey);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+const VAPID_KEYS = (() => {
+  const envPub = process.env.VAPID_PUBLIC_KEY?.trim();
+  const envPriv = process.env.VAPID_PRIVATE_KEY?.trim();
+  const subject = resolveVapidSubject(process.env.VAPID_SUBJECT);
+  if (envPub && envPriv && applyVapidDetails(subject, envPub, envPriv)) {
+    return { publicKey: envPub, privateKey: envPriv };
+  }
+  const dataDir = path.resolve(process.cwd(), 'data');
+  const vapidFile = path.resolve(dataDir, '.vapid_keys.json');
+  try {
+    if (!fs.existsSync(dataDir)) {
+      fs.mkdirSync(dataDir, { recursive: true });
+    }
+    if (fs.existsSync(vapidFile)) {
+      const parsed = JSON.parse(fs.readFileSync(vapidFile, 'utf8')) as {
+        publicKey?: string;
+        privateKey?: string;
+      };
+      if (parsed.publicKey && parsed.privateKey && applyVapidDetails(subject, parsed.publicKey, parsed.privateKey)) {
+        return { publicKey: parsed.publicKey, privateKey: parsed.privateKey };
+      }
+    }
+    const generated = generateVAPIDKeys();
+    fs.writeFileSync(vapidFile, JSON.stringify(generated), { mode: 0o600 });
+    applyVapidDetails(subject, generated.publicKey, generated.privateKey);
+    return generated;
+  } catch {
+    const generated = generateVAPIDKeys();
+    applyVapidDetails(subject, generated.publicKey, generated.privateKey);
+    return generated;
+  }
+})();
+
+async function sendPushToAllSubscribers(payload: {
+  title: string;
+  body: string;
+  image?: string;
+  tag?: string;
+  targetScreen?: string;
+  targetId?: string;
+}): Promise<void> {
+  const subs = db
+    .prepare('SELECT id, endpoint, p256dh, auth FROM push_subscriptions')
+    .all() as Array<{ id: string; endpoint: string; p256dh: string; auth: string }>;
+  if (subs.length === 0) return;
+
+  const message = JSON.stringify({
+    title: payload.title,
+    body: payload.body,
+    icon: '/pwa-192x192.png',
+    badge: '/pwa-192x192.png',
+    image: payload.image && payload.image.startsWith('http') ? payload.image : undefined,
+    tag: payload.tag || `prime-study-${Date.now()}`,
+    data: {
+      targetScreen: payload.targetScreen || 'home',
+      targetId: payload.targetId || '',
+      url: '/',
+    },
+  });
+
+  await Promise.allSettled(
+    subs.map(async (sub) => {
+      try {
+        await sendNotification(
+          {
+            endpoint: sub.endpoint,
+            keys: { p256dh: sub.p256dh, auth: sub.auth },
+          },
+          message
+        );
+      } catch (err: unknown) {
+        const statusCode =
+          err && typeof err === 'object' && 'statusCode' in err ? Number((err as { statusCode?: unknown }).statusCode) : 0;
+        if (statusCode === 404 || statusCode === 410) {
+          db.prepare('DELETE FROM push_subscriptions WHERE id = ?').run(sub.id);
+        }
+      }
+    })
+  );
+}
+
+async function sendPushToUser(
+  userId: string,
+  payload: {
+    title: string;
+    body: string;
+    tag?: string;
+    targetScreen?: string;
+    targetId?: string;
+  }
+): Promise<void> {
+  const subs = db
+    .prepare('SELECT id, endpoint, p256dh, auth FROM push_subscriptions WHERE user_id = ?')
+    .all(userId) as Array<{ id: string; endpoint: string; p256dh: string; auth: string }>;
+  if (subs.length === 0) return;
+
+  const message = JSON.stringify({
+    title: payload.title,
+    body: payload.body,
+    icon: '/pwa-192x192.png',
+    badge: '/pwa-192x192.png',
+    tag: payload.tag || `prime-study-reply-${Date.now()}`,
+    data: {
+      targetScreen: payload.targetScreen || 'help_support',
+      targetId: payload.targetId || '',
+      url: '/',
+    },
+  });
+
+  await Promise.allSettled(
+    subs.map(async (sub) => {
+      try {
+        await sendNotification(
+          {
+            endpoint: sub.endpoint,
+            keys: { p256dh: sub.p256dh, auth: sub.auth },
+          },
+          message
+        );
+      } catch (err: unknown) {
+        const statusCode =
+          err && typeof err === 'object' && 'statusCode' in err ? Number((err as { statusCode?: unknown }).statusCode) : 0;
+        if (statusCode === 404 || statusCode === 410) {
+          db.prepare('DELETE FROM push_subscriptions WHERE id = ?').run(sub.id);
+        }
+      }
+    })
+  );
 }
 
 const DEFAULT_COURSE_TITLE = '10th Abhay Batch 2027';
@@ -49,6 +227,14 @@ function normalizeBrandText(value: unknown): string {
   return raw
     .replace(/ABHAY\s+BATCH/gi, 'Prime Study')
     .replace(/Abhay\s+Batch/gi, 'Prime Study');
+}
+
+function normalizeStudentBatchName(value: unknown): string {
+  const raw = String(value ?? '').trim();
+  if (!raw || /^prime\s*study$/i.test(raw)) {
+    return 'Abhay Batch';
+  }
+  return raw;
 }
 
 function normalizeCourseTitle(value: unknown, courseId?: unknown): string {
@@ -69,10 +255,13 @@ function normalizeCourseBanner(value: unknown): string {
   return raw || DEFAULT_COURSE_BANNER;
 }
 
-function normalizePriceLabel(value: unknown): string {
+function normalizePriceLabel(value: unknown, accessKey?: string): string {
+  if (accessKey !== undefined && !String(accessKey).trim()) {
+    return 'Free Course';
+  }
   const s = String(value ?? '').trim();
-  if (!s || /free/i.test(s) || /^included$/i.test(s)) {
-    return 'Purchase';
+  if (!s || /^included$/i.test(s)) {
+    return accessKey && String(accessKey).trim() ? 'Purchase' : 'Free Course';
   }
   return s;
 }
@@ -84,10 +273,12 @@ interface StudentActivitySnapshot {
     full_name: string;
     mobile: string;
     email: string;
+    avatar_url?: string;
     class_name: string;
     batch_name: string;
     is_active: number;
     batch_unlocked?: number;
+    unlocked_course_ids?: string[];
     active_session_token?: string;
     created_at: string;
   };
@@ -108,6 +299,7 @@ interface StudentActivitySnapshot {
     test_id: string;
     test_title: string;
     subject: string;
+    answers_json?: string;
     score: number;
     total_marks: number;
     percentage: number;
@@ -123,17 +315,42 @@ interface StudentActivitySnapshot {
     chapter_number: number;
     completed_at: string;
   }>;
+  supportTickets?: Array<{
+    id: string;
+    user_id: string;
+    subject: string;
+    message: string;
+    status: string;
+    admin_reply: string;
+    replied_at: string;
+    resolved_at: string;
+    created_at: string;
+    updated_at: string;
+  }>;
+  purchases?: Array<{
+    id: string;
+    course_id: string;
+    order_code: string;
+    amount_inr: number;
+    status: string;
+    purchased_at: string;
+  }>;
   syncedAt: string;
 }
 
 function buildStudentActivitySnapshot(userId: string): StudentActivitySnapshot | null {
   const user = db
     .prepare(
-      `SELECT id, student_code, full_name, mobile, email, class_name, batch_name, is_active, batch_unlocked, active_session_token, created_at
+      `SELECT id, student_code, full_name, mobile, email, avatar_url, class_name, batch_name, is_active, batch_unlocked, active_session_token, created_at
        FROM users WHERE id = ? AND role = 'student'`
     )
     .get(userId) as StudentActivitySnapshot['student'] | undefined;
   if (!user) return null;
+
+  const unlockRows = db
+    .prepare('SELECT course_id FROM course_unlocks WHERE user_id = ?')
+    .all(userId) as Array<{ course_id: string }>;
+  const unlockedCourseIds = unlockRows.map((r) => r.course_id);
 
   const lectureRows = db
     .prepare(
@@ -179,7 +396,7 @@ function buildStudentActivitySnapshot(userId: string): StudentActivitySnapshot |
   const attemptRows = db
     .prepare(
       `SELECT ta.id, ta.test_id, COALESCE(t.title, 'Test') as test_title, COALESCE(t.subject, '') as subject,
-        ta.score, ta.total_marks, ta.correct_count, ta.wrong_count, ta.time_taken_seconds, ta.submitted_at
+        ta.answers_json, ta.score, ta.total_marks, ta.correct_count, ta.wrong_count, ta.time_taken_seconds, ta.submitted_at
        FROM test_attempts ta
        LEFT JOIN tests t ON t.id = ta.test_id
        WHERE ta.user_id = ?
@@ -190,6 +407,7 @@ function buildStudentActivitySnapshot(userId: string): StudentActivitySnapshot |
     test_id: string;
     test_title: string;
     subject: string;
+    answers_json: string;
     score: number;
     total_marks: number;
     correct_count: number;
@@ -203,6 +421,7 @@ function buildStudentActivitySnapshot(userId: string): StudentActivitySnapshot |
     test_id: a.test_id,
     test_title: a.test_title,
     subject: a.subject,
+    answers_json: a.answers_json || '{}',
     score: Number(a.score || 0),
     total_marks: Number(a.total_marks || 0),
     percentage: a.total_marks > 0 ? Math.round((a.score / a.total_marks) * 100) : 0,
@@ -236,14 +455,59 @@ function buildStudentActivitySnapshot(userId: string): StudentActivitySnapshot |
     completed_at: d.completed_at,
   }));
 
+  const ticketRows = db
+    .prepare(
+      `SELECT id, user_id, subject, message, status,
+        COALESCE(admin_reply, '') as admin_reply,
+        COALESCE(replied_at, '') as replied_at,
+        COALESCE(resolved_at, '') as resolved_at,
+        created_at,
+        COALESCE(NULLIF(updated_at, ''), created_at) as updated_at
+       FROM support_tickets
+       WHERE user_id = ?
+       ORDER BY created_at DESC`
+    )
+    .all(userId) as Array<{
+    id: string;
+    user_id: string;
+    subject: string;
+    message: string;
+    status: string;
+    admin_reply: string;
+    replied_at: string;
+    resolved_at: string;
+    created_at: string;
+    updated_at: string;
+  }>;
+
+  const purchaseRows = db
+    .prepare(
+      `SELECT id, course_id, order_code, amount_inr, status, purchased_at
+       FROM purchases
+       WHERE user_id = ?
+       ORDER BY purchased_at DESC`
+    )
+    .all(userId) as Array<{
+    id: string;
+    course_id: string;
+    order_code: string;
+    amount_inr: number;
+    status: string;
+    purchased_at: string;
+  }>;
+
   return {
     student: {
       ...user,
-      batch_name: normalizeBrandText(user.batch_name || 'Prime Study'),
+      avatar_url: user.avatar_url || '',
+      batch_name: normalizeStudentBatchName(user.batch_name),
+      unlocked_course_ids: unlockedCourseIds,
     },
     watchedLectures,
     testAttempts,
     completedDpps,
+    supportTickets: ticketRows,
+    purchases: purchaseRows,
     syncedAt: new Date().toISOString(),
   };
 }
@@ -258,6 +522,7 @@ async function syncSingleStudentToSupabase(userId: string): Promise<boolean> {
     full_name: snapshot.student.full_name,
     mobile: snapshot.student.mobile,
     email: snapshot.student.email,
+    avatar_url: snapshot.student.avatar_url || '',
     role: 'student',
     class_name: snapshot.student.class_name,
     batch_name: snapshot.student.batch_name,
@@ -287,14 +552,14 @@ function mergeRemoteStudentSnapshotIntoSqlite(snapshot: StudentActivitySnapshot)
   const nowIso = new Date().toISOString();
 
   const existingById = db
-    .prepare('SELECT id, updated_at, batch_unlocked, active_session_token FROM users WHERE id = ?')
+    .prepare('SELECT id, updated_at, batch_unlocked, active_session_token, avatar_url FROM users WHERE id = ?')
     .get(st.id) as
-    | { id: string; updated_at: string; batch_unlocked: number; active_session_token: string }
+    | { id: string; updated_at: string; batch_unlocked: number; active_session_token: string; avatar_url: string }
     | undefined;
   const existingByMobile = db
-    .prepare("SELECT id, updated_at, batch_unlocked, active_session_token FROM users WHERE mobile = ? AND role = 'student'")
+    .prepare("SELECT id, updated_at, batch_unlocked, active_session_token, avatar_url FROM users WHERE mobile = ? AND role = 'student'")
     .get(st.mobile) as
-    | { id: string; updated_at: string; batch_unlocked: number; active_session_token: string }
+    | { id: string; updated_at: string; batch_unlocked: number; active_session_token: string; avatar_url: string }
     | undefined;
 
   const existingRecord = existingById || existingByMobile;
@@ -303,7 +568,7 @@ function mergeRemoteStudentSnapshotIntoSqlite(snapshot: StudentActivitySnapshot)
   if (!existingRecord) {
     db.prepare(`
       INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, batch_unlocked, active_session_token, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 'student', '', ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, 'student', ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       targetUserId,
       st.student_code || nextStudentCode(),
@@ -311,8 +576,9 @@ function mergeRemoteStudentSnapshotIntoSqlite(snapshot: StudentActivitySnapshot)
       st.mobile,
       st.email || '',
       hashPassword(crypto.randomBytes(16).toString('hex')),
+      st.avatar_url || '',
       st.class_name || '10th',
-      normalizeBrandText(st.batch_name || 'Prime Study'),
+      normalizeStudentBatchName(st.batch_name),
       st.is_active === 0 ? 0 : 1,
       st.batch_unlocked === 1 ? 1 : 0,
       st.active_session_token || '',
@@ -324,12 +590,29 @@ function mergeRemoteStudentSnapshotIntoSqlite(snapshot: StudentActivitySnapshot)
     const remoteNewer = Boolean(snapshot.syncedAt && snapshot.syncedAt > (existingRecord.updated_at || ''));
     const nextSessionToken =
       remoteNewer && st.active_session_token ? st.active_session_token : existingRecord.active_session_token || '';
-    if (nextUnlocked !== existingRecord.batch_unlocked || nextSessionToken !== existingRecord.active_session_token) {
-      db.prepare('UPDATE users SET batch_unlocked = ?, active_session_token = ?, updated_at = ? WHERE id = ?').run(
+    const nextAvatar =
+      st.avatar_url && (!existingRecord.avatar_url || remoteNewer) ? st.avatar_url : existingRecord.avatar_url || '';
+    if (
+      nextUnlocked !== existingRecord.batch_unlocked ||
+      nextSessionToken !== existingRecord.active_session_token ||
+      nextAvatar !== (existingRecord.avatar_url || '')
+    ) {
+      db.prepare('UPDATE users SET batch_unlocked = ?, active_session_token = ?, avatar_url = ?, updated_at = ? WHERE id = ?').run(
         nextUnlocked,
         nextSessionToken,
+        nextAvatar,
         remoteNewer ? snapshot.syncedAt : existingRecord.updated_at,
         targetUserId
+      );
+    }
+  }
+
+  for (const cid of st.unlocked_course_ids || []) {
+    if (cid) {
+      db.prepare('INSERT OR IGNORE INTO course_unlocks (user_id, course_id, unlocked_at) VALUES (?, ?, ?)').run(
+        targetUserId,
+        cid,
+        snapshot.syncedAt || nowIso
       );
     }
   }
@@ -392,11 +675,12 @@ function mergeRemoteStudentSnapshotIntoSqlite(snapshot: StudentActivitySnapshot)
     if (!existingAtt && testExists) {
       db.prepare(`
         INSERT INTO test_attempts (id, test_id, user_id, answers_json, score, total_marks, correct_count, wrong_count, time_taken_seconds, submitted_at)
-        VALUES (?, ?, ?, '{}', ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         att.id,
         att.test_id,
         targetUserId,
+        att.answers_json || '{}',
         Number(att.score || 0),
         Number(att.total_marks || 0),
         Number(att.correct_count || 0),
@@ -405,6 +689,150 @@ function mergeRemoteStudentSnapshotIntoSqlite(snapshot: StudentActivitySnapshot)
         att.submitted_at || nowIso
       );
     }
+  }
+
+  for (const tkt of snapshot.supportTickets || []) {
+    if (!tkt?.id) continue;
+    upsertMergedSupportTicket(targetUserId, tkt);
+  }
+
+  for (const pur of snapshot.purchases || []) {
+    if (!pur?.course_id) continue;
+    const exists = db
+      .prepare('SELECT id FROM purchases WHERE user_id = ? AND course_id = ?')
+      .get(targetUserId, pur.course_id);
+    if (!exists) {
+      db.prepare(
+        `INSERT INTO purchases (id, user_id, course_id, order_code, amount_inr, status, purchased_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        pur.id || generateId('pur'),
+        targetUserId,
+        pur.course_id,
+        pur.order_code || `KEY-${st.student_code || 'STU'}`,
+        Number(pur.amount_inr || 999),
+        pur.status || 'Unlocked',
+        pur.purchased_at || nowIso
+      );
+    }
+  }
+}
+
+function upsertMergedSupportTicket(
+  targetUserId: string,
+  incoming: {
+    id: string;
+    subject?: unknown;
+    message?: unknown;
+    status?: unknown;
+    admin_reply?: unknown;
+    replied_at?: unknown;
+    resolved_at?: unknown;
+    created_at?: unknown;
+    updated_at?: unknown;
+  }
+): void {
+  const id = String(incoming.id || '').trim();
+  if (!id) return;
+  const nowIso = new Date().toISOString();
+  const inReply = String(incoming.admin_reply || '');
+  const inStatusRaw = String(incoming.status || 'Open');
+  const inStatus = ['Open', 'Replied', 'Resolved'].includes(inStatusRaw) ? inStatusRaw : 'Open';
+  const inCreated = String(incoming.created_at || nowIso);
+  const inUpdated = String(incoming.updated_at || inCreated);
+  const inRepliedAt = String(incoming.replied_at || '');
+  const inResolvedAt = String(incoming.resolved_at || '');
+
+  const existing = db
+    .prepare(
+      `SELECT id, status, COALESCE(admin_reply, '') as admin_reply, COALESCE(replied_at, '') as replied_at,
+        COALESCE(resolved_at, '') as resolved_at, COALESCE(NULLIF(updated_at, ''), created_at) as updated_at
+       FROM support_tickets WHERE id = ?`
+    )
+    .get(id) as
+    | { id: string; status: string; admin_reply: string; replied_at: string; resolved_at: string; updated_at: string }
+    | undefined;
+
+  if (!existing) {
+    db.prepare(`
+      INSERT INTO support_tickets (id, user_id, subject, message, status, admin_reply, replied_at, resolved_at, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      targetUserId,
+      String(incoming.subject || 'Support Query').slice(0, 120),
+      String(incoming.message || '').slice(0, 2000),
+      inStatus,
+      inReply.slice(0, 2000),
+      inRepliedAt,
+      inResolvedAt,
+      inCreated,
+      inUpdated
+    );
+    return;
+  }
+
+  const incomingHasMoreResolution =
+    (Boolean(inReply) && !existing.admin_reply) || (inStatus === 'Resolved' && existing.status !== 'Resolved');
+  const incomingIsNewerAndSafe =
+    inUpdated > (existing.updated_at || '') && !(existing.admin_reply && !inReply);
+
+  if (incomingHasMoreResolution || incomingIsNewerAndSafe) {
+    const nextReply = inReply || existing.admin_reply;
+    const nextStatus = inStatus === 'Open' && existing.status !== 'Open' ? existing.status : inStatus;
+    db.prepare(`
+      UPDATE support_tickets
+      SET status = ?, admin_reply = ?, replied_at = ?, resolved_at = ?, updated_at = ?
+      WHERE id = ?
+    `).run(
+      nextStatus,
+      nextReply.slice(0, 2000),
+      inRepliedAt || existing.replied_at,
+      nextStatus === 'Resolved' ? inResolvedAt || existing.resolved_at || nowIso : existing.resolved_at,
+      inUpdated > (existing.updated_at || '') ? inUpdated : existing.updated_at,
+      existing.id
+    );
+  }
+}
+
+async function mergeSupportTicketsFromCloud(onlyUserId?: string): Promise<void> {
+  try {
+    const cloud = await pullBatchContent(true);
+    for (const row of cloud.notifications) {
+      if (row.type === 'student_activity_sync') {
+        try {
+          const parsed = JSON.parse(row.message) as StudentActivitySnapshot;
+          if (!onlyUserId || parsed.student?.id === onlyUserId) {
+            mergeRemoteStudentSnapshotIntoSqlite(parsed);
+          }
+        } catch {
+          // ignore malformed sync
+        }
+      } else if (row.type === 'support_ticket_sync') {
+        try {
+          const parsed = JSON.parse(row.message) as {
+            id?: string;
+            user_id?: string;
+            subject?: string;
+            message?: string;
+            status?: string;
+            admin_reply?: string;
+            replied_at?: string;
+            resolved_at?: string;
+            created_at?: string;
+            updated_at?: string;
+          };
+          const ticketUserId = String(parsed.user_id || row.target_id || '');
+          if (parsed.id && ticketUserId && (!onlyUserId || ticketUserId === onlyUserId)) {
+            upsertMergedSupportTicket(ticketUserId, { ...parsed, id: parsed.id });
+          }
+        } catch {
+          // ignore malformed sync
+        }
+      }
+    }
+  } catch {
+    // non-fatal when offline/local
   }
 }
 
@@ -425,6 +853,28 @@ async function syncAllStudentsWithSupabase(pushLocal = false): Promise<{
         const parsed = JSON.parse(row.message) as StudentActivitySnapshot;
         mergeRemoteStudentSnapshotIntoSqlite(parsed);
         pulledCount += 1;
+      } catch {
+        // skip malformed sync record
+      }
+    }
+    for (const row of cloud.notifications.filter((n) => n.type === 'support_ticket_sync')) {
+      try {
+        const parsed = JSON.parse(row.message) as {
+          id?: string;
+          user_id?: string;
+          subject?: string;
+          message?: string;
+          status?: string;
+          admin_reply?: string;
+          replied_at?: string;
+          resolved_at?: string;
+          created_at?: string;
+          updated_at?: string;
+        };
+        const ticketUserId = String(parsed.user_id || row.target_id || '');
+        if (parsed.id && ticketUserId) {
+          upsertMergedSupportTicket(ticketUserId, { ...parsed, id: parsed.id });
+        }
       } catch {
         // skip malformed sync record
       }
@@ -460,14 +910,126 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
 
   const runSync = async () => {
     const cloud = await pullBatchContent(forceRefresh);
+
+    const courseMetaMap = new Map<string, { access_key?: string }>();
+    const testMetaMap = new Map<
+      string,
+      {
+        thumbnail_url?: string;
+        attachments?: Array<{ id: string; name: string; url: string; mimeType: string; sizeLabel?: string }>;
+      }
+    >();
+    const notifMetaMap = new Map<string, { thumbnail_url?: string }>();
+    const cloudMetaFolders: Array<{
+      id: string;
+      course_id: string;
+      category: string;
+      parent_folder_id: string;
+      title: string;
+      created_at: string;
+    }> = [];
+    const materialMetaMap = new Map<
+      string,
+      {
+        folder_id?: string;
+        download_folder_id?: string;
+        attached_note_id?: string;
+        attached_note_title?: string;
+        attached_note_file_url?: string;
+      }
+    >();
+
+    let syncedAppUpdate: {
+      id: string;
+      version: string;
+      release_notes: string;
+      apk_url: string;
+      enable_popup: boolean;
+      force_update: boolean;
+      updated_at: string;
+    } | null = null;
+
+    for (const n of cloud.notifications) {
+      if (n.type === 'entity_meta_sync' && n.target_id && n.message) {
+        try {
+          const parsed = JSON.parse(n.message) as {
+            kind?: string;
+            entityType?: string;
+            access_key?: string;
+            thumbnail_url?: string;
+            attachments?: Array<{ id: string; name: string; url: string; mimeType: string; sizeLabel?: string }>;
+            id?: string;
+            course_id?: string;
+            category?: string;
+            parent_folder_id?: string;
+            title?: string;
+            created_at?: string;
+            folder_id?: string;
+            download_folder_id?: string;
+            attached_note_id?: string;
+            attached_note_title?: string;
+            attached_note_file_url?: string;
+            version?: string;
+            release_notes?: string;
+            apk_url?: string;
+            enable_popup?: boolean;
+            force_update?: boolean;
+            updated_at?: string;
+          };
+          const metaKind = parsed.kind || parsed.entityType;
+          if (metaKind === 'course') {
+            courseMetaMap.set(n.target_id, { access_key: parsed.access_key || '' });
+          } else if (metaKind === 'test') {
+            testMetaMap.set(n.target_id, {
+              thumbnail_url: parsed.thumbnail_url || '',
+              attachments: Array.isArray(parsed.attachments) ? parsed.attachments : [],
+            });
+          } else if (metaKind === 'notification') {
+            notifMetaMap.set(n.target_id, { thumbnail_url: parsed.thumbnail_url || '' });
+          } else if (metaKind === 'folder' && parsed.title) {
+            cloudMetaFolders.push({
+              id: parsed.id || n.target_id,
+              course_id: String(parsed.course_id || ''),
+              category: String(parsed.category || ''),
+              parent_folder_id: String(parsed.parent_folder_id || ''),
+              title: String(parsed.title || ''),
+              created_at: String(parsed.created_at || n.created_at || new Date().toISOString()),
+            });
+          } else if (metaKind === 'material_meta') {
+            materialMetaMap.set(n.target_id, {
+              folder_id: String(parsed.folder_id || ''),
+              download_folder_id: String(parsed.download_folder_id || ''),
+              attached_note_id: String(parsed.attached_note_id || ''),
+              attached_note_title: String(parsed.attached_note_title || ''),
+              attached_note_file_url: String(parsed.attached_note_file_url || ''),
+            });
+          } else if (metaKind === 'app_update') {
+            syncedAppUpdate = {
+              id: 'latest',
+              version: String(parsed.version || ''),
+              release_notes: String(parsed.release_notes || ''),
+              apk_url: String(parsed.apk_url || ''),
+              enable_popup: Boolean(parsed.enable_popup),
+              force_update: Boolean(parsed.force_update),
+              updated_at: String(parsed.updated_at || n.created_at || new Date().toISOString()),
+            };
+          }
+        } catch {
+          // ignore malformed metadata row
+        }
+      }
+    }
+
     db.exec('BEGIN');
     try {
       db.exec('DELETE FROM courses;');
       const upsertCourse = db.prepare(`
-        INSERT OR REPLACE INTO courses (id, title, class_name, academic_session, description, banner_url, logo_url, price_label, is_active, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT OR REPLACE INTO courses (id, title, class_name, academic_session, description, banner_url, logo_url, price_label, access_key, is_active, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const c of cloud.courses) {
+        const meta = courseMetaMap.get(String(c.id));
+        const accessKey = String(meta?.access_key ?? c.access_key ?? '').trim();
         upsertCourse.run(
           String(c.id),
           normalizeCourseTitle(c.title, c.id),
@@ -476,23 +1038,42 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
           String(c.description || ''),
           normalizeCourseBanner(c.banner_url),
           String(c.logo_url || ''),
-          normalizePriceLabel(c.price_label),
+          normalizePriceLabel(c.price_label, accessKey),
+          accessKey,
           c.is_active === false || c.is_active === 0 ? 0 : 1,
           String(c.created_at || new Date().toISOString()),
           String(c.updated_at || c.created_at || new Date().toISOString())
         );
       }
 
+      db.exec('DELETE FROM folders;');
+      const upsertFolder = db.prepare(`
+        INSERT OR REPLACE INTO folders (id, course_id, category, parent_folder_id, title, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `);
+      for (const f of [...(cloud.folders || []), ...cloudMetaFolders]) {
+        upsertFolder.run(
+          String(f.id),
+          String(f.course_id || ''),
+          String(f.category || ''),
+          String(f.parent_folder_id || ''),
+          normalizeBrandText(f.title || ''),
+          String(f.created_at || new Date().toISOString())
+        );
+      }
+
       db.exec('DELETE FROM study_materials;');
       const upsertMaterial = db.prepare(`
-        INSERT OR REPLACE INTO study_materials (id, course_id, category, subject, title, description, teacher_name, file_url, video_url, thumbnail_url, duration_seconds, file_size_label, chapter_number, content_body, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT OR REPLACE INTO study_materials (id, course_id, category, subject, title, description, teacher_name, file_url, video_url, thumbnail_url, duration_seconds, file_size_label, chapter_number, content_body, created_at, folder_id, download_folder_id, attached_note_id, attached_note_title, attached_note_file_url)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
-      for (const m of cloud.materials) {
+      for (const m of cloud.materials as any[]) {
+        const matId = String(m.id);
+        const matMeta = materialMetaMap.get(matId);
         upsertMaterial.run(
-          String(m.id),
+          matId,
           String(m.course_id || ''),
-          String(m.category || 'notes'),
+          String(m.category || 'dpps'),
           String(m.subject || ''),
           normalizeBrandText(m.title || ''),
           normalizeBrandText(m.description || ''),
@@ -504,7 +1085,12 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
           String(m.file_size_label || ''),
           Number(m.chapter_number || 1),
           normalizeBrandText(m.content_body || ''),
-          String(m.created_at || new Date().toISOString())
+          String(m.created_at || new Date().toISOString()),
+          String(matMeta?.folder_id ?? m.folder_id ?? ''),
+          String(matMeta?.download_folder_id ?? m.download_folder_id ?? ''),
+          String(matMeta?.attached_note_id ?? m.attached_note_id ?? ''),
+          String(matMeta?.attached_note_title ?? m.attached_note_title ?? ''),
+          String(matMeta?.attached_note_file_url ?? m.attached_note_file_url ?? '')
         );
       }
 
@@ -533,21 +1119,26 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
 
       db.exec('DELETE FROM tests;');
       const upsertTest = db.prepare(`
-        INSERT OR REPLACE INTO tests (id, course_id, title, subject, description, duration_minutes, total_marks, scheduled_date, questions_json, is_published, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT OR REPLACE INTO tests (id, course_id, title, subject, description, thumbnail_url, duration_minutes, total_marks, scheduled_date, questions_json, attachments_json, is_published, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const t of cloud.tests) {
         const qJson = typeof t.questions_json === 'string' ? t.questions_json : JSON.stringify(t.questions_json || []);
+        const meta = testMetaMap.get(String(t.id));
+        const thumbUrl = String(meta?.thumbnail_url ?? t.thumbnail_url ?? '').trim();
+        const attachmentsJson = JSON.stringify(Array.isArray(meta?.attachments) ? meta.attachments : []);
         upsertTest.run(
           String(t.id),
           String(t.course_id || ''),
           normalizeBrandText(t.title || ''),
           String(t.subject || ''),
           normalizeBrandText(t.description || ''),
+          thumbUrl,
           Number(t.duration_minutes || 30),
           Number(t.total_marks || 0),
           String(t.scheduled_date || ''),
           qJson,
+          attachmentsJson,
           t.is_published === false || t.is_published === 0 ? 0 : 1,
           String(t.created_at || new Date().toISOString())
         );
@@ -555,21 +1146,43 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
 
       db.exec('DELETE FROM notifications WHERE user_id IS NULL;');
       const broadcastNotifs = cloud.notifications.filter(
-        (n) => !n.user_id && n.type !== 'student_activity_sync'
+        (n) =>
+          !n.user_id &&
+          n.type !== 'student_activity_sync' &&
+          n.type !== 'entity_meta_sync' &&
+          n.type !== 'support_ticket_sync'
       );
       const upsertNotif = db.prepare(`
-        INSERT OR REPLACE INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
-        VALUES (?, NULL, ?, ?, ?, ?, ?, ?)
+        INSERT OR REPLACE INTO notifications (id, user_id, type, title, message, thumbnail_url, target_screen, target_id, created_at)
+        VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const n of broadcastNotifs) {
+        const meta = notifMetaMap.get(String(n.id));
+        const thumbUrl = String(meta?.thumbnail_url ?? n.thumbnail_url ?? '').trim();
         upsertNotif.run(
           String(n.id),
           String(n.type || 'announcement'),
           normalizeBrandText(n.title || ''),
           normalizeBrandText(n.message || ''),
+          thumbUrl,
           String(n.target_screen || 'home'),
           String(n.target_id || ''),
           String(n.created_at || new Date().toISOString())
+        );
+      }
+
+      if (syncedAppUpdate && (syncedAppUpdate.version || syncedAppUpdate.apk_url)) {
+        db.prepare(`
+          INSERT OR REPLACE INTO app_updates (id, version, release_notes, apk_url, enable_popup, force_update, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          'latest',
+          syncedAppUpdate.version,
+          syncedAppUpdate.release_notes,
+          syncedAppUpdate.apk_url,
+          syncedAppUpdate.enable_popup ? 1 : 0,
+          syncedAppUpdate.force_update ? 1 : 0,
+          syncedAppUpdate.updated_at
         );
       }
 
@@ -628,8 +1241,68 @@ function getEffectiveLiveStatus(row: {
   return 'upcoming';
 }
 
+function getUnlockedCourseIdSet(userId: string): Set<string> {
+  const rows = db.prepare('SELECT course_id FROM course_unlocks WHERE user_id = ?').all(userId) as Array<{
+    course_id: string;
+  }>;
+  return new Set(rows.map((r) => r.course_id));
+}
+
+function isCourseUnlockedForUser(
+  user: AuthenticatedRequest['authUser'] | undefined,
+  courseId: string,
+  courseAccessKey: string,
+  unlockedSet: Set<string>
+): boolean {
+  if (!user) return false;
+  if (user.role === 'admin') return true;
+  const trimmedKey = String(courseAccessKey || '').trim();
+  if (!trimmedKey) {
+    // Courses without an admin-set access key are Free Courses open to all students
+    return true;
+  }
+  const defaultKey = process.env.BATCH_ACCESS_KEY?.trim() || 'PRIMESTUDY999+';
+  if (unlockedSet.has(courseId)) return true;
+  if (trimmedKey === defaultKey && user.batch_unlocked === 1) return true;
+  return false;
+}
+
+function getCourseLockMapForUser(user: AuthenticatedRequest['authUser']): {
+  unlockedSet: Set<string>;
+  coursesById: Map<string, { id: string; access_key: string }>;
+} {
+  const unlockedSet = user ? getUnlockedCourseIdSet(user.id) : new Set<string>();
+  const allCourses = db.prepare('SELECT id, access_key FROM courses WHERE is_active = 1').all() as Array<{
+    id: string;
+    access_key: string;
+  }>;
+  const coursesById = new Map<string, { id: string; access_key: string }>();
+  for (const c of allCourses) {
+    coursesById.set(c.id, c);
+  }
+  return { unlockedSet, coursesById };
+}
+
+function isEntityUnlockedForUser(
+  user: AuthenticatedRequest['authUser'] | undefined,
+  courseId: string,
+  unlockedSet: Set<string>,
+  coursesById: Map<string, { id: string; access_key: string }>
+): boolean {
+  if (!user) return false;
+  if (user.role === 'admin') return true;
+  const cid = String(courseId || '').trim();
+  if (cid && coursesById.has(cid)) {
+    const c = coursesById.get(cid)!;
+    return isCourseUnlockedForUser(user, c.id, c.access_key, unlockedSet);
+  }
+  if (user.batch_unlocked === 1) return true;
+  return unlockedSet.size > 0;
+}
+
 function sanitizeUser(row: AuthenticatedRequest['authUser']) {
   if (!row) return null;
+  const unlockedIds = Array.from(getUnlockedCourseIdSet(row.id));
   return {
     id: row.id,
     studentCode: row.student_code,
@@ -639,9 +1312,10 @@ function sanitizeUser(row: AuthenticatedRequest['authUser']) {
     role: row.role,
     avatarUrl: row.avatar_url || '',
     className: row.class_name,
-    batchName: row.batch_name,
+    batchName: normalizeStudentBatchName(row.batch_name),
     isActive: row.is_active === 1,
-    batchUnlocked: row.role === 'admin' || row.batch_unlocked === 1,
+    batchUnlocked: row.role === 'admin' || row.batch_unlocked === 1 || unlockedIds.length > 0,
+    unlockedCourseIds: unlockedIds,
     activeSessionToken: row.active_session_token || '',
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -650,7 +1324,8 @@ function sanitizeUser(row: AuthenticatedRequest['authUser']) {
 
 function isUserBatchUnlocked(user: AuthenticatedRequest['authUser'] | undefined): boolean {
   if (!user) return false;
-  return user.role === 'admin' || user.batch_unlocked === 1;
+  if (user.role === 'admin' || user.batch_unlocked === 1) return true;
+  return getUnlockedCourseIdSet(user.id).size > 0;
 }
 
 function requireAuth(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction): void {
@@ -685,17 +1360,6 @@ function requireAuth(req: AuthenticatedRequest, res: express.Response, next: exp
   next();
 }
 
-function requireBatchUnlocked(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction): void {
-  if (!isUserBatchUnlocked(req.authUser)) {
-    res.status(403).json({
-      error: 'Batch access is locked. Please enter your Access Key to unlock study resources.',
-      code: 'BATCH_LOCKED',
-    });
-    return;
-  }
-  next();
-}
-
 function requireAdmin(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction): void {
   requireAuth(req, res, () => {
     if (req.authUser?.role !== 'admin') {
@@ -711,6 +1375,55 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '60mb' }));
   app.use('/api', verifyCsrfIfCookieAuth);
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, timestamp: Date.now() });
+  });
+
+  // ==================== WEB PUSH SUBSCRIPTIONS ====================
+  app.get('/api/push/vapid-public-key', requireAuth, (_req, res) => {
+    res.json({ publicKey: VAPID_KEYS.publicKey });
+  });
+
+  app.post('/api/push/subscribe', requireAuth, (req: AuthenticatedRequest, res) => {
+    const endpoint = String(req.body?.endpoint || '').trim();
+    const p256dh = String(req.body?.keys?.p256dh || '').trim();
+    const auth = String(req.body?.keys?.auth || '').trim();
+    if (!endpoint || !p256dh || !auth || !endpoint.startsWith('https://')) {
+      res.status(400).json({ error: 'Valid push subscription payload is required.' });
+      return;
+    }
+    const existing = db
+      .prepare('SELECT id FROM push_subscriptions WHERE endpoint = ?')
+      .get(endpoint) as { id: string } | undefined;
+    const nowIso = new Date().toISOString();
+    const userAgent = String(req.headers['user-agent'] || '').slice(0, 200);
+    if (existing) {
+      db.prepare('UPDATE push_subscriptions SET user_id = ?, p256dh = ?, auth = ?, user_agent = ? WHERE id = ?').run(
+        req.authUser!.id,
+        p256dh,
+        auth,
+        userAgent,
+        existing.id
+      );
+    } else {
+      db.prepare(
+        'INSERT INTO push_subscriptions (id, user_id, endpoint, p256dh, auth, user_agent, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      ).run(generateId('psh'), req.authUser!.id, endpoint, p256dh, auth, userAgent, nowIso);
+    }
+    res.json({ success: true });
+  });
+
+  app.delete('/api/push/unsubscribe', requireAuth, (req: AuthenticatedRequest, res) => {
+    const endpoint = String(req.body?.endpoint || '').trim();
+    if (endpoint) {
+      db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ? AND user_id = ?').run(
+        endpoint,
+        req.authUser!.id
+      );
+    }
+    res.json({ success: true });
+  });
 
   // ==================== AUTH ROUTES ====================
   function resolveSupabaseOtpEdgeUrl(): string {
@@ -803,9 +1516,11 @@ async function startServer() {
       return;
     }
 
-    const existingUser = db.prepare('SELECT id FROM users WHERE mobile = ?').get(mobile) as { id: string } | undefined;
-    if (purpose === 'signup' && existingUser) {
-      res.status(409).json({ error: 'This mobile number is already registered. Please log in.' });
+    const existingUser = db.prepare('SELECT id, is_active FROM users WHERE mobile = ?').get(mobile) as
+      | { id: string; is_active: number }
+      | undefined;
+    if (purpose === 'signup' && existingUser && existingUser.is_active !== 1) {
+      res.status(403).json({ error: 'Your account has been suspended by an administrator.' });
       return;
     }
     if (purpose === 'reset' && !existingUser) {
@@ -940,9 +1655,11 @@ async function startServer() {
       return;
     }
 
-    const existing = db.prepare('SELECT id FROM users WHERE mobile = ?').get(mobile);
-    if (existing) {
-      res.status(409).json({ error: 'Mobile number already registered.' });
+    const existing = db.prepare('SELECT * FROM users WHERE mobile = ?').get(mobile) as
+      | AuthenticatedRequest['authUser']
+      | undefined;
+    if (existing && existing.is_active !== 1) {
+      res.status(403).json({ error: 'Your account has been suspended by an administrator.' });
       return;
     }
 
@@ -952,35 +1669,77 @@ async function startServer() {
       return;
     }
 
-    const userId = generateId('stu');
-    const studentCode = nextStudentCode();
     const nowIso = new Date().toISOString();
     const passwordHash = hashPassword(password);
     const deviceSessionToken = crypto.randomUUID();
+    let userId: string;
 
-    db.prepare(`
-      INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, batch_unlocked, active_session_token, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 'student', '', '10th', 'Prime Study', 1, 0, ?, ?, ?)
-    `).run(userId, studentCode, fullName, mobile, email, passwordHash, deviceSessionToken, nowIso, nowIso);
+    if (existing) {
+      userId = existing.id;
+      const shouldReplaceName = !existing.full_name || /^Student\s+\d{4}$/.test(existing.full_name.trim());
+      const nextFullName = shouldReplaceName ? fullName : existing.full_name;
+      const nextEmail = existing.email || email;
+      db.prepare(
+        `UPDATE users
+         SET full_name = ?, email = ?, password_hash = ?, active_session_token = ?, updated_at = ?
+         WHERE id = ?`
+      ).run(nextFullName, nextEmail, passwordHash, deviceSessionToken, nowIso, userId);
 
-    // Welcome notification
-    db.prepare(`
-      INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
-      VALUES (?, ?, 'announcement', ?, ?, 'home', '', ?)
-    `).run(
-      generateId('ntf'),
-      userId,
-      'Welcome to Prime Study',
-      `Hello ${fullName}! Your student account (${studentCode}) is active. Enter your Access Key to unlock study resources.`,
-      nowIso
-    );
+      // Restore unlocked status from Supabase if unlocked on another device
+      const remoteProfile = await fetchUserProfileFromSupabase(userId, mobile).catch(() => null);
+      if (remoteProfile?.batch_unlocked) {
+        db.prepare('UPDATE users SET batch_unlocked = 1 WHERE id = ?').run(userId);
+      }
+      try {
+        const cloud = await pullBatchContent(true);
+        for (const row of cloud.notifications.filter((n) => n.type === 'student_activity_sync')) {
+          const parsed = JSON.parse(row.message) as StudentActivitySnapshot;
+          if (parsed.student?.mobile === mobile) {
+            if (parsed.student?.batch_unlocked === 1) {
+              db.prepare('UPDATE users SET batch_unlocked = 1 WHERE id = ?').run(userId);
+            }
+            for (const cid of parsed.student?.unlocked_course_ids || []) {
+              if (cid) {
+                db.prepare('INSERT OR IGNORE INTO course_unlocks (user_id, course_id, unlocked_at) VALUES (?, ?, ?)').run(
+                  userId,
+                  cid,
+                  nowIso
+                );
+              }
+            }
+            break;
+          }
+        }
+      } catch {
+        // ignore cloud lookup warning
+      }
+    } else {
+      userId = generateId('stu');
+      const studentCode = nextStudentCode();
+      db.prepare(`
+        INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, batch_unlocked, active_session_token, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, 'student', '', '10th', 'Abhay Batch', 1, 0, ?, ?, ?)
+      `).run(userId, studentCode, fullName, mobile, email, passwordHash, deviceSessionToken, nowIso, nowIso);
+
+      // Welcome notification
+      db.prepare(`
+        INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
+        VALUES (?, ?, 'announcement', ?, ?, 'home', '', ?)
+      `).run(
+        generateId('ntf'),
+        userId,
+        'Welcome to Prime Study',
+        `Hello ${fullName}! Your student account (${studentCode}) is active. Enter your Access Key to unlock study resources.`,
+        nowIso
+      );
+    }
 
     syncSingleStudentToSupabase(userId).catch(() => {});
 
     const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as AuthenticatedRequest['authUser'];
-    const token = signSessionToken({ userId, role: 'student', sessionToken: deviceSessionToken });
+    const token = signSessionToken({ userId, role: user!.role, sessionToken: deviceSessionToken });
     setSessionCookie(res, token);
-    res.status(201).json({ user: sanitizeUser(user), token, sessionToken: deviceSessionToken });
+    res.status(existing ? 200 : 201).json({ user: sanitizeUser(user), token, sessionToken: deviceSessionToken });
   });
 
   app.post('/api/auth/login', async (req, res) => {
@@ -1013,7 +1772,7 @@ async function startServer() {
 
         db.prepare(`
           INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, batch_unlocked, active_session_token, created_at, updated_at)
-          VALUES (?, ?, ?, ?, '', ?, 'student', '', '10th', 'Prime Study', 1, 0, '', ?, ?)
+          VALUES (?, ?, ?, ?, '', ?, 'student', '', '10th', 'Abhay Batch', 1, 0, '', ?, ?)
         `).run(userId, studentCode, fullName, mobile, passwordHash, nowIso, nowIso);
 
         user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as AuthenticatedRequest['authUser'] & {
@@ -1183,33 +1942,144 @@ async function startServer() {
   app.post('/api/batch/unlock', requireAuth, async (req: AuthenticatedRequest, res) => {
     const user = req.authUser!;
     const accessKey = String(req.body?.accessKey || '').trim();
-    const expectedKey = process.env.BATCH_ACCESS_KEY?.trim() || 'PRIMESTUDY999+';
+    const targetCourseId = String(req.body?.courseId || '').trim();
+    const defaultKey = process.env.BATCH_ACCESS_KEY?.trim() || 'PRIMESTUDY999+';
 
-    if (!accessKey || accessKey !== expectedKey) {
-      res.status(400).json({ error: 'Invalid Access Key. Please check your key and try again.' });
+    if (!accessKey) {
+      res.status(400).json({ error: 'Please enter an Access Key.' });
       return;
     }
 
     const nowIso = new Date().toISOString();
-    db.prepare('UPDATE users SET batch_unlocked = 1, updated_at = ? WHERE id = ?').run(nowIso, user.id);
-
-    const firstCourse = db.prepare('SELECT id FROM courses WHERE is_active = 1 ORDER BY created_at ASC LIMIT 1').get() as
-      | { id: string }
-      | undefined;
-    if (firstCourse) {
+    if (targetCourseId) {
+      const course = db.prepare('SELECT id, title, access_key FROM courses WHERE id = ?').get(targetCourseId) as
+        | { id: string; title: string; access_key: string }
+        | undefined;
+      if (!course) {
+        res.status(404).json({ error: 'Course not found.' });
+        return;
+      }
+      const expectedCourseKey = String(course.access_key || '').trim() || defaultKey;
+      if (accessKey !== expectedCourseKey) {
+        res.status(400).json({ error: `Invalid Access Key for ${course.title}. Please check your key and try again.` });
+        return;
+      }
+      db.prepare('INSERT OR IGNORE INTO course_unlocks (user_id, course_id, unlocked_at) VALUES (?, ?, ?)').run(
+        user.id,
+        course.id,
+        nowIso
+      );
+      if (!course.access_key || expectedCourseKey === defaultKey) {
+        db.prepare('UPDATE users SET batch_unlocked = 1, updated_at = ? WHERE id = ?').run(nowIso, user.id);
+      }
       const existingPurchase = db
         .prepare('SELECT id FROM purchases WHERE user_id = ? AND course_id = ?')
-        .get(user.id, firstCourse.id);
+        .get(user.id, course.id);
       if (!existingPurchase) {
         db.prepare(`
           INSERT INTO purchases (id, user_id, course_id, order_code, amount_inr, status, purchased_at)
           VALUES (?, ?, ?, ?, 999, 'Unlocked', ?)
-        `).run(generateId('pur'), user.id, firstCourse.id, `KEY-${user.student_code}`, nowIso);
+        `).run(generateId('pur'), user.id, course.id, `KEY-${user.student_code}`, nowIso);
+      }
+    } else {
+      const matchingCourse = db
+        .prepare("SELECT id, title FROM courses WHERE is_active = 1 AND TRIM(access_key) = ? LIMIT 1")
+        .get(accessKey) as { id: string; title: string } | undefined;
+
+      if (accessKey !== defaultKey && !matchingCourse) {
+        res.status(400).json({ error: 'Invalid Access Key. Please check your key and try again.' });
+        return;
+      }
+
+      if (matchingCourse && accessKey !== defaultKey) {
+        db.prepare('INSERT OR IGNORE INTO course_unlocks (user_id, course_id, unlocked_at) VALUES (?, ?, ?)').run(
+          user.id,
+          matchingCourse.id,
+          nowIso
+        );
+        const existingPurchase = db
+          .prepare('SELECT id FROM purchases WHERE user_id = ? AND course_id = ?')
+          .get(user.id, matchingCourse.id);
+        if (!existingPurchase) {
+          db.prepare(`
+            INSERT INTO purchases (id, user_id, course_id, order_code, amount_inr, status, purchased_at)
+            VALUES (?, ?, ?, ?, 999, 'Unlocked', ?)
+          `).run(generateId('pur'), user.id, matchingCourse.id, `KEY-${user.student_code}`, nowIso);
+        }
+      } else {
+        db.prepare('UPDATE users SET batch_unlocked = 1, updated_at = ? WHERE id = ?').run(nowIso, user.id);
+        const activeCourses = db.prepare('SELECT id, access_key FROM courses WHERE is_active = 1 ORDER BY created_at ASC').all() as Array<{
+          id: string;
+          access_key: string;
+        }>;
+        for (const c of activeCourses) {
+          if (!c.access_key || c.access_key === defaultKey) {
+            db.prepare('INSERT OR IGNORE INTO course_unlocks (user_id, course_id, unlocked_at) VALUES (?, ?, ?)').run(
+              user.id,
+              c.id,
+              nowIso
+            );
+          }
+        }
+        const firstCourse = activeCourses[0];
+        if (firstCourse) {
+          const existingPurchase = db
+            .prepare('SELECT id FROM purchases WHERE user_id = ? AND course_id = ?')
+            .get(user.id, firstCourse.id);
+          if (!existingPurchase) {
+            db.prepare(`
+              INSERT INTO purchases (id, user_id, course_id, order_code, amount_inr, status, purchased_at)
+              VALUES (?, ?, ?, ?, 999, 'Unlocked', ?)
+            `).run(generateId('pur'), user.id, firstCourse.id, `KEY-${user.student_code}`, nowIso);
+          }
+        }
       }
     }
 
     await syncSingleStudentToSupabase(user.id).catch(() => {});
 
+    const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id) as AuthenticatedRequest['authUser'];
+    res.json({ success: true, user: sanitizeUser(updated) });
+  });
+
+  app.post('/api/courses/:id/unlock', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    const accessKey = String(req.body?.accessKey || '').trim();
+    const defaultKey = process.env.BATCH_ACCESS_KEY?.trim() || 'PRIMESTUDY999+';
+    const course = db.prepare('SELECT id, title, access_key FROM courses WHERE id = ?').get(req.params.id) as
+      | { id: string; title: string; access_key: string }
+      | undefined;
+    if (!course) {
+      res.status(404).json({ error: 'Course not found.' });
+      return;
+    }
+    const expectedKey = String(course.access_key || '').trim() || defaultKey;
+    if (!accessKey || accessKey !== expectedKey) {
+      res.status(400).json({ error: `Invalid Access Key for ${course.title}. Please check your key and try again.` });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    db.prepare('INSERT OR IGNORE INTO course_unlocks (user_id, course_id, unlocked_at) VALUES (?, ?, ?)').run(
+      user.id,
+      course.id,
+      nowIso
+    );
+    if (!course.access_key || expectedKey === defaultKey) {
+      db.prepare('UPDATE users SET batch_unlocked = 1, updated_at = ? WHERE id = ?').run(nowIso, user.id);
+    }
+
+    const existingPurchase = db
+      .prepare('SELECT id FROM purchases WHERE user_id = ? AND course_id = ?')
+      .get(user.id, course.id);
+    if (!existingPurchase) {
+      db.prepare(`
+        INSERT INTO purchases (id, user_id, course_id, order_code, amount_inr, status, purchased_at)
+        VALUES (?, ?, ?, ?, 999, 'Unlocked', ?)
+      `).run(generateId('pur'), user.id, course.id, `KEY-${user.student_code}`, nowIso);
+    }
+
+    await syncSingleStudentToSupabase(user.id).catch(() => {});
     const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id) as AuthenticatedRequest['authUser'];
     res.json({ success: true, user: sanitizeUser(updated) });
   });
@@ -1295,7 +2165,9 @@ async function startServer() {
   app.get('/api/profile/purchases', requireAuth, (req: AuthenticatedRequest, res) => {
     const rows = db
       .prepare(
-        `SELECT p.*, c.title as course_title, c.class_name, c.academic_session
+        `SELECT p.*, c.title as course_title, c.class_name, c.academic_session,
+          COALESCE(c.banner_url, '') as banner_url,
+          COALESCE(c.description, '') as description
          FROM purchases p
          LEFT JOIN courses c ON c.id = p.course_id
          WHERE p.user_id = ?
@@ -1319,23 +2191,144 @@ async function startServer() {
   });
 
   // ==================== COURSES & STUDY MATERIALS ====================
-  app.get('/api/courses', requireAuth, async (_req, res) => {
+  app.get('/api/courses', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      await syncBatchContentToSqlite();
-      const courses = db.prepare('SELECT * FROM courses WHERE is_active = 1 ORDER BY created_at ASC').all();
+      await syncBatchContentToSqlite(req.query.refresh === '1');
+      const rawCourses = db.prepare('SELECT * FROM courses WHERE is_active = 1 ORDER BY created_at ASC').all() as Array<
+        Record<string, unknown> & { id: string; access_key: string }
+      >;
+      const isAdmin = req.authUser?.role === 'admin';
+      const unlockedSet = getUnlockedCourseIdSet(req.authUser!.id);
+      const courses = rawCourses.map((c) => {
+        const keyStr = String(c.access_key || '').trim();
+        const hasAccessKey = Boolean(keyStr);
+        const isLocked = !isCourseUnlockedForUser(req.authUser, c.id, keyStr, unlockedSet);
+        const { access_key: _hiddenKey, ...safeCourse } = c;
+        return {
+          ...safeCourse,
+          price_label: hasAccessKey ? normalizePriceLabel(c.price_label, keyStr) : 'Free Course',
+          has_access_key: hasAccessKey,
+          is_locked: isLocked,
+          ...(isAdmin ? { access_key: keyStr } : {}),
+        };
+      });
       res.json({ courses });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load courses.' });
     }
   });
 
-  app.get('/api/materials', requireAuth, async (req: AuthenticatedRequest, res) => {
+  app.get('/api/folders', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      if (!isUserBatchUnlocked(req.authUser)) {
-        res.json({ materials: [], locked: true });
+      await syncBatchContentToSqlite(req.query.refresh === '1').catch(() => {});
+      const courseId = typeof req.query.course_id === 'string' ? req.query.course_id.trim() : '';
+      const category = typeof req.query.category === 'string' ? req.query.category.trim() : '';
+      let sql = 'SELECT * FROM folders WHERE 1=1';
+      const params: string[] = [];
+      if (courseId) {
+        sql += ' AND course_id = ?';
+        params.push(courseId);
+      }
+      if (category) {
+        sql += ' AND category = ?';
+        params.push(category);
+      }
+      sql += ' ORDER BY created_at ASC';
+      const folders = db.prepare(sql).all(...params);
+      res.json({ folders });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load folders.' });
+    }
+  });
+
+  app.post('/api/admin/folders', requireAdmin, async (req, res) => {
+    try {
+      const courseId = String(req.body?.courseId || 'general').trim().slice(0, 80);
+      const category = String(req.body?.category || '').trim().slice(0, 60);
+      const parentFolderId = String(req.body?.parentFolderId || '').trim().slice(0, 80);
+      const title = String(req.body?.title || '').trim().slice(0, 120);
+      if (!category || !title) {
+        res.status(400).json({ error: 'Category and folder title are required.' });
         return;
       }
-      await syncBatchContentToSqlite();
+      const id = generateId('fld');
+      const nowIso = new Date().toISOString();
+      db.prepare(`
+        INSERT INTO folders (id, course_id, category, parent_folder_id, title, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(id, courseId, category, parentFolderId, title, nowIso);
+
+      const cloudPasscode = getServerCloudAdminPasscode();
+      if (cloudPasscode) {
+        await upsertBatchEntity(cloudPasscode, 'notification', {
+          id: `meta_${id}`,
+          user_id: '__entity_meta__',
+          type: 'entity_meta_sync',
+          title,
+          message: JSON.stringify({
+            kind: 'folder',
+            id,
+            course_id: courseId,
+            category,
+            parent_folder_id: parentFolderId,
+            title,
+            created_at: nowIso,
+          }),
+          target_screen: 'admin',
+          target_id: id,
+          created_at: nowIso,
+        }).catch(() => {});
+        invalidateBatchPullCache();
+      }
+
+      res.status(201).json({
+        success: true,
+        folder: { id, course_id: courseId, category, parent_folder_id: parentFolderId, title, created_at: nowIso },
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to create folder.' });
+    }
+  });
+
+  app.delete('/api/admin/folders/:id', requireAdmin, async (req, res) => {
+    try {
+      const rootFolderId = String(req.params.id || '').trim();
+      const allToDelete = new Set<string>([rootFolderId]);
+      const queue = [rootFolderId];
+      while (queue.length > 0) {
+        const current = queue.shift()!;
+        const children = db
+          .prepare('SELECT id FROM folders WHERE parent_folder_id = ?')
+          .all(current) as Array<{ id: string }>;
+        for (const ch of children) {
+          if (!allToDelete.has(ch.id)) {
+            allToDelete.add(ch.id);
+            queue.push(ch.id);
+          }
+        }
+      }
+
+      const cloudPasscode = getServerCloudAdminPasscode();
+      for (const fid of allToDelete) {
+        db.prepare('UPDATE study_materials SET folder_id = "" WHERE folder_id = ?').run(fid);
+        db.prepare('UPDATE study_materials SET download_folder_id = "" WHERE download_folder_id = ?').run(fid);
+        db.prepare('UPDATE downloads SET folder_id = "" WHERE folder_id = ?').run(fid);
+        db.prepare('DELETE FROM folders WHERE id = ?').run(fid);
+        if (cloudPasscode) {
+          await deleteBatchEntity(cloudPasscode, 'notification', `meta_${fid}`).catch(() => {});
+        }
+      }
+      if (cloudPasscode) invalidateBatchPullCache();
+      res.json({ success: true, deletedCount: allToDelete.size });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to delete folder.' });
+    }
+  });
+
+  app.get('/api/materials', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      await syncBatchContentToSqlite(req.query.refresh === '1');
+      const { unlockedSet, coursesById } = getCourseLockMapForUser(req.authUser!);
       const category = typeof req.query.category === 'string' ? req.query.category.trim() : '';
       const subject = typeof req.query.subject === 'string' ? req.query.subject.trim() : '';
 
@@ -1362,14 +2355,17 @@ async function startServer() {
       }
       sql += ' ORDER BY m.chapter_number ASC, m.created_at DESC';
 
-      const materials = db.prepare(sql).all(...params);
-      res.json({ materials });
+      const allMaterials = db.prepare(sql).all(...params) as Array<Record<string, unknown> & { course_id: string }>;
+      const materials = allMaterials.filter((m) =>
+        isEntityUnlockedForUser(req.authUser, m.course_id, unlockedSet, coursesById)
+      );
+      res.json({ materials, locked: !isUserBatchUnlocked(req.authUser) && materials.length === 0 });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load materials.' });
     }
   });
 
-  app.get('/api/materials/:id', requireAuth, requireBatchUnlocked, async (req: AuthenticatedRequest, res) => {
+  app.get('/api/materials/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       let mat = db
         .prepare(
@@ -1383,7 +2379,9 @@ async function startServer() {
            LEFT JOIN downloads d ON d.material_id = m.id AND d.user_id = ?
            WHERE m.id = ?`
         )
-        .get(req.authUser!.id, req.authUser!.id, req.params.id);
+        .get(req.authUser!.id, req.authUser!.id, req.params.id) as
+        | (Record<string, unknown> & { course_id: string })
+        | undefined;
 
       if (!mat) {
         await syncBatchContentToSqlite(true);
@@ -1399,11 +2397,22 @@ async function startServer() {
              LEFT JOIN downloads d ON d.material_id = m.id AND d.user_id = ?
              WHERE m.id = ?`
           )
-          .get(req.authUser!.id, req.authUser!.id, req.params.id);
+          .get(req.authUser!.id, req.authUser!.id, req.params.id) as
+          | (Record<string, unknown> & { course_id: string })
+          | undefined;
       }
 
       if (!mat) {
         res.status(404).json({ error: 'Study material not found.' });
+        return;
+      }
+      const { unlockedSet, coursesById } = getCourseLockMapForUser(req.authUser!);
+      if (!isEntityUnlockedForUser(req.authUser, mat.course_id, unlockedSet, coursesById)) {
+        res.status(403).json({
+          error: 'This course is locked. Please enter its Access Key to unlock study resources.',
+          code: 'COURSE_LOCKED',
+          courseId: mat.course_id,
+        });
         return;
       }
       res.json({ material: mat });
@@ -1434,19 +2443,38 @@ async function startServer() {
       '.jpg': 'image/jpeg',
       '.jpeg': 'image/jpeg',
       '.webp': 'image/webp',
+      '.gif': 'image/gif',
+      '.txt': 'text/plain; charset=utf-8',
+      '.csv': 'text/csv; charset=utf-8',
+      '.doc': 'application/msword',
+      '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      '.ppt': 'application/vnd.ms-powerpoint',
+      '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      '.xls': 'application/vnd.ms-excel',
+      '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      '.zip': 'application/zip',
+      '.apk': 'application/vnd.android.package-archive',
     };
     if (mimeByExt[ext]) {
       res.type(mimeByExt[ext]);
+    }
+    if (req.query.download === '1') {
+      const requestedName =
+        typeof req.query.name === 'string' && req.query.name.trim()
+          ? req.query.name.trim().replace(/[^a-zA-Z0-9._ -]/g, '_').slice(0, 120)
+          : path.basename(safePath);
+      res.setHeader('Content-Disposition', `attachment; filename="${requestedName}"`);
     }
     res.setHeader('Accept-Ranges', 'bytes');
     res.sendFile(safePath);
   });
 
   // Serve real generated PDF for any study material
-  app.get('/api/files/pdf/:id', requireAuth, requireBatchUnlocked, (req, res) => {
+  app.get('/api/files/pdf/:id', requireAuth, (req: AuthenticatedRequest, res) => {
     const mat = db.prepare('SELECT * FROM study_materials WHERE id = ?').get(req.params.id) as
       | {
           id: string;
+          course_id: string;
           title: string;
           subject: string;
           category: string;
@@ -1459,6 +2487,15 @@ async function startServer() {
 
     if (!mat) {
       res.status(404).json({ error: 'Document not found.' });
+      return;
+    }
+    const { unlockedSet, coursesById } = getCourseLockMapForUser(req.authUser!);
+    if (!isEntityUnlockedForUser(req.authUser, mat.course_id, unlockedSet, coursesById)) {
+      res.status(403).json({
+        error: 'This course is locked. Please enter its Access Key to unlock PDFs.',
+        code: 'COURSE_LOCKED',
+        courseId: mat.course_id,
+      });
       return;
     }
 
@@ -1484,6 +2521,7 @@ async function startServer() {
     );
     const download = req.query.download === '1';
     res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Length', String(pdfBuf.length));
     res.setHeader(
       'Content-Disposition',
       `${download ? 'attachment' : 'inline'}; filename="${mat.title.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48)}.pdf"`
@@ -1491,14 +2529,93 @@ async function startServer() {
     res.send(pdfBuf);
   });
 
+  // Safe authenticated streaming proxy for cross-origin study files & media downloads
+  const isPrivateIp = (ip: string): boolean => {
+    if (net.isIPv4(ip)) {
+      const parts = ip.split('.').map(Number);
+      if (parts[0] === 10 || parts[0] === 127 || parts[0] === 0) return true;
+      if (parts[0] === 169 && parts[1] === 254) return true;
+      if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+      if (parts[0] === 192 && parts[1] === 168) return true;
+      if (parts[0] >= 224) return true;
+      return false;
+    }
+    const lower = ip.toLowerCase();
+    return (
+      lower === '::1' ||
+      lower === '::' ||
+      lower.startsWith('fc') ||
+      lower.startsWith('fd') ||
+      lower.startsWith('fe80')
+    );
+  };
+
+  app.get('/api/files/proxy-download', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    if (!rawUrl) {
+      res.status(400).json({ error: 'File URL is required.' });
+      return;
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      res.status(400).json({ error: 'Invalid URL.' });
+      return;
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      res.status(400).json({ error: 'Only HTTP/HTTPS URLs are supported.' });
+      return;
+    }
+    const hostname = parsed.hostname.toLowerCase();
+    if (hostname === 'localhost' || hostname.endsWith('.local') || hostname.endsWith('.internal')) {
+      res.status(403).json({ error: 'Blocked host.' });
+      return;
+    }
+    try {
+      const addrs = await dns.lookup(hostname, { all: true });
+      if (!addrs.length || addrs.some((a) => isPrivateIp(a.address))) {
+        res.status(403).json({ error: 'Blocked private host.' });
+        return;
+      }
+    } catch {
+      res.status(400).json({ error: 'Unable to resolve remote host.' });
+      return;
+    }
+
+    try {
+      const upstream = await fetch(parsed.toString(), {
+        headers: { 'User-Agent': 'PrimeStudyApp/1.0' },
+      });
+      if (!upstream.ok || !upstream.body) {
+        res.status(upstream.status || 502).json({ error: `Remote server returned ${upstream.status}` });
+        return;
+      }
+      const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
+      const contentLength = upstream.headers.get('content-length');
+      res.setHeader('Content-Type', contentType);
+      if (contentLength) {
+        res.setHeader('Content-Length', contentLength);
+      }
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      const nodeStream = Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]);
+      nodeStream.on('error', () => {
+        if (!res.headersSent) res.status(502).end();
+        else res.end();
+      });
+      nodeStream.pipe(res);
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(502).json({ error: err instanceof Error ? err.message : 'Unable to stream remote file.' });
+      }
+    }
+  });
+
   // ==================== TESTS (SINGLE UNIFIED SYSTEM) ====================
   app.get('/api/tests', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      if (!isUserBatchUnlocked(req.authUser)) {
-        res.json({ tests: [], locked: true });
-        return;
-      }
-      await syncBatchContentToSqlite();
+      await syncBatchContentToSqlite(req.query.refresh === '1');
+      const { unlockedSet, coursesById } = getCourseLockMapForUser(req.authUser!);
       const rows = db
         .prepare(
           `SELECT t.*,
@@ -1511,19 +2628,26 @@ async function startServer() {
         )
         .all(req.authUser!.id, req.authUser!.id, req.authUser!.id) as Array<{
         id: string;
+        course_id: string;
         title: string;
         subject: string;
         description: string;
+        thumbnail_url: string;
         duration_minutes: number;
         total_marks: number;
         scheduled_date: string;
         questions_json: string;
+        attachments_json?: string;
         latest_score: number | null;
         last_attempted_at: string | null;
         attempt_count: number;
       }>;
 
-      const tests = rows.map((t) => {
+      const unlockedRows = rows.filter((t) =>
+        isEntityUnlockedForUser(req.authUser, t.course_id, unlockedSet, coursesById)
+      );
+
+      const tests = unlockedRows.map((t) => {
         let questionCount = 0;
         try {
           const parsed = JSON.parse(t.questions_json);
@@ -1531,30 +2655,40 @@ async function startServer() {
         } catch {
           questionCount = 0;
         }
+        let attachments: Array<{ id: string; name: string; url: string; mimeType: string; sizeLabel?: string }> = [];
+        try {
+          const parsedAtt = JSON.parse(t.attachments_json || '[]');
+          if (Array.isArray(parsedAtt)) attachments = parsedAtt;
+        } catch {
+          attachments = [];
+        }
         return {
           id: t.id,
+          course_id: t.course_id,
           title: t.title,
           subject: t.subject,
           description: t.description,
+          thumbnail_url: t.thumbnail_url || '',
           duration_minutes: t.duration_minutes,
           total_marks: t.total_marks,
           scheduled_date: t.scheduled_date,
           question_count: questionCount,
+          attachments,
           latest_score: t.latest_score,
           last_attempted_at: t.last_attempted_at,
           attempt_count: t.attempt_count,
         };
       });
 
-      res.json({ tests });
+      res.json({ tests, locked: !isUserBatchUnlocked(req.authUser) && tests.length === 0 });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load tests.' });
     }
   });
 
-  app.get('/api/tests/:id', requireAuth, requireBatchUnlocked, async (req: AuthenticatedRequest, res) => {
+  app.get('/api/tests/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      await syncBatchContentToSqlite();
+      await syncBatchContentToSqlite(req.query.refresh === '1');
       const row = db.prepare('SELECT * FROM tests WHERE id = ?').get(req.params.id) as
         | {
             id: string;
@@ -1562,10 +2696,12 @@ async function startServer() {
             title: string;
             subject: string;
             description: string;
+            thumbnail_url: string;
             duration_minutes: number;
             total_marks: number;
             scheduled_date: string;
             questions_json: string;
+            attachments_json?: string;
           }
         | undefined;
 
@@ -1574,7 +2710,17 @@ async function startServer() {
         return;
       }
 
-      const rawQuestions = JSON.parse(row.questions_json) as Array<{
+      const { unlockedSet, coursesById } = getCourseLockMapForUser(req.authUser!);
+      if (!isEntityUnlockedForUser(req.authUser, row.course_id, unlockedSet, coursesById)) {
+        res.status(403).json({
+          error: 'This course is locked. Please enter its Access Key to attempt tests.',
+          code: 'COURSE_LOCKED',
+          courseId: row.course_id,
+        });
+        return;
+      }
+
+      const rawQuestions = JSON.parse(row.questions_json || '[]') as Array<{
         id: string;
         question: string;
         options: string[];
@@ -1582,6 +2728,13 @@ async function startServer() {
         marks: number;
         explanation?: string;
       }>;
+      let attachments: Array<{ id: string; name: string; url: string; mimeType: string; sizeLabel?: string }> = [];
+      try {
+        const parsedAtt = JSON.parse(row.attachments_json || '[]');
+        if (Array.isArray(parsedAtt)) attachments = parsedAtt;
+      } catch {
+        attachments = [];
+      }
 
       // Strip correctIndex for active student attempt unless admin
       const isAdmin = req.authUser?.role === 'admin';
@@ -1604,10 +2757,12 @@ async function startServer() {
           title: row.title,
           subject: row.subject,
           description: row.description,
+          thumbnail_url: row.thumbnail_url || '',
           duration_minutes: row.duration_minutes,
           total_marks: row.total_marks,
           scheduled_date: row.scheduled_date,
           questions,
+          attachments,
         },
         attempts,
       });
@@ -1616,14 +2771,160 @@ async function startServer() {
     }
   });
 
-  app.post('/api/tests/:id/submit', requireAuth, requireBatchUnlocked, (req: AuthenticatedRequest, res) => {
+  app.get('/api/tests/:id/result', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      await syncBatchContentToSqlite(req.query.refresh === '1');
+      const row = db.prepare('SELECT * FROM tests WHERE id = ?').get(req.params.id) as
+        | {
+            id: string;
+            course_id: string;
+            title: string;
+            subject: string;
+            description: string;
+            duration_minutes: number;
+            total_marks: number;
+            scheduled_date: string;
+            questions_json: string;
+            attachments_json?: string;
+          }
+        | undefined;
+
+      if (!row) {
+        res.status(404).json({ error: 'Test not found.' });
+        return;
+      }
+
+      const { unlockedSet, coursesById } = getCourseLockMapForUser(req.authUser!);
+      if (!isEntityUnlockedForUser(req.authUser, row.course_id, unlockedSet, coursesById)) {
+        res.status(403).json({
+          error: 'This course is locked. Please enter its Access Key to view test results.',
+          code: 'COURSE_LOCKED',
+          courseId: row.course_id,
+        });
+        return;
+      }
+
+      const latestAttempt = db
+        .prepare('SELECT * FROM test_attempts WHERE test_id = ? AND user_id = ? ORDER BY submitted_at DESC LIMIT 1')
+        .get(row.id, req.authUser!.id) as
+        | {
+            id: string;
+            answers_json: string;
+            score: number;
+            total_marks: number;
+            correct_count: number;
+            wrong_count: number;
+            time_taken_seconds: number;
+            submitted_at: string;
+          }
+        | undefined;
+
+      if (!latestAttempt) {
+        res.status(404).json({ error: 'No completed attempt found for this test.' });
+        return;
+      }
+
+      let parsedAnswers: Record<string, number> = {};
+      try {
+        parsedAnswers = (JSON.parse(latestAttempt.answers_json || '{}') || {}) as Record<string, number>;
+      } catch {
+        parsedAnswers = {};
+      }
+
+      const questions = JSON.parse(row.questions_json || '[]') as Array<{
+        id: string;
+        question: string;
+        options: string[];
+        correctIndex: number;
+        marks: number;
+        explanation?: string;
+      }>;
+      let attachments: Array<{ id: string; name: string; url: string; mimeType: string; sizeLabel?: string }> = [];
+      try {
+        const parsedAtt = JSON.parse(row.attachments_json || '[]');
+        if (Array.isArray(parsedAtt)) attachments = parsedAtt;
+      } catch {
+        attachments = [];
+      }
+
+      const breakdown = questions.map((q) => {
+        const chosen = typeof parsedAnswers[q.id] === 'number' ? parsedAnswers[q.id] : -1;
+        const isSkipped = chosen === -1;
+        const isCorrect = !isSkipped && chosen === q.correctIndex;
+        return {
+          questionId: q.id,
+          question: q.question,
+          options: q.options,
+          chosenIndex: chosen,
+          correctIndex: q.correctIndex,
+          isCorrect,
+          isSkipped,
+          marks: q.marks,
+          explanation: q.explanation || '',
+        };
+      });
+
+      const totalQuestions = questions.length;
+      const correctCount = Number(latestAttempt.correct_count || 0);
+      const wrongCount = Number(latestAttempt.wrong_count || 0);
+      const unattemptedCount = Math.max(0, totalQuestions - correctCount - wrongCount);
+      const attemptedCount = correctCount + wrongCount;
+      const totalMarks = Number(latestAttempt.total_marks || row.total_marks || 0);
+      const score = Number(latestAttempt.score || 0);
+      const percentage = totalMarks > 0 ? Math.round((score / totalMarks) * 1000) / 10 : 0;
+      const accuracyPercent = attemptedCount > 0 ? Math.round((correctCount / attemptedCount) * 1000) / 10 : 0;
+
+      const certTitle = `Merit Achievement — ${row.title}`;
+      const existingCert = db
+        .prepare('SELECT title, certificate_code FROM certificates WHERE user_id = ? AND title = ? LIMIT 1')
+        .get(req.authUser!.id, certTitle) as { title: string; certificate_code: string } | undefined;
+
+      res.json({
+        test: {
+          id: row.id,
+          course_id: row.course_id,
+          title: row.title,
+          subject: row.subject,
+          description: row.description,
+          duration_minutes: row.duration_minutes,
+          total_marks: row.total_marks,
+          scheduled_date: row.scheduled_date,
+          attachments,
+        },
+        attempt: {
+          id: latestAttempt.id,
+          score,
+          total_marks: totalMarks,
+          correct_count: correctCount,
+          wrong_count: wrongCount,
+          unattempted_count: unattemptedCount,
+          total_questions: totalQuestions,
+          percentage,
+          accuracy_percent: accuracyPercent,
+          time_taken_seconds: Number(latestAttempt.time_taken_seconds || 0),
+          submitted_at: latestAttempt.submitted_at,
+        },
+        breakdown,
+        newCertificate: existingCert || null,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load test result.' });
+    }
+  });
+
+  app.post('/api/tests/:id/submit', requireAuth, (req: AuthenticatedRequest, res) => {
     const row = db.prepare('SELECT * FROM tests WHERE id = ?').get(req.params.id) as
       | {
           id: string;
           course_id: string;
           title: string;
+          subject: string;
+          description: string;
+          duration_minutes: number;
           total_marks: number;
+          scheduled_date: string;
           questions_json: string;
+          attachments_json?: string;
         }
       | undefined;
 
@@ -1632,10 +2933,30 @@ async function startServer() {
       return;
     }
 
+    const { unlockedSet, coursesById } = getCourseLockMapForUser(req.authUser!);
+    if (!isEntityUnlockedForUser(req.authUser, row.course_id, unlockedSet, coursesById)) {
+      res.status(403).json({
+        error: 'This course is locked. Please enter its Access Key to submit tests.',
+        code: 'COURSE_LOCKED',
+        courseId: row.course_id,
+      });
+      return;
+    }
+
+    const existingAttempt = db
+      .prepare('SELECT id FROM test_attempts WHERE test_id = ? AND user_id = ? LIMIT 1')
+      .get(row.id, req.authUser!.id);
+    if (existingAttempt && req.authUser!.role !== 'admin') {
+      res.status(409).json({
+        error: 'You have already submitted this test. Open See Results to inspect your score and analysis.',
+      });
+      return;
+    }
+
     const answers = (req.body?.answers || {}) as Record<string, number>;
     const timeTakenSeconds = Math.max(1, Math.min(18000, Number(req.body?.timeTakenSeconds || 0)));
 
-    const questions = JSON.parse(row.questions_json) as Array<{
+    const questions = JSON.parse(row.questions_json || '[]') as Array<{
       id: string;
       question: string;
       options: string[];
@@ -1643,6 +2964,13 @@ async function startServer() {
       marks: number;
       explanation?: string;
     }>;
+    let attachments: Array<{ id: string; name: string; url: string; mimeType: string; sizeLabel?: string }> = [];
+    try {
+      const parsedAtt = JSON.parse(row.attachments_json || '[]');
+      if (Array.isArray(parsedAtt)) attachments = parsedAtt;
+    } catch {
+      attachments = [];
+    }
 
     let score = 0;
     let correctCount = 0;
@@ -1650,8 +2978,9 @@ async function startServer() {
 
     const breakdown = questions.map((q) => {
       const chosen = typeof answers[q.id] === 'number' ? answers[q.id] : -1;
-      const isCorrect = chosen === q.correctIndex;
-      if (chosen !== -1) {
+      const isSkipped = chosen === -1;
+      const isCorrect = !isSkipped && chosen === q.correctIndex;
+      if (!isSkipped) {
         if (isCorrect) {
           score += q.marks;
           correctCount += 1;
@@ -1666,6 +2995,7 @@ async function startServer() {
         chosenIndex: chosen,
         correctIndex: q.correctIndex,
         isCorrect,
+        isSkipped,
         marks: q.marks,
         explanation: q.explanation || '',
       };
@@ -1690,7 +3020,13 @@ async function startServer() {
     );
 
     // Award genuine merit certificate if score >= 60% and not already issued for this test
+    const totalQuestions = questions.length;
+    const unattemptedCount = Math.max(0, totalQuestions - correctCount - wrongCount);
+    const attemptedCount = correctCount + wrongCount;
     const pct = row.total_marks > 0 ? (score / row.total_marks) * 100 : 0;
+    const percentage = Math.round(pct * 10) / 10;
+    const accuracyPercent = attemptedCount > 0 ? Math.round((correctCount / attemptedCount) * 1000) / 10 : 0;
+
     let newCertificate = null;
     if (pct >= 60) {
       const certTitle = `Merit Achievement — ${row.title}`;
@@ -1713,12 +3049,27 @@ async function startServer() {
     }
 
     res.json({
+      test: {
+        id: row.id,
+        course_id: row.course_id,
+        title: row.title,
+        subject: row.subject,
+        description: row.description,
+        duration_minutes: row.duration_minutes,
+        total_marks: row.total_marks,
+        scheduled_date: row.scheduled_date,
+        attachments,
+      },
       attempt: {
         id: attemptId,
         score,
         total_marks: row.total_marks,
         correct_count: correctCount,
         wrong_count: wrongCount,
+        unattempted_count: unattemptedCount,
+        total_questions: totalQuestions,
+        percentage,
+        accuracy_percent: accuracyPercent,
         time_taken_seconds: timeTakenSeconds,
         submitted_at: nowIso,
       },
@@ -1730,11 +3081,8 @@ async function startServer() {
   // ==================== LIVE CLASSES ====================
   app.get('/api/live-classes', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      if (!isUserBatchUnlocked(req.authUser)) {
-        res.json({ classes: [], locked: true });
-        return;
-      }
-      await syncBatchContentToSqlite();
+      await syncBatchContentToSqlite(req.query.refresh === '1');
+      const { unlockedSet, coursesById } = getCourseLockMapForUser(req.authUser!);
       const rows = db.prepare('SELECT * FROM live_classes ORDER BY scheduled_start ASC').all() as Array<{
         id: string;
         course_id: string;
@@ -1757,7 +3105,10 @@ async function startServer() {
       const reminderSet = new Set(reminders.map((r) => r.live_class_id));
 
       const isAdmin = req.authUser?.role === 'admin';
-      const classes = rows.map((row) => {
+      const unlockedRows = rows.filter((row) =>
+        isEntityUnlockedForUser(req.authUser, row.course_id, unlockedSet, coursesById)
+      );
+      const classes = unlockedRows.map((row) => {
         const effStatus = getEffectiveLiveStatus(row);
         return {
           ...row,
@@ -1767,18 +3118,27 @@ async function startServer() {
         };
       });
 
-      res.json({ classes });
+      res.json({ classes, locked: !isUserBatchUnlocked(req.authUser) && classes.length === 0 });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load live classes.' });
     }
   });
 
-  app.post('/api/live-classes/:id/reminder', requireAuth, requireBatchUnlocked, (req: AuthenticatedRequest, res) => {
-    const lc = db.prepare('SELECT id, title FROM live_classes WHERE id = ?').get(req.params.id) as
-      | { id: string; title: string }
+  app.post('/api/live-classes/:id/reminder', requireAuth, (req: AuthenticatedRequest, res) => {
+    const lc = db.prepare('SELECT id, course_id, title FROM live_classes WHERE id = ?').get(req.params.id) as
+      | { id: string; course_id: string; title: string }
       | undefined;
     if (!lc) {
       res.status(404).json({ error: 'Live class not found.' });
+      return;
+    }
+    const { unlockedSet, coursesById } = getCourseLockMapForUser(req.authUser!);
+    if (!isEntityUnlockedForUser(req.authUser, lc.course_id, unlockedSet, coursesById)) {
+      res.status(403).json({
+        error: 'This course is locked. Please enter its Access Key first.',
+        code: 'COURSE_LOCKED',
+        courseId: lc.course_id,
+      });
       return;
     }
 
@@ -1817,79 +3177,89 @@ async function startServer() {
   // ==================== PROGRESS & DOWNLOADS ====================
   app.get('/api/progress', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      if (!isUserBatchUnlocked(req.authUser)) {
-        res.json({
-          summary: {
-            totalLectures: 0,
-            completedLectures: 0,
-            totalDpps: 0,
-            completedDpps: 0,
-            totalTests: 0,
-            attemptedTests: 0,
-            avgScorePercent: 0,
-          },
-          recentAttempts: [],
-          continueLearning: [],
-          locked: true,
-        });
-        return;
-      }
-      await syncBatchContentToSqlite();
+      await syncBatchContentToSqlite(req.query.refresh === '1');
       const userId = req.authUser!.id;
-      const totalLecturesRow = db
-        .prepare("SELECT COUNT(*) as cnt FROM study_materials WHERE category = 'lectures'")
-        .get() as { cnt: number };
-      const totalDppsRow = db
-        .prepare("SELECT COUNT(*) as cnt FROM study_materials WHERE category = 'dpps'")
-        .get() as { cnt: number };
-      const totalTestsRow = db.prepare('SELECT COUNT(*) as cnt FROM tests WHERE is_published = 1').get() as {
-        cnt: number;
-      };
+      const { unlockedSet, coursesById } = getCourseLockMapForUser(req.authUser!);
 
-      const completedLecturesRow = db
-        .prepare(
-          `SELECT COUNT(*) as cnt FROM student_progress sp
-           JOIN study_materials m ON m.id = sp.material_id
-           WHERE sp.user_id = ? AND m.category = 'lectures' AND sp.completed = 1`
-        )
-        .get(userId) as { cnt: number };
+      const lectureMaterials = (
+        db.prepare("SELECT id, course_id FROM study_materials WHERE category = 'lectures'").all() as Array<{
+          id: string;
+          course_id: string;
+        }>
+      ).filter((m) => isEntityUnlockedForUser(req.authUser, m.course_id, unlockedSet, coursesById));
 
-      const completedDppsRow = db
-        .prepare(
-          `SELECT COUNT(*) as cnt FROM student_progress sp
-           JOIN study_materials m ON m.id = sp.material_id
-           WHERE sp.user_id = ? AND m.category = 'dpps' AND sp.dpp_completed = 1`
-        )
-        .get(userId) as { cnt: number };
+      const dppMaterials = (
+        db.prepare("SELECT id, course_id FROM study_materials WHERE category = 'dpps'").all() as Array<{
+          id: string;
+          course_id: string;
+        }>
+      ).filter((m) => isEntityUnlockedForUser(req.authUser, m.course_id, unlockedSet, coursesById));
 
-      const attempts = db
-        .prepare(
-          `SELECT ta.*, t.title as test_title, t.subject
-           FROM test_attempts ta
-           JOIN tests t ON t.id = ta.test_id
-           WHERE ta.user_id = ?
-           ORDER BY ta.submitted_at DESC`
-        )
-        .all(userId) as Array<{
-        id: string;
-        test_id: string;
-        test_title: string;
-        subject: string;
-        score: number;
-        total_marks: number;
-        submitted_at: string;
-      }>;
+      const publishedTests = (
+        db.prepare('SELECT id, course_id FROM tests WHERE is_published = 1').all() as Array<{
+          id: string;
+          course_id: string;
+        }>
+      ).filter((t) => isEntityUnlockedForUser(req.authUser, t.course_id, unlockedSet, coursesById));
 
-      const continueLearning = db
-        .prepare(
-          `SELECT m.*, sp.watched_seconds, sp.duration_seconds as tracked_duration, sp.completed, sp.last_accessed_at
-           FROM student_progress sp
-           JOIN study_materials m ON m.id = sp.material_id
-           WHERE sp.user_id = ? AND m.category = 'lectures'
-           ORDER BY sp.last_accessed_at DESC
-           LIMIT 4`
-        )
-        .all(userId);
+      const unlockedLectIds = new Set(lectureMaterials.map((m) => m.id));
+      const unlockedDppIds = new Set(dppMaterials.map((m) => m.id));
+      const unlockedTestIds = new Set(publishedTests.map((t) => t.id));
+
+      const completedLectureRows = (
+        db
+          .prepare(
+            `SELECT sp.material_id FROM student_progress sp
+             JOIN study_materials m ON m.id = sp.material_id
+             WHERE sp.user_id = ? AND m.category = 'lectures' AND sp.completed = 1`
+          )
+          .all(userId) as Array<{ material_id: string }>
+      ).filter((r) => unlockedLectIds.has(r.material_id));
+
+      const completedDppRows = (
+        db
+          .prepare(
+            `SELECT sp.material_id FROM student_progress sp
+             JOIN study_materials m ON m.id = sp.material_id
+             WHERE sp.user_id = ? AND m.category = 'dpps' AND sp.dpp_completed = 1`
+          )
+          .all(userId) as Array<{ material_id: string }>
+      ).filter((r) => unlockedDppIds.has(r.material_id));
+
+      const attempts = (
+        db
+          .prepare(
+            `SELECT ta.*, t.title as test_title, t.subject
+             FROM test_attempts ta
+             JOIN tests t ON t.id = ta.test_id
+             WHERE ta.user_id = ?
+             ORDER BY ta.submitted_at DESC`
+          )
+          .all(userId) as Array<{
+          id: string;
+          test_id: string;
+          test_title: string;
+          subject: string;
+          score: number;
+          total_marks: number;
+          submitted_at: string;
+        }>
+      ).filter((a) => unlockedTestIds.has(a.test_id));
+
+      const continueLearning = (
+        db
+          .prepare(
+            `SELECT m.*, sp.watched_seconds, sp.duration_seconds as tracked_duration, sp.completed, sp.last_accessed_at
+             FROM student_progress sp
+             JOIN study_materials m ON m.id = sp.material_id
+             WHERE sp.user_id = ? AND m.category = 'lectures'
+             ORDER BY sp.last_accessed_at DESC
+             LIMIT 12`
+          )
+          .all(userId) as Array<Record<string, unknown> & { course_id: string }>
+      )
+        .filter((m) => isEntityUnlockedForUser(req.authUser, m.course_id, unlockedSet, coursesById))
+        .slice(0, 4);
 
       const avgScorePercent =
         attempts.length > 0
@@ -1901,31 +3271,47 @@ async function startServer() {
 
       res.json({
         summary: {
-          totalLectures: totalLecturesRow.cnt,
-          completedLectures: completedLecturesRow.cnt,
-          totalDpps: totalDppsRow.cnt,
-          completedDpps: completedDppsRow.cnt,
-          totalTests: totalTestsRow.cnt,
+          totalLectures: lectureMaterials.length,
+          completedLectures: completedLectureRows.length,
+          totalDpps: dppMaterials.length,
+          completedDpps: completedDppRows.length,
+          totalTests: publishedTests.length,
           attemptedTests: new Set(attempts.map((a) => a.test_id)).size,
           avgScorePercent,
         },
         recentAttempts: attempts.slice(0, 5),
         continueLearning,
+        locked:
+          !isUserBatchUnlocked(req.authUser) &&
+          lectureMaterials.length === 0 &&
+          dppMaterials.length === 0 &&
+          publishedTests.length === 0,
       });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load learning progress.' });
     }
   });
 
-  app.post('/api/progress/lecture', requireAuth, requireBatchUnlocked, (req: AuthenticatedRequest, res) => {
+  app.post('/api/progress/lecture', requireAuth, (req: AuthenticatedRequest, res) => {
     const materialId = String(req.body?.materialId || '');
     const watchedSeconds = Math.max(0, Math.floor(Number(req.body?.watchedSeconds || 0)));
     const durationSeconds = Math.max(0, Math.floor(Number(req.body?.durationSeconds || 0)));
     const completed = Boolean(req.body?.completed);
 
-    const mat = db.prepare('SELECT id FROM study_materials WHERE id = ?').get(materialId);
+    const mat = db.prepare('SELECT id, course_id FROM study_materials WHERE id = ?').get(materialId) as
+      | { id: string; course_id: string }
+      | undefined;
     if (!mat) {
       res.status(404).json({ error: 'Lecture not found.' });
+      return;
+    }
+    const { unlockedSet, coursesById } = getCourseLockMapForUser(req.authUser!);
+    if (!isEntityUnlockedForUser(req.authUser, mat.course_id, unlockedSet, coursesById)) {
+      res.status(403).json({
+        error: 'This course is locked.',
+        code: 'COURSE_LOCKED',
+        courseId: mat.course_id,
+      });
       return;
     }
 
@@ -1955,13 +3341,24 @@ async function startServer() {
     res.json({ success: true });
   });
 
-  app.post('/api/progress/dpp', requireAuth, requireBatchUnlocked, (req: AuthenticatedRequest, res) => {
+  app.post('/api/progress/dpp', requireAuth, (req: AuthenticatedRequest, res) => {
     const materialId = String(req.body?.materialId || '');
     const completed = Boolean(req.body?.completed);
 
-    const mat = db.prepare('SELECT id FROM study_materials WHERE id = ?').get(materialId);
+    const mat = db.prepare('SELECT id, course_id FROM study_materials WHERE id = ?').get(materialId) as
+      | { id: string; course_id: string }
+      | undefined;
     if (!mat) {
       res.status(404).json({ error: 'DPP not found.' });
+      return;
+    }
+    const { unlockedSet, coursesById } = getCourseLockMapForUser(req.authUser!);
+    if (!isEntityUnlockedForUser(req.authUser, mat.course_id, unlockedSet, coursesById)) {
+      res.status(403).json({
+        error: 'This course is locked.',
+        code: 'COURSE_LOCKED',
+        courseId: mat.course_id,
+      });
       return;
     }
 
@@ -1990,49 +3387,127 @@ async function startServer() {
     res.json({ success: true, dppCompleted: completed });
   });
 
-  app.get('/api/downloads', requireAuth, (req: AuthenticatedRequest, res) => {
-    if (!isUserBatchUnlocked(req.authUser)) {
-      res.json({ downloads: [], locked: true });
-      return;
-    }
-    const rows = db
-      .prepare(
-        `SELECT d.downloaded_at, m.*
-         FROM downloads d
-         JOIN study_materials m ON m.id = d.material_id
-         WHERE d.user_id = ?
-         ORDER BY d.downloaded_at DESC`
-      )
-      .all(req.authUser!.id);
-    res.json({ downloads: rows });
+  app.get('/api/downloads', requireAuth, async (req: AuthenticatedRequest, res) => {
+    await syncBatchContentToSqlite(req.query.refresh === '1').catch(() => {});
+    const { unlockedSet, coursesById } = getCourseLockMapForUser(req.authUser!);
+    const rows = (
+      db
+        .prepare(
+          `SELECT d.*,
+            COALESCE(NULLIF(d.title, ''), m.title, 'Download') as title,
+            COALESCE(NULLIF(d.subject, ''), m.subject, 'General') as subject,
+            COALESCE(NULLIF(d.category, ''), m.category, 'dpps') as category,
+            COALESCE(NULLIF(d.course_id, ''), m.course_id, '') as course_id,
+            COALESCE(NULLIF(d.description, ''), m.description, '') as description,
+            COALESCE(NULLIF(d.file_url, ''), m.file_url, '') as file_url,
+            COALESCE(NULLIF(d.video_url, ''), m.video_url, '') as video_url,
+            COALESCE(NULLIF(d.thumbnail_url, ''), m.thumbnail_url, '') as thumbnail_url,
+            COALESCE(NULLIF(d.file_size_label, ''), m.file_size_label, '') as file_size_label,
+            COALESCE(NULLIF(d.folder_id, ''), m.download_folder_id, m.folder_id, '') as folder_id,
+            COALESCE(m.download_folder_id, '') as download_folder_id,
+            COALESCE(m.attached_note_title, '') as attached_note_title,
+            COALESCE(m.attached_note_file_url, '') as attached_note_file_url,
+            COALESCE(m.teacher_name, '') as teacher_name,
+            COALESCE(m.chapter_number, 1) as chapter_number,
+            COALESCE(m.duration_seconds, 0) as duration_seconds,
+            COALESCE(m.content_body, '') as content_body
+           FROM downloads d
+           LEFT JOIN study_materials m ON m.id = d.material_id
+           WHERE d.user_id = ?
+           ORDER BY d.downloaded_at DESC`
+        )
+        .all(req.authUser!.id) as Array<Record<string, unknown> & { course_id: string }>
+    ).filter((r) => !r.course_id || isEntityUnlockedForUser(req.authUser, r.course_id, unlockedSet, coursesById));
+
+    const downloadFolders = db
+      .prepare("SELECT * FROM folders WHERE category = 'downloads' ORDER BY created_at ASC")
+      .all();
+
+    const catalogItems = (
+      db
+        .prepare(
+          `SELECT m.*
+           FROM study_materials m
+           WHERE m.category = 'downloads' OR TRIM(COALESCE(m.download_folder_id, '')) != ''
+           ORDER BY m.chapter_number ASC, m.created_at DESC`
+        )
+        .all() as Array<Record<string, unknown> & { course_id: string }>
+    ).filter(
+      (m) => !m.course_id || m.course_id === 'downloads' || isEntityUnlockedForUser(req.authUser, m.course_id, unlockedSet, coursesById)
+    );
+
+    res.json({
+      downloads: rows,
+      folders: downloadFolders,
+      catalogItems,
+      locked: !isUserBatchUnlocked(req.authUser) && rows.length === 0 && catalogItems.length === 0,
+    });
   });
 
-  app.post('/api/downloads', requireAuth, requireBatchUnlocked, (req: AuthenticatedRequest, res) => {
-    const materialId = String(req.body?.materialId || '');
-    const mat = db.prepare('SELECT id FROM study_materials WHERE id = ?').get(materialId);
-    if (!mat) {
-      res.status(404).json({ error: 'Material not found.' });
+  app.post('/api/downloads', requireAuth, (req: AuthenticatedRequest, res) => {
+    const body = req.body || {};
+    const materialId = String(body.materialId || body.itemId || generateId('dl'));
+    const itemType = String(body.itemType || body.item_type || 'material');
+    const courseId = String(body.courseId || body.course_id || '');
+    const category = String(body.category || 'dpps');
+    const subject = String(body.subject || 'General');
+    const title = String(body.title || 'Study Material');
+    const description = String(body.description || '');
+    const fileUrl = String(body.fileUrl || body.file_url || '');
+    const videoUrl = String(body.videoUrl || body.video_url || '');
+    const thumbnailUrl = String(body.thumbnailUrl || body.thumbnail_url || '');
+    const fileSizeLabel = String(body.fileSizeLabel || body.file_size_label || '');
+    const mimeType = String(body.mimeType || body.mime_type || '');
+    const folderId = String(body.folderId || body.downloadFolderId || body.folder_id || '');
+    const parentId = String(body.parentId || body.parent_id || '');
+
+    const { unlockedSet, coursesById } = getCourseLockMapForUser(req.authUser!);
+    if (courseId && courseId !== 'downloads' && !isEntityUnlockedForUser(req.authUser, courseId, unlockedSet, coursesById)) {
+      res.status(403).json({
+        error: 'This course is locked.',
+        code: 'COURSE_LOCKED',
+        courseId,
+      });
       return;
     }
 
     const nowIso = new Date().toISOString();
-    const existing = db
-      .prepare('SELECT id FROM downloads WHERE user_id = ? AND material_id = ?')
-      .get(req.authUser!.id, materialId);
-    if (!existing) {
-      db.prepare('INSERT INTO downloads (id, user_id, material_id, downloaded_at) VALUES (?, ?, ?, ?)').run(
-        generateId('dl'),
-        req.authUser!.id,
-        materialId,
-        nowIso
-      );
-    }
-    res.json({ success: true });
+    db.prepare(
+      `INSERT INTO downloads (id, user_id, material_id, item_type, course_id, category, subject, title, description, file_url, video_url, thumbnail_url, file_size_label, mime_type, parent_id, folder_id, downloaded_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(user_id, material_id) DO UPDATE SET
+         downloaded_at = excluded.downloaded_at,
+         title = COALESCE(NULLIF(excluded.title, ''), downloads.title),
+         file_url = COALESCE(NULLIF(excluded.file_url, ''), downloads.file_url),
+         video_url = COALESCE(NULLIF(excluded.video_url, ''), downloads.video_url),
+         file_size_label = COALESCE(NULLIF(excluded.file_size_label, ''), downloads.file_size_label),
+         folder_id = COALESCE(NULLIF(excluded.folder_id, ''), downloads.folder_id)`
+    ).run(
+      generateId('dl'),
+      req.authUser!.id,
+      materialId,
+      itemType,
+      courseId,
+      category,
+      subject,
+      title,
+      description,
+      fileUrl,
+      videoUrl,
+      thumbnailUrl,
+      fileSizeLabel,
+      mimeType,
+      parentId,
+      folderId,
+      nowIso
+    );
+    res.json({ success: true, materialId });
   });
 
   app.delete('/api/downloads/:materialId', requireAuth, (req: AuthenticatedRequest, res) => {
-    db.prepare('DELETE FROM downloads WHERE user_id = ? AND material_id = ?').run(
+    db.prepare('DELETE FROM downloads WHERE user_id = ? AND (material_id = ? OR id = ?)').run(
       req.authUser!.id,
+      req.params.materialId,
       req.params.materialId
     );
     res.json({ success: true });
@@ -2041,14 +3516,14 @@ async function startServer() {
   // ==================== NOTIFICATIONS & SUPPORT ====================
   app.get('/api/notifications', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      await syncBatchContentToSqlite();
+      await syncBatchContentToSqlite(req.query.refresh === '1');
       const rows = db
         .prepare(
           `SELECT n.*,
             CASE WHEN nr.notification_id IS NOT NULL THEN 1 ELSE 0 END as is_read
            FROM notifications n
            LEFT JOIN notification_reads nr ON nr.notification_id = n.id AND nr.user_id = ?
-           WHERE (n.user_id IS NULL OR n.user_id = ?) AND n.type != 'student_activity_sync'
+           WHERE (n.user_id IS NULL OR n.user_id = ?) AND n.type NOT IN ('student_activity_sync', 'entity_meta_sync', 'support_ticket_sync')
            ORDER BY n.created_at DESC
            LIMIT 50`
         )
@@ -2082,9 +3557,20 @@ async function startServer() {
     res.json({ success: true });
   });
 
-  app.get('/api/support', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.get('/api/support', requireAuth, async (req: AuthenticatedRequest, res) => {
+    await mergeSupportTicketsFromCloud(req.authUser!.id);
     const tickets = db
-      .prepare('SELECT * FROM support_tickets WHERE user_id = ? ORDER BY created_at DESC')
+      .prepare(
+        `SELECT id, user_id, subject, message, status,
+          COALESCE(admin_reply, '') as admin_reply,
+          COALESCE(replied_at, '') as replied_at,
+          COALESCE(resolved_at, '') as resolved_at,
+          created_at,
+          COALESCE(NULLIF(updated_at, ''), created_at) as updated_at
+         FROM support_tickets
+         WHERE user_id = ?
+         ORDER BY created_at DESC`
+      )
       .all(req.authUser!.id);
     res.json({ tickets });
   });
@@ -2098,15 +3584,36 @@ async function startServer() {
     }
     const id = generateId('tkt');
     const nowIso = new Date().toISOString();
-    db.prepare('INSERT INTO support_tickets (id, user_id, subject, message, status, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(
-      id,
-      req.authUser!.id,
-      subject.slice(0, 120),
-      message.slice(0, 2000),
-      'Open',
-      nowIso
-    );
-    res.status(201).json({ success: true, id });
+    const safeSubject = subject.slice(0, 120);
+    const safeMessage = message.slice(0, 2000);
+    db.prepare(
+      `INSERT INTO support_tickets (id, user_id, subject, message, status, admin_reply, replied_at, resolved_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'Open', '', '', '', ?, ?)`
+    ).run(id, req.authUser!.id, safeSubject, safeMessage, nowIso, nowIso);
+
+    const ticket = db
+      .prepare(
+        `SELECT id, user_id, subject, message, status, admin_reply, replied_at, resolved_at, created_at, updated_at
+         FROM support_tickets WHERE id = ?`
+      )
+      .get(id);
+
+    syncSingleStudentToSupabase(req.authUser!.id).catch(() => {});
+    const cloudPasscode = getServerCloudAdminPasscode();
+    if (cloudPasscode && ticket) {
+      upsertBatchEntity(cloudPasscode, 'notification', {
+        id: `tkt_sync_${id}`,
+        user_id: '__student_activity__',
+        type: 'support_ticket_sync',
+        title: safeSubject,
+        message: JSON.stringify(ticket),
+        target_screen: 'admin',
+        target_id: req.authUser!.id,
+        created_at: nowIso,
+      }).catch(() => {});
+    }
+
+    res.status(201).json({ success: true, id, ticket });
   });
 
   // ==================== ADMIN BOOTSTRAP & PANEL ====================
@@ -2163,7 +3670,7 @@ async function startServer() {
       adminId = generateId('adm');
       db.prepare(`
         INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, created_at, updated_at)
-        VALUES (?, ?, ?, ?, '', ?, 'admin', '', '10th', 'Prime Study', 1, ?, ?)
+        VALUES (?, ?, ?, ?, '', ?, 'admin', '', '10th', 'Abhay Batch', 1, ?, ?)
       `).run(adminId, nextStudentCode(), fullName, mobile, passwordHash, nowIso, nowIso);
     }
 
@@ -2206,11 +3713,11 @@ async function startServer() {
           const adminId = generateId('adm');
           db.prepare(`
             INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, created_at, updated_at)
-            VALUES (?, ?, 'Prime Study Administrator', '9999999999', '', ?, 'admin', '', '10th', 'Prime Study', 1, ?, ?)
+            VALUES (?, ?, 'Prime Study Administrator', '9999999999', '', ?, 'admin', '', '10th', 'Abhay Batch', 1, ?, ?)
           `).run(adminId, nextStudentCode(), hashPassword(passcode), nowIso, nowIso);
           adminUser = db.prepare('SELECT * FROM users WHERE id = ?').get(adminId) as AuthenticatedRequest['authUser'];
         } else {
-          db.prepare("UPDATE users SET full_name = 'Prime Study Administrator', batch_name = 'Prime Study' WHERE id = ?").run(
+          db.prepare("UPDATE users SET full_name = 'Prime Study Administrator', batch_name = 'Abhay Batch' WHERE id = ?").run(
             adminUser.id
           );
           adminUser = db.prepare('SELECT * FROM users WHERE id = ?').get(adminUser.id) as AuthenticatedRequest['authUser'];
@@ -2266,6 +3773,40 @@ async function startServer() {
     }
   });
 
+  app.post('/api/admin/reverify', requireAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const passcode = String(req.body?.passcode || '').trim();
+      if (!passcode) {
+        res.status(400).json({ error: 'Server Admin Passcode is required.' });
+        return;
+      }
+      const envPasscode = process.env.ADMIN_PASSCODE?.trim();
+      if (envPasscode) {
+        const a = Buffer.from(passcode);
+        const b = Buffer.from(envPasscode);
+        if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+          res.status(401).json({ error: 'Invalid Server Admin Passcode.' });
+          return;
+        }
+      } else {
+        await verifyBatchAdminPasscode(passcode);
+      }
+
+      activeCloudAdminPasscode = passcode;
+      const freshToken = signSessionToken({ userId: req.authUser!.id, role: 'admin' });
+      setSessionCookie(res, freshToken);
+      res.json({
+        success: true,
+        user: sanitizeUser(req.authUser),
+        token: freshToken,
+      });
+    } catch (err) {
+      res.status(401).json({
+        error: err instanceof Error ? err.message : 'Invalid Server Admin Passcode.',
+      });
+    }
+  });
+
   app.get('/api/admin/overview', requireAdmin, async (_req, res) => {
     try {
       await syncAllStudentsWithSupabase(false);
@@ -2282,7 +3823,7 @@ async function startServer() {
 
   function queryAdminStudentsList(q: string, cloudSynced: boolean) {
     let sql = `
-      SELECT u.id, u.student_code, u.full_name, u.mobile, u.email, u.class_name, u.batch_name, u.is_active, u.batch_unlocked, u.created_at,
+      SELECT u.id, u.student_code, u.full_name, u.mobile, u.email, u.avatar_url, u.class_name, u.batch_name, u.is_active, u.batch_unlocked, u.created_at,
         (SELECT COUNT(*) FROM student_progress sp
           JOIN study_materials m ON m.id = sp.material_id
           WHERE sp.user_id = u.id AND m.category = 'lectures' AND (sp.watched_seconds > 0 OR sp.completed = 1)) as watched_lectures_count,
@@ -2299,7 +3840,11 @@ async function startServer() {
           SELECT MAX(sp.last_accessed_at) as ts FROM student_progress sp WHERE sp.user_id = u.id
           UNION ALL
           SELECT MAX(ta.submitted_at) as ts FROM test_attempts ta WHERE ta.user_id = u.id
-        )) as last_activity_at
+          UNION ALL
+          SELECT MAX(COALESCE(NULLIF(st.updated_at, ''), st.created_at)) as ts FROM support_tickets st WHERE st.user_id = u.id
+        )) as last_activity_at,
+        (SELECT COUNT(*) FROM support_tickets st WHERE st.user_id = u.id AND st.status != 'Resolved') as open_tickets_count,
+        (SELECT COUNT(*) FROM support_tickets st WHERE st.user_id = u.id) as total_tickets_count
       FROM users u
       WHERE u.role = 'student'
     `;
@@ -2309,12 +3854,15 @@ async function startServer() {
       const like = `%${q}%`;
       params.push(like, like, like);
     }
-    sql += ' ORDER BY u.created_at DESC';
+    sql += ' ORDER BY open_tickets_count DESC, u.created_at DESC';
     const rows = db.prepare(sql).all(...params) as Array<Record<string, unknown> & { id: string }>;
     return rows.map((row) => ({
       ...row,
-      batch_name: normalizeBrandText(row.batch_name || 'Prime Study'),
+      avatar_url: String(row.avatar_url || ''),
+      batch_name: normalizeStudentBatchName(row.batch_name),
       cloud_synced: cloudSynced,
+      open_tickets_count: Number(row.open_tickets_count || 0),
+      total_tickets_count: Number(row.total_tickets_count || 0),
     }));
   }
 
@@ -2333,7 +3881,8 @@ async function startServer() {
     const passcode = getServerCloudAdminPasscode();
     if (!passcode) {
       res.status(401).json({
-        error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+        error: 'Admin cloud session expired. Please verify your Server Admin Passcode to continue.',
+        code: 'ADMIN_CLOUD_SESSION_EXPIRED',
       });
       return;
     }
@@ -2374,13 +3923,167 @@ async function startServer() {
             : 0,
         last_activity_at: snapshot.syncedAt,
         cloud_synced: syncInfo.cloudSynced,
+        open_tickets_count: (snapshot.supportTickets || []).filter((t) => t.status !== 'Resolved').length,
+        total_tickets_count: (snapshot.supportTickets || []).length,
       },
       watchedLectures: snapshot.watchedLectures,
       testAttempts: snapshot.testAttempts,
       completedDpps: snapshot.completedDpps,
+      supportTickets: snapshot.supportTickets || [],
       cloudSynced: syncInfo.cloudSynced,
       syncNote: syncInfo.cloudSyncError || (syncInfo.cloudSynced ? 'Synced with Supabase cloud' : 'Local SQLite view'),
     });
+  });
+
+  app.get('/api/admin/support', requireAdmin, async (_req, res) => {
+    try {
+      await syncAllStudentsWithSupabase(false);
+      const rows = db
+        .prepare(
+          `SELECT st.id, st.user_id, st.subject, st.message, st.status,
+            COALESCE(st.admin_reply, '') as admin_reply,
+            COALESCE(st.replied_at, '') as replied_at,
+            COALESCE(st.resolved_at, '') as resolved_at,
+            st.created_at,
+            COALESCE(NULLIF(st.updated_at, ''), st.created_at) as updated_at,
+            COALESCE(u.full_name, 'Student') as student_name,
+            COALESCE(u.student_code, '') as student_code,
+            COALESCE(u.mobile, '') as student_mobile,
+            COALESCE(u.avatar_url, '') as student_avatar_url
+           FROM support_tickets st
+           LEFT JOIN users u ON u.id = st.user_id
+           ORDER BY
+             CASE WHEN st.status = 'Open' THEN 0 WHEN st.status = 'Replied' THEN 1 ELSE 2 END,
+             COALESCE(NULLIF(st.updated_at, ''), st.created_at) DESC`
+        )
+        .all();
+      res.json({ tickets: rows });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load support tickets.' });
+    }
+  });
+
+  app.patch('/api/admin/support/:id', requireAdmin, async (req, res) => {
+    try {
+      const existing = db
+        .prepare(
+          `SELECT id, user_id, subject, message, status, COALESCE(admin_reply, '') as admin_reply,
+            COALESCE(replied_at, '') as replied_at, COALESCE(resolved_at, '') as resolved_at, created_at
+           FROM support_tickets WHERE id = ?`
+        )
+        .get(req.params.id) as
+        | {
+            id: string;
+            user_id: string;
+            subject: string;
+            message: string;
+            status: string;
+            admin_reply: string;
+            replied_at: string;
+            resolved_at: string;
+            created_at: string;
+          }
+        | undefined;
+      if (!existing) {
+        res.status(404).json({ error: 'Support ticket not found.' });
+        return;
+      }
+
+      const incomingReply =
+        typeof req.body?.adminReply === 'string'
+          ? req.body.adminReply.trim().slice(0, 2000)
+          : typeof req.body?.admin_reply === 'string'
+            ? req.body.admin_reply.trim().slice(0, 2000)
+            : existing.admin_reply;
+      const markResolved = Boolean(req.body?.markResolved);
+      const requestedStatus = typeof req.body?.status === 'string' ? req.body.status.trim() : '';
+
+      if (requestedStatus && !['Open', 'Replied', 'Resolved'].includes(requestedStatus)) {
+        res.status(400).json({ error: 'Invalid ticket status.' });
+        return;
+      }
+
+      let nextStatus = existing.status;
+      if (markResolved) {
+        nextStatus = 'Resolved';
+      } else if (requestedStatus) {
+        nextStatus = requestedStatus;
+      } else if (incomingReply) {
+        nextStatus = existing.status === 'Resolved' ? 'Resolved' : 'Replied';
+      }
+
+      if (!incomingReply && nextStatus === existing.status) {
+        res.status(400).json({ error: 'Please write a reply message or select a status update.' });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const nextRepliedAt = incomingReply ? (incomingReply !== existing.admin_reply ? nowIso : existing.replied_at || nowIso) : existing.replied_at;
+      const nextResolvedAt = nextStatus === 'Resolved' ? existing.resolved_at || nowIso : '';
+
+      db.prepare(
+        `UPDATE support_tickets
+         SET status = ?, admin_reply = ?, replied_at = ?, resolved_at = ?, updated_at = ?
+         WHERE id = ?`
+      ).run(nextStatus, incomingReply, nextRepliedAt, nextResolvedAt, nowIso, existing.id);
+
+      const updatedTicket = db
+        .prepare(
+          `SELECT st.id, st.user_id, st.subject, st.message, st.status,
+            COALESCE(st.admin_reply, '') as admin_reply,
+            COALESCE(st.replied_at, '') as replied_at,
+            COALESCE(st.resolved_at, '') as resolved_at,
+            st.created_at,
+            COALESCE(NULLIF(st.updated_at, ''), st.created_at) as updated_at,
+            COALESCE(u.full_name, 'Student') as student_name,
+            COALESCE(u.student_code, '') as student_code,
+            COALESCE(u.mobile, '') as student_mobile,
+            COALESCE(u.avatar_url, '') as student_avatar_url
+           FROM support_tickets st
+           LEFT JOIN users u ON u.id = st.user_id
+           WHERE st.id = ?`
+        )
+        .get(existing.id) as Record<string, unknown>;
+
+      const notifId = generateId('ntf');
+      const notifTitle =
+        nextStatus === 'Resolved'
+          ? `Ticket Solved: ${existing.subject}`
+          : `Support Reply: ${existing.subject}`;
+      const notifMsg = incomingReply || 'Your support ticket has been marked as solved by the Admin.';
+
+      db.prepare(
+        `INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
+         VALUES (?, ?, 'support_reply', ?, ?, 'help_support', ?, ?)`
+      ).run(notifId, existing.user_id, notifTitle, notifMsg.slice(0, 500), existing.id, nowIso);
+
+      sendPushToUser(existing.user_id, {
+        title: notifTitle,
+        body: notifMsg.slice(0, 200),
+        tag: `support-${existing.id}`,
+        targetScreen: 'help_support',
+        targetId: existing.id,
+      }).catch(() => {});
+
+      const passcode = getServerCloudAdminPasscode();
+      if (passcode) {
+        upsertBatchEntity(passcode, 'notification', {
+          id: `tkt_sync_${existing.id}`,
+          user_id: '__student_activity__',
+          type: 'support_ticket_sync',
+          title: existing.subject,
+          message: JSON.stringify(updatedTicket),
+          target_screen: 'help_support',
+          target_id: existing.user_id,
+          created_at: nowIso,
+        }).catch(() => {});
+        syncSingleStudentToSupabase(existing.user_id).catch(() => {});
+      }
+
+      res.json({ success: true, ticket: updatedTicket });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update support ticket.' });
+    }
   });
 
   app.patch('/api/admin/students/:id', requireAdmin, async (req, res) => {
@@ -2414,7 +4117,8 @@ async function startServer() {
       const cloudPasscode = getServerCloudAdminPasscode();
       if (!cloudPasscode) {
         res.status(401).json({
-          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+          error: 'Admin cloud session expired. Please verify your Server Admin Passcode to continue.',
+          code: 'ADMIN_CLOUD_SESSION_EXPIRED',
         });
         return;
       }
@@ -2423,6 +4127,7 @@ async function startServer() {
       const className = String(req.body?.className || '10th').trim().slice(0, 30);
       const academicSession = String(req.body?.academicSession || '').trim().slice(0, 30);
       const description = String(req.body?.description || '').trim().slice(0, 1000);
+      const accessKey = String(req.body?.accessKey || '').trim().slice(0, 80);
       let bannerUrl = String(req.body?.bannerUrl || '').trim();
 
       if (title.length < 2) {
@@ -2443,6 +4148,7 @@ async function startServer() {
         return;
       }
 
+      const priceLabel = accessKey ? 'Purchase' : 'Free Course';
       const nowIso = new Date().toISOString();
       await upsertBatchEntity(cloudPasscode, 'course', {
         id,
@@ -2452,16 +4158,27 @@ async function startServer() {
         description,
         banner_url: bannerUrl,
         logo_url: '',
-        price_label: 'Purchase',
+        price_label: priceLabel,
         is_active: 1,
         created_at: nowIso,
         updated_at: nowIso,
       });
 
+      await upsertBatchEntity(cloudPasscode, 'notification', {
+        id: `meta_${id}`,
+        user_id: '__entity_meta__',
+        type: 'entity_meta_sync',
+        title,
+        message: JSON.stringify({ kind: 'course', access_key: accessKey }),
+        target_screen: 'admin',
+        target_id: id,
+        created_at: nowIso,
+      }).catch(() => {});
+
       db.prepare(`
-        INSERT INTO courses (id, title, class_name, academic_session, description, banner_url, logo_url, price_label, is_active, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, '', 'Purchase', 1, ?, ?)
-      `).run(id, title, className, academicSession, description, bannerUrl, nowIso, nowIso);
+        INSERT INTO courses (id, title, class_name, academic_session, description, banner_url, logo_url, price_label, access_key, is_active, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, 1, ?, ?)
+      `).run(id, title, className, academicSession, description, bannerUrl, priceLabel, accessKey, nowIso, nowIso);
       invalidateBatchPullCache();
 
       res.status(201).json({ success: true, id });
@@ -2475,13 +4192,14 @@ async function startServer() {
       const cloudPasscode = getServerCloudAdminPasscode();
       if (!cloudPasscode) {
         res.status(401).json({
-          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+          error: 'Admin cloud session expired. Please verify your Server Admin Passcode to continue.',
+          code: 'ADMIN_CLOUD_SESSION_EXPIRED',
         });
         return;
       }
 
       const course = db.prepare('SELECT * FROM courses WHERE id = ?').get(req.params.id) as
-        | { id: string; banner_url: string; logo_url: string; price_label: string; created_at: string }
+        | { id: string; banner_url: string; logo_url: string; price_label: string; access_key: string; created_at: string }
         | undefined;
       if (!course) {
         res.status(404).json({ error: 'Course not found.' });
@@ -2491,6 +4209,8 @@ async function startServer() {
       const className = String(req.body?.className || '10th').trim().slice(0, 30);
       const academicSession = String(req.body?.academicSession || '').trim().slice(0, 30);
       const description = String(req.body?.description || '').trim().slice(0, 1000);
+      const accessKey =
+        req.body?.accessKey !== undefined ? String(req.body.accessKey).trim().slice(0, 80) : String(course.access_key || '');
       let bannerUrl = req.body?.bannerUrl !== undefined ? String(req.body.bannerUrl).trim() : course.banner_url;
 
       if (title.length < 2) {
@@ -2510,6 +4230,7 @@ async function startServer() {
         return;
       }
 
+      const priceLabel = accessKey ? 'Purchase' : 'Free Course';
       const nowIso = new Date().toISOString();
       await upsertBatchEntity(cloudPasscode, 'course', {
         id: course.id,
@@ -2519,15 +4240,26 @@ async function startServer() {
         description,
         banner_url: bannerUrl,
         logo_url: course.logo_url || '',
-        price_label: normalizePriceLabel(course.price_label),
+        price_label: priceLabel,
         is_active: 1,
         created_at: course.created_at || nowIso,
         updated_at: nowIso,
       });
 
+      await upsertBatchEntity(cloudPasscode, 'notification', {
+        id: `meta_${course.id}`,
+        user_id: '__entity_meta__',
+        type: 'entity_meta_sync',
+        title,
+        message: JSON.stringify({ kind: 'course', access_key: accessKey }),
+        target_screen: 'admin',
+        target_id: course.id,
+        created_at: nowIso,
+      }).catch(() => {});
+
       db.prepare(`
-        UPDATE courses SET title = ?, class_name = ?, academic_session = ?, description = ?, banner_url = ?, updated_at = ? WHERE id = ?
-      `).run(title, className, academicSession, description, bannerUrl, nowIso, req.params.id);
+        UPDATE courses SET title = ?, class_name = ?, academic_session = ?, description = ?, banner_url = ?, price_label = ?, access_key = ?, updated_at = ? WHERE id = ?
+      `).run(title, className, academicSession, description, bannerUrl, priceLabel, accessKey, nowIso, req.params.id);
       invalidateBatchPullCache();
       res.json({ success: true });
     } catch (err) {
@@ -2540,11 +4272,13 @@ async function startServer() {
       const cloudPasscode = getServerCloudAdminPasscode();
       if (!cloudPasscode) {
         res.status(401).json({
-          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+          error: 'Admin cloud session expired. Please verify your Server Admin Passcode to continue.',
+          code: 'ADMIN_CLOUD_SESSION_EXPIRED',
         });
         return;
       }
       await deleteBatchEntity(cloudPasscode, 'course', req.params.id);
+      await deleteBatchEntity(cloudPasscode, 'notification', `meta_${req.params.id}`).catch(() => {});
       db.prepare('DELETE FROM courses WHERE id = ?').run(req.params.id);
       invalidateBatchPullCache();
       res.json({ success: true });
@@ -2558,7 +4292,8 @@ async function startServer() {
       const cloudPasscode = getServerCloudAdminPasscode();
       if (!cloudPasscode) {
         res.status(401).json({
-          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+          error: 'Admin cloud session expired. Please verify your Server Admin Passcode to continue.',
+          code: 'ADMIN_CLOUD_SESSION_EXPIRED',
         });
         return;
       }
@@ -2566,15 +4301,14 @@ async function startServer() {
       const category = String(req.body?.category || '').trim();
       const allowedCategories = [
         'lectures',
-        'notes',
         'dpps',
         'pyqs',
-        'assignments',
         'important_questions',
         'revision_materials',
         'sample_papers',
         'syllabus',
         'ebooks',
+        'downloads',
       ];
       if (!allowedCategories.includes(category)) {
         res.status(400).json({ error: 'Invalid content category.' });
@@ -2582,7 +4316,7 @@ async function startServer() {
       }
 
       let courseId = String(req.body?.courseId || '').trim().slice(0, 80);
-      if (!courseId) {
+      if (!courseId && category !== 'downloads') {
         const firstC = db.prepare('SELECT id FROM courses LIMIT 1').get() as { id: string } | undefined;
         if (firstC) {
           courseId = firstC.id;
@@ -2603,8 +4337,8 @@ async function startServer() {
             updated_at: courseIso,
           });
           db.prepare(`
-            INSERT INTO courses (id, title, class_name, academic_session, description, banner_url, logo_url, price_label, is_active, created_at, updated_at)
-            VALUES (?, ?, '10th', '2026-27', 'Complete Class 10th Board Preparation Batch', ?, '', 'Purchase', 1, ?, ?)
+            INSERT INTO courses (id, title, class_name, academic_session, description, banner_url, logo_url, price_label, access_key, is_active, created_at, updated_at)
+            VALUES (?, ?, '10th', '2026-27', 'Complete Class 10th Board Preparation Batch', ?, '', 'Purchase', '', 1, ?, ?)
           `).run(courseId, DEFAULT_COURSE_TITLE, DEFAULT_COURSE_BANNER, courseIso, courseIso);
         }
       }
@@ -2615,6 +4349,8 @@ async function startServer() {
       const contentBody = String(req.body?.contentBody || '').trim().slice(0, 10000);
       const chapterNumber = Math.max(1, Math.min(30, Number(req.body?.chapterNumber || 1)));
       const durationSeconds = Math.max(0, Math.min(36000, Number(req.body?.durationSeconds || 0)));
+      const folderId = String(req.body?.folderId || '').trim().slice(0, 80);
+      const downloadFolderId = String(req.body?.downloadFolderId || (category === 'downloads' ? folderId : '')).trim().slice(0, 80);
 
       if (title.length < 3 || subject.length < 2) {
         res.status(400).json({ error: 'Title and subject are required.' });
@@ -2639,7 +4375,10 @@ async function startServer() {
       let videoUrl = normalizeProvidedUrl(String(req.body?.videoUrl || ''));
       let thumbnailUrl = normalizeProvidedUrl(String(req.body?.thumbnailUrl || ''));
       let fileSizeLabel = String(req.body?.fileSizeLabel || '').trim();
+      let attachedNoteTitle = String(req.body?.attachedNoteTitle || '').trim().slice(0, 160);
+      let attachedNoteFileUrl = normalizeProvidedUrl(String(req.body?.attachedNoteFileUrl || ''));
       const id = generateId('mat');
+      let attachedNoteId = attachedNoteFileUrl || attachedNoteTitle ? `note_${id}` : '';
 
       const uploadedThumbBase64 =
         typeof req.body?.uploadedThumbnailBase64 === 'string' ? req.body.uploadedThumbnailBase64 : '';
@@ -2649,22 +4388,37 @@ async function startServer() {
       }
 
       const uploadedBase64 = typeof req.body?.uploadedFileBase64 === 'string' ? req.body.uploadedFileBase64 : '';
-      if (uploadedBase64.startsWith('data:application/pdf')) {
-        const uploadedPdf = await uploadBatchFile(cloudPasscode, uploadedBase64, id);
-        fileUrl = uploadedPdf.publicUrl;
-        if (!fileSizeLabel) {
-          fileSizeLabel = `${Math.max(0.1, Number((uploadedPdf.sizeBytes / (1024 * 1024)).toFixed(1)))} MB PDF`;
-        }
-      } else if (uploadedBase64.startsWith('data:video/')) {
+      if (uploadedBase64.startsWith('data:video/')) {
         const uploadedVid = await uploadBatchFile(cloudPasscode, uploadedBase64, id);
         videoUrl = uploadedVid.publicUrl;
         if (!fileSizeLabel) {
           fileSizeLabel = `${Math.max(0.1, Number((uploadedVid.sizeBytes / (1024 * 1024)).toFixed(1)))} MB Video`;
         }
+      } else if (uploadedBase64.startsWith('data:')) {
+        const uploadedDoc = await uploadBatchFile(cloudPasscode, uploadedBase64, id);
+        fileUrl = uploadedDoc.publicUrl;
+        if (!fileSizeLabel) {
+          fileSizeLabel = `${Math.max(0.1, Number((uploadedDoc.sizeBytes / (1024 * 1024)).toFixed(1)))} MB File`;
+        }
+      }
+
+      const uploadedNoteBase64 = typeof req.body?.uploadedNoteBase64 === 'string' ? req.body.uploadedNoteBase64 : '';
+      if (uploadedNoteBase64.startsWith('data:')) {
+        const uploadedNote = await uploadBatchFile(cloudPasscode, uploadedNoteBase64, `${id}_note`);
+        attachedNoteFileUrl = uploadedNote.publicUrl;
+        attachedNoteId = `note_${id}`;
+        if (!attachedNoteTitle) attachedNoteTitle = `${title} Notes`;
+      }
+      if (attachedNoteFileUrl && !attachedNoteTitle) {
+        attachedNoteTitle = `${title} Notes`;
       }
 
       if (fileUrl && !isValidHttpOrLocalUrl(fileUrl)) {
         res.status(400).json({ error: 'Invalid file URL.' });
+        return;
+      }
+      if (attachedNoteFileUrl && !isValidHttpOrLocalUrl(attachedNoteFileUrl)) {
+        res.status(400).json({ error: 'Invalid attached note URL.' });
         return;
       }
       if (videoUrl && !videoUrl.startsWith('internal-lesson://') && !isValidHttpOrLocalUrl(videoUrl)) {
@@ -2708,9 +4462,29 @@ async function startServer() {
         created_at: nowIso,
       });
 
+      if (folderId || downloadFolderId || attachedNoteFileUrl || attachedNoteTitle) {
+        await upsertBatchEntity(cloudPasscode, 'notification', {
+          id: `meta_${id}`,
+          user_id: '__entity_meta__',
+          type: 'entity_meta_sync',
+          title,
+          message: JSON.stringify({
+            kind: 'material_meta',
+            folder_id: folderId,
+            download_folder_id: downloadFolderId,
+            attached_note_id: attachedNoteId,
+            attached_note_title: attachedNoteTitle,
+            attached_note_file_url: attachedNoteFileUrl,
+          }),
+          target_screen: 'admin',
+          target_id: id,
+          created_at: nowIso,
+        }).catch(() => {});
+      }
+
       db.prepare(`
-        INSERT INTO study_materials (id, course_id, category, subject, title, description, teacher_name, file_url, video_url, thumbnail_url, duration_seconds, file_size_label, chapter_number, content_body, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO study_materials (id, course_id, category, subject, title, description, teacher_name, file_url, video_url, thumbnail_url, duration_seconds, file_size_label, chapter_number, content_body, created_at, folder_id, download_folder_id, attached_note_id, attached_note_title, attached_note_file_url)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         id,
         courseId,
@@ -2726,7 +4500,12 @@ async function startServer() {
         fileSizeLabel,
         chapterNumber,
         contentBody,
-        nowIso
+        nowIso,
+        folderId,
+        downloadFolderId,
+        attachedNoteId,
+        attachedNoteTitle,
+        attachedNoteFileUrl
       );
 
       if (category === 'lectures' || category === 'dpps') {
@@ -2750,6 +4529,14 @@ async function startServer() {
           INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
           VALUES (?, NULL, ?, ?, ?, 'course_category', ?, ?)
         `).run(ntfId, ntfType, ntfTitle, ntfMsg, category, nowIso);
+        sendPushToAllSubscribers({
+          title: ntfTitle,
+          body: ntfMsg,
+          image: thumbnailUrl,
+          tag: ntfId,
+          targetScreen: 'course_category',
+          targetId: category,
+        }).catch(() => {});
       }
 
       invalidateBatchPullCache();
@@ -2769,6 +4556,11 @@ async function startServer() {
         chapter_number: chapterNumber,
         content_body: contentBody,
         created_at: nowIso,
+        folder_id: folderId,
+        download_folder_id: downloadFolderId,
+        attached_note_id: attachedNoteId,
+        attached_note_title: attachedNoteTitle,
+        attached_note_file_url: attachedNoteFileUrl,
       };
       res.status(201).json({ success: true, id, material });
     } catch (err) {
@@ -2781,7 +4573,8 @@ async function startServer() {
       const cloudPasscode = getServerCloudAdminPasscode();
       if (!cloudPasscode) {
         res.status(401).json({
-          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+          error: 'Admin cloud session expired. Please verify your Server Admin Passcode to continue.',
+          code: 'ADMIN_CLOUD_SESSION_EXPIRED',
         });
         return;
       }
@@ -2803,6 +4596,11 @@ async function startServer() {
             chapter_number: number;
             content_body: string;
             created_at: string;
+            folder_id?: string;
+            download_folder_id?: string;
+            attached_note_id?: string;
+            attached_note_title?: string;
+            attached_note_file_url?: string;
           }
         | undefined;
       if (!existing) {
@@ -2822,6 +4620,12 @@ async function startServer() {
         0,
         Math.min(36000, Number(req.body?.durationSeconds ?? existing.duration_seconds ?? 0))
       );
+      const folderId =
+        req.body?.folderId !== undefined ? String(req.body.folderId).trim().slice(0, 80) : String(existing.folder_id || '');
+      const downloadFolderId =
+        req.body?.downloadFolderId !== undefined
+          ? String(req.body.downloadFolderId).trim().slice(0, 80)
+          : String(existing.download_folder_id || '');
 
       if (title.length < 3 || subject.length < 2) {
         res.status(400).json({ error: 'Title and subject are required.' });
@@ -2851,6 +4655,16 @@ async function startServer() {
           ? normalizeProvidedUrl(String(req.body.thumbnailUrl))
           : existing.thumbnail_url;
       let fileSizeLabel = String(req.body?.fileSizeLabel ?? existing.file_size_label).trim();
+      let attachedNoteTitle =
+        req.body?.attachedNoteTitle !== undefined
+          ? String(req.body.attachedNoteTitle).trim().slice(0, 160)
+          : String(existing.attached_note_title || '');
+      let attachedNoteFileUrl =
+        req.body?.attachedNoteFileUrl !== undefined
+          ? normalizeProvidedUrl(String(req.body.attachedNoteFileUrl))
+          : String(existing.attached_note_file_url || '');
+      let attachedNoteId =
+        attachedNoteFileUrl || attachedNoteTitle ? String(existing.attached_note_id || `note_${existing.id}`) : '';
 
       const uploadedThumbBase64 =
         typeof req.body?.uploadedThumbnailBase64 === 'string' ? req.body.uploadedThumbnailBase64 : '';
@@ -2860,18 +4674,33 @@ async function startServer() {
       }
 
       const uploadedBase64 = typeof req.body?.uploadedFileBase64 === 'string' ? req.body.uploadedFileBase64 : '';
-      if (uploadedBase64.startsWith('data:application/pdf')) {
-        const uploadedPdf = await uploadBatchFile(cloudPasscode, uploadedBase64, existing.id);
-        fileUrl = uploadedPdf.publicUrl;
-        fileSizeLabel = `${Math.max(0.1, Number((uploadedPdf.sizeBytes / (1024 * 1024)).toFixed(1)))} MB PDF`;
-      } else if (uploadedBase64.startsWith('data:video/')) {
+      if (uploadedBase64.startsWith('data:video/')) {
         const uploadedVid = await uploadBatchFile(cloudPasscode, uploadedBase64, existing.id);
         videoUrl = uploadedVid.publicUrl;
         fileSizeLabel = `${Math.max(0.1, Number((uploadedVid.sizeBytes / (1024 * 1024)).toFixed(1)))} MB Video`;
+      } else if (uploadedBase64.startsWith('data:')) {
+        const uploadedDoc = await uploadBatchFile(cloudPasscode, uploadedBase64, existing.id);
+        fileUrl = uploadedDoc.publicUrl;
+        fileSizeLabel = `${Math.max(0.1, Number((uploadedDoc.sizeBytes / (1024 * 1024)).toFixed(1)))} MB File`;
+      }
+
+      const uploadedNoteBase64 = typeof req.body?.uploadedNoteBase64 === 'string' ? req.body.uploadedNoteBase64 : '';
+      if (uploadedNoteBase64.startsWith('data:')) {
+        const uploadedNote = await uploadBatchFile(cloudPasscode, uploadedNoteBase64, `${existing.id}_note`);
+        attachedNoteFileUrl = uploadedNote.publicUrl;
+        attachedNoteId = `note_${existing.id}`;
+        if (!attachedNoteTitle) attachedNoteTitle = `${title} Notes`;
+      }
+      if (attachedNoteFileUrl && !attachedNoteTitle) {
+        attachedNoteTitle = `${title} Notes`;
       }
 
       if (fileUrl && !isValidHttpOrLocalUrl(fileUrl)) {
         res.status(400).json({ error: 'Invalid file URL.' });
+        return;
+      }
+      if (attachedNoteFileUrl && !isValidHttpOrLocalUrl(attachedNoteFileUrl)) {
+        res.status(400).json({ error: 'Invalid attached note URL.' });
         return;
       }
       if (videoUrl && !videoUrl.startsWith('internal-lesson://') && !isValidHttpOrLocalUrl(videoUrl)) {
@@ -2900,13 +4729,35 @@ async function startServer() {
         chapter_number: chapterNumber,
         content_body: contentBody,
         created_at: existing.created_at,
+        folder_id: folderId,
+        download_folder_id: downloadFolderId,
+        attached_note_id: attachedNoteId,
+        attached_note_title: attachedNoteTitle,
+        attached_note_file_url: attachedNoteFileUrl,
       };
 
       await upsertBatchEntity(cloudPasscode, 'material', updated);
+      await upsertBatchEntity(cloudPasscode, 'notification', {
+        id: `meta_${existing.id}`,
+        user_id: '__entity_meta__',
+        type: 'entity_meta_sync',
+        title,
+        message: JSON.stringify({
+          kind: 'material_meta',
+          folder_id: folderId,
+          download_folder_id: downloadFolderId,
+          attached_note_id: attachedNoteId,
+          attached_note_title: attachedNoteTitle,
+          attached_note_file_url: attachedNoteFileUrl,
+        }),
+        target_screen: 'admin',
+        target_id: existing.id,
+        created_at: new Date().toISOString(),
+      }).catch(() => {});
 
       db.prepare(`
         UPDATE study_materials
-        SET course_id = ?, category = ?, subject = ?, title = ?, description = ?, teacher_name = ?, file_url = ?, video_url = ?, thumbnail_url = ?, duration_seconds = ?, file_size_label = ?, chapter_number = ?, content_body = ?
+        SET course_id = ?, category = ?, subject = ?, title = ?, description = ?, teacher_name = ?, file_url = ?, video_url = ?, thumbnail_url = ?, duration_seconds = ?, file_size_label = ?, chapter_number = ?, content_body = ?, folder_id = ?, download_folder_id = ?, attached_note_id = ?, attached_note_title = ?, attached_note_file_url = ?
         WHERE id = ?
       `).run(
         courseId,
@@ -2922,6 +4773,11 @@ async function startServer() {
         fileSizeLabel,
         chapterNumber,
         contentBody,
+        folderId,
+        downloadFolderId,
+        attachedNoteId,
+        attachedNoteTitle,
+        attachedNoteFileUrl,
         existing.id
       );
 
@@ -2932,16 +4788,75 @@ async function startServer() {
     }
   });
 
+  app.patch('/api/admin/materials/:id/folder', requireAdmin, async (req, res) => {
+    try {
+      const existing = db.prepare('SELECT * FROM study_materials WHERE id = ?').get(req.params.id) as
+        | {
+            id: string;
+            title: string;
+            folder_id?: string;
+            download_folder_id?: string;
+            attached_note_id?: string;
+            attached_note_title?: string;
+            attached_note_file_url?: string;
+          }
+        | undefined;
+      if (!existing) {
+        res.status(404).json({ error: 'Study material not found.' });
+        return;
+      }
+      const nextFolderId =
+        req.body?.folderId !== undefined ? String(req.body.folderId).trim().slice(0, 80) : String(existing.folder_id || '');
+      const nextDownloadFolderId =
+        req.body?.downloadFolderId !== undefined
+          ? String(req.body.downloadFolderId).trim().slice(0, 80)
+          : String(existing.download_folder_id || '');
+
+      db.prepare('UPDATE study_materials SET folder_id = ?, download_folder_id = ? WHERE id = ?').run(
+        nextFolderId,
+        nextDownloadFolderId,
+        existing.id
+      );
+
+      const cloudPasscode = getServerCloudAdminPasscode();
+      if (cloudPasscode) {
+        await upsertBatchEntity(cloudPasscode, 'notification', {
+          id: `meta_${existing.id}`,
+          user_id: '__entity_meta__',
+          type: 'entity_meta_sync',
+          title: existing.title,
+          message: JSON.stringify({
+            kind: 'material_meta',
+            folder_id: nextFolderId,
+            download_folder_id: nextDownloadFolderId,
+            attached_note_id: existing.attached_note_id || '',
+            attached_note_title: existing.attached_note_title || '',
+            attached_note_file_url: existing.attached_note_file_url || '',
+          }),
+          target_screen: 'admin',
+          target_id: existing.id,
+          created_at: new Date().toISOString(),
+        }).catch(() => {});
+        invalidateBatchPullCache();
+      }
+      res.json({ success: true, folderId: nextFolderId, downloadFolderId: nextDownloadFolderId });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to move study material.' });
+    }
+  });
+
   app.delete('/api/admin/materials/:id', requireAdmin, async (req, res) => {
     try {
       const cloudPasscode = getServerCloudAdminPasscode();
       if (!cloudPasscode) {
         res.status(401).json({
-          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+          error: 'Admin cloud session expired. Please verify your Server Admin Passcode to continue.',
+          code: 'ADMIN_CLOUD_SESSION_EXPIRED',
         });
         return;
       }
       await deleteBatchEntity(cloudPasscode, 'material', req.params.id);
+      await deleteBatchEntity(cloudPasscode, 'notification', `meta_${req.params.id}`).catch(() => {});
       db.prepare('DELETE FROM study_materials WHERE id = ?').run(req.params.id);
       invalidateBatchPullCache();
       res.json({ success: true });
@@ -2950,12 +4865,90 @@ async function startServer() {
     }
   });
 
+  async function persistTestAttachmentFile(
+    cloudPasscode: string,
+    testId: string,
+    fileObj: { name?: unknown; dataUrl?: unknown; mimeType?: unknown; sizeLabel?: unknown },
+    index: number
+  ): Promise<{ id: string; name: string; url: string; mimeType: string; sizeLabel: string }> {
+    const rawName = String(fileObj.name || `test_file_${index + 1}`).trim().slice(0, 140) || `test_file_${index + 1}`;
+    const dataUrl = typeof fileObj.dataUrl === 'string' ? fileObj.dataUrl : '';
+    const match = dataUrl.match(/^data:([^;,]*)?(?:;[^,]*)?;base64,([A-Za-z0-9+/=\s]+)$/);
+    if (!match) {
+      throw new Error(`Invalid file upload payload for "${rawName}".`);
+    }
+    const contentType = (match[1] || String(fileObj.mimeType || 'application/octet-stream')).trim().toLowerCase();
+    const cleanBase64 = match[2].replace(/\s+/g, '');
+    const buffer = Buffer.from(cleanBase64, 'base64');
+    if (buffer.length === 0) {
+      throw new Error(`File "${rawName}" appears empty.`);
+    }
+    if (buffer.length > 25 * 1024 * 1024) {
+      throw new Error(`File "${rawName}" exceeds the 25 MB upload limit.`);
+    }
+
+    const sizeLabel =
+      typeof fileObj.sizeLabel === 'string' && fileObj.sizeLabel.trim()
+        ? fileObj.sizeLabel.trim()
+        : buffer.length >= 1024 * 1024
+          ? `${(buffer.length / (1024 * 1024)).toFixed(1)} MB`
+          : `${Math.max(1, Math.round(buffer.length / 1024))} KB`;
+
+    let publicUrl = '';
+    if (buffer.length <= 4.2 * 1024 * 1024) {
+      try {
+        const uploaded = await uploadBatchFile(cloudPasscode, dataUrl, `${testId}_att_${index + 1}`, rawName);
+        publicUrl = uploaded.publicUrl;
+      } catch {
+        // Fallback to local upload storage if remote storage rejects arbitrary MIME type
+      }
+    }
+    if (!publicUrl) {
+      const extMatch = rawName.match(/\.([a-zA-Z0-9]{1,8})$/);
+      const ext = extMatch ? `.${extMatch[1].toLowerCase()}` : contentType === 'application/pdf' ? '.pdf' : '.bin';
+      const safeFileName = `${testId}_att_${index + 1}_${crypto.randomBytes(4).toString('hex')}${ext}`;
+      const targetPath = path.resolve(UPLOADS_DIR, safeFileName);
+      fs.writeFileSync(targetPath, buffer);
+      publicUrl = `/api/files/upload/${safeFileName}`;
+    }
+
+    return {
+      id: generateId('attf'),
+      name: rawName,
+      url: publicUrl,
+      mimeType: contentType,
+      sizeLabel,
+    };
+  }
+
+  function sanitizeExistingTestAttachments(
+    raw: unknown
+  ): Array<{ id: string; name: string; url: string; mimeType: string; sizeLabel: string }> {
+    if (!Array.isArray(raw)) return [];
+    const cleaned: Array<{ id: string; name: string; url: string; mimeType: string; sizeLabel: string }> = [];
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const url = String(rec.url || '').trim();
+      if (!url || !isValidHttpOrLocalUrl(url)) continue;
+      cleaned.push({
+        id: String(rec.id || generateId('attf')),
+        name: String(rec.name || 'Test File').trim().slice(0, 140) || 'Test File',
+        url,
+        mimeType: String(rec.mimeType || 'application/octet-stream').trim().slice(0, 120),
+        sizeLabel: String(rec.sizeLabel || '').trim().slice(0, 40),
+      });
+    }
+    return cleaned;
+  }
+
   app.post('/api/admin/tests', requireAdmin, async (req, res) => {
     try {
       const cloudPasscode = getServerCloudAdminPasscode();
       if (!cloudPasscode) {
         res.status(401).json({
-          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+          error: 'Admin cloud session expired. Please verify your Server Admin Passcode to continue.',
+          code: 'ADMIN_CLOUD_SESSION_EXPIRED',
         });
         return;
       }
@@ -2967,11 +4960,45 @@ async function startServer() {
       const durationMinutes = Math.max(5, Math.min(180, Number(req.body?.durationMinutes || 30)));
       const scheduledDate = String(req.body?.scheduledDate || new Date().toISOString().slice(0, 10));
       const questions = Array.isArray(req.body?.questions) ? req.body.questions : [];
+      const existingAttachments = sanitizeExistingTestAttachments(req.body?.attachments);
+      const uploadedFiles = Array.isArray(req.body?.uploadedFiles) ? req.body.uploadedFiles : [];
+      let thumbnailUrl = String(req.body?.thumbnailUrl || '').trim();
 
-      if (title.length < 3 || subject.length < 2 || questions.length === 0) {
-        res.status(400).json({ error: 'Test title, subject, and at least one question are required.' });
+      if (title.length < 3 || subject.length < 2) {
+        res.status(400).json({ error: 'Test title and subject are required.' });
         return;
       }
+      if (questions.length === 0 && existingAttachments.length === 0 && uploadedFiles.length === 0) {
+        res.status(400).json({ error: 'Add at least one question or upload a test PDF/file.' });
+        return;
+      }
+
+      const id = generateId('tst');
+      const uploadedThumbBase64 =
+        typeof req.body?.uploadedThumbnailBase64 === 'string' ? req.body.uploadedThumbnailBase64 : '';
+      if (uploadedThumbBase64.startsWith('data:image/')) {
+        const uploadedThumb = await uploadBatchFile(cloudPasscode, uploadedThumbBase64, `${id}_thumb`);
+        thumbnailUrl = uploadedThumb.publicUrl;
+      }
+      if (thumbnailUrl && !isValidHttpOrLocalUrl(thumbnailUrl)) {
+        res.status(400).json({ error: 'Invalid thumbnail URL.' });
+        return;
+      }
+
+      const newAttachments: Array<{ id: string; name: string; url: string; mimeType: string; sizeLabel: string }> = [];
+      for (let i = 0; i < uploadedFiles.length; i += 1) {
+        const item = uploadedFiles[i];
+        if (item && typeof item === 'object') {
+          const saved = await persistTestAttachmentFile(
+            cloudPasscode,
+            id,
+            item as { name?: unknown; dataUrl?: unknown; mimeType?: unknown; sizeLabel?: unknown },
+            existingAttachments.length + i
+          );
+          newAttachments.push(saved);
+        }
+      }
+      const finalAttachments = [...existingAttachments, ...newAttachments];
 
       const sanitizedQuestions = questions.map((q: Record<string, unknown>, idx: number) => ({
         id: `q_${idx + 1}_${crypto.randomBytes(2).toString('hex')}`,
@@ -2982,10 +5009,13 @@ async function startServer() {
         explanation: String(q.explanation || '').trim(),
       }));
 
-      const totalMarks = sanitizedQuestions.reduce((acc: number, q: { marks: number }) => acc + q.marks, 0);
-      const id = generateId('tst');
+      const totalMarks =
+        sanitizedQuestions.length > 0
+          ? sanitizedQuestions.reduce((acc: number, q: { marks: number }) => acc + q.marks, 0)
+          : Math.max(0, Math.min(1000, Number(req.body?.totalMarks ?? 0)));
       const nowIso = new Date().toISOString();
       const questionsJson = JSON.stringify(sanitizedQuestions);
+      const attachmentsJson = JSON.stringify(finalAttachments);
 
       await upsertBatchEntity(cloudPasscode, 'test', {
         id,
@@ -3001,9 +5031,31 @@ async function startServer() {
         created_at: nowIso,
       });
 
+      await upsertBatchEntity(cloudPasscode, 'notification', {
+        id: `meta_${id}`,
+        user_id: '__entity_meta__',
+        type: 'entity_meta_sync',
+        title,
+        message: JSON.stringify({
+          kind: 'test',
+          entityType: 'test',
+          thumbnail_url: thumbnailUrl,
+          attachments: finalAttachments,
+        }),
+        target_screen: 'admin',
+        target_id: id,
+        created_at: nowIso,
+      }).catch(() => {});
+
       const ntfId = generateId('ntf');
       const ntfTitle = `New Test Published: ${title}`;
-      const ntfMsg = `${subject} (${totalMarks} Marks · ${durationMinutes} mins) is now available in Tests.`;
+      const detailSummary =
+        sanitizedQuestions.length > 0 && finalAttachments.length > 0
+          ? `${totalMarks} Marks · ${sanitizedQuestions.length} Questions · ${finalAttachments.length} File(s)`
+          : sanitizedQuestions.length > 0
+            ? `${totalMarks} Marks · ${durationMinutes} mins`
+            : `${finalAttachments.length} Test File(s) · ${durationMinutes} mins`;
+      const ntfMsg = `${subject} (${detailSummary}) is now available in Tests.`;
 
       await upsertBatchEntity(cloudPasscode, 'notification', {
         id: ntfId,
@@ -3017,14 +5069,36 @@ async function startServer() {
       });
 
       db.prepare(`
-        INSERT INTO tests (id, course_id, title, subject, description, duration_minutes, total_marks, scheduled_date, questions_json, is_published, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-      `).run(id, courseId, title, subject, description, durationMinutes, totalMarks, scheduledDate, questionsJson, nowIso);
+        INSERT INTO tests (id, course_id, title, subject, description, thumbnail_url, duration_minutes, total_marks, scheduled_date, questions_json, attachments_json, is_published, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+      `).run(
+        id,
+        courseId,
+        title,
+        subject,
+        description,
+        thumbnailUrl,
+        durationMinutes,
+        totalMarks,
+        scheduledDate,
+        questionsJson,
+        attachmentsJson,
+        nowIso
+      );
 
       db.prepare(`
-        INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
-        VALUES (?, NULL, 'new_test', ?, ?, 'tests', ?, ?)
-      `).run(ntfId, ntfTitle, ntfMsg, id, nowIso);
+        INSERT INTO notifications (id, user_id, type, title, message, thumbnail_url, target_screen, target_id, created_at)
+        VALUES (?, NULL, 'new_test', ?, ?, ?, 'tests', ?, ?)
+      `).run(ntfId, ntfTitle, ntfMsg, thumbnailUrl, id, nowIso);
+
+      sendPushToAllSubscribers({
+        title: ntfTitle,
+        body: ntfMsg,
+        image: thumbnailUrl,
+        tag: ntfId,
+        targetScreen: 'tests',
+        targetId: id,
+      }).catch(() => {});
 
       invalidateBatchPullCache();
       res.status(201).json({ success: true, id });
@@ -3038,7 +5112,8 @@ async function startServer() {
       const cloudPasscode = getServerCloudAdminPasscode();
       if (!cloudPasscode) {
         res.status(401).json({
-          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+          error: 'Admin cloud session expired. Please verify your Server Admin Passcode to continue.',
+          code: 'ADMIN_CLOUD_SESSION_EXPIRED',
         });
         return;
       }
@@ -3050,10 +5125,12 @@ async function startServer() {
             title: string;
             subject: string;
             description: string;
+            thumbnail_url: string;
             duration_minutes: number;
             total_marks: number;
             scheduled_date: string;
             questions_json: string;
+            attachments_json?: string;
             is_published: number;
             created_at: string;
           }
@@ -3069,14 +5146,51 @@ async function startServer() {
       const description = String(req.body?.description ?? existing.description).trim().slice(0, 500);
       const durationMinutes = Math.max(5, Math.min(180, Number(req.body?.durationMinutes ?? existing.duration_minutes)));
       const scheduledDate = String(req.body?.scheduledDate ?? existing.scheduled_date);
+      let thumbnailUrl =
+        req.body?.thumbnailUrl !== undefined ? String(req.body.thumbnailUrl).trim() : String(existing.thumbnail_url || '');
       const rawQuestions = Array.isArray(req.body?.questions)
         ? req.body.questions
-        : JSON.parse(existing.questions_json);
+        : JSON.parse(existing.questions_json || '[]');
+      const baseExistingAttachments =
+        req.body?.attachments !== undefined
+          ? sanitizeExistingTestAttachments(req.body.attachments)
+          : sanitizeExistingTestAttachments(JSON.parse(existing.attachments_json || '[]'));
+      const uploadedFiles = Array.isArray(req.body?.uploadedFiles) ? req.body.uploadedFiles : [];
 
-      if (title.length < 3 || subject.length < 2 || rawQuestions.length === 0) {
-        res.status(400).json({ error: 'Test title, subject, and at least one question are required.' });
+      if (title.length < 3 || subject.length < 2) {
+        res.status(400).json({ error: 'Test title and subject are required.' });
         return;
       }
+      if (rawQuestions.length === 0 && baseExistingAttachments.length === 0 && uploadedFiles.length === 0) {
+        res.status(400).json({ error: 'Add at least one question or upload a test PDF/file.' });
+        return;
+      }
+
+      const uploadedThumbBase64 =
+        typeof req.body?.uploadedThumbnailBase64 === 'string' ? req.body.uploadedThumbnailBase64 : '';
+      if (uploadedThumbBase64.startsWith('data:image/')) {
+        const uploadedThumb = await uploadBatchFile(cloudPasscode, uploadedThumbBase64, `${existing.id}_thumb`);
+        thumbnailUrl = uploadedThumb.publicUrl;
+      }
+      if (thumbnailUrl && !isValidHttpOrLocalUrl(thumbnailUrl)) {
+        res.status(400).json({ error: 'Invalid thumbnail URL.' });
+        return;
+      }
+
+      const newAttachments: Array<{ id: string; name: string; url: string; mimeType: string; sizeLabel: string }> = [];
+      for (let i = 0; i < uploadedFiles.length; i += 1) {
+        const item = uploadedFiles[i];
+        if (item && typeof item === 'object') {
+          const saved = await persistTestAttachmentFile(
+            cloudPasscode,
+            existing.id,
+            item as { name?: unknown; dataUrl?: unknown; mimeType?: unknown; sizeLabel?: unknown },
+            baseExistingAttachments.length + i
+          );
+          newAttachments.push(saved);
+        }
+      }
+      const finalAttachments = [...baseExistingAttachments, ...newAttachments];
 
       const sanitizedQuestions = rawQuestions.map((q: Record<string, unknown>, idx: number) => ({
         id: typeof q.id === 'string' && q.id ? q.id : `q_${idx + 1}_${crypto.randomBytes(2).toString('hex')}`,
@@ -3087,8 +5201,12 @@ async function startServer() {
         explanation: String(q.explanation || '').trim(),
       }));
 
-      const totalMarks = sanitizedQuestions.reduce((acc: number, q: { marks: number }) => acc + q.marks, 0);
+      const totalMarks =
+        sanitizedQuestions.length > 0
+          ? sanitizedQuestions.reduce((acc: number, q: { marks: number }) => acc + q.marks, 0)
+          : Math.max(0, Math.min(1000, Number(req.body?.totalMarks ?? existing.total_marks ?? 0)));
       const questionsJson = JSON.stringify(sanitizedQuestions);
+      const attachmentsJson = JSON.stringify(finalAttachments);
 
       await upsertBatchEntity(cloudPasscode, 'test', {
         id: existing.id,
@@ -3104,11 +5222,39 @@ async function startServer() {
         created_at: existing.created_at,
       });
 
+      await upsertBatchEntity(cloudPasscode, 'notification', {
+        id: `meta_${existing.id}`,
+        user_id: '__entity_meta__',
+        type: 'entity_meta_sync',
+        title,
+        message: JSON.stringify({
+          kind: 'test',
+          entityType: 'test',
+          thumbnail_url: thumbnailUrl,
+          attachments: finalAttachments,
+        }),
+        target_screen: 'admin',
+        target_id: existing.id,
+        created_at: new Date().toISOString(),
+      }).catch(() => {});
+
       db.prepare(`
         UPDATE tests
-        SET course_id = ?, title = ?, subject = ?, description = ?, duration_minutes = ?, total_marks = ?, scheduled_date = ?, questions_json = ?
+        SET course_id = ?, title = ?, subject = ?, description = ?, thumbnail_url = ?, duration_minutes = ?, total_marks = ?, scheduled_date = ?, questions_json = ?, attachments_json = ?
         WHERE id = ?
-      `).run(courseId, title, subject, description, durationMinutes, totalMarks, scheduledDate, questionsJson, existing.id);
+      `).run(
+        courseId,
+        title,
+        subject,
+        description,
+        thumbnailUrl,
+        durationMinutes,
+        totalMarks,
+        scheduledDate,
+        questionsJson,
+        attachmentsJson,
+        existing.id
+      );
 
       invalidateBatchPullCache();
       res.json({ success: true, id: existing.id });
@@ -3122,11 +5268,13 @@ async function startServer() {
       const cloudPasscode = getServerCloudAdminPasscode();
       if (!cloudPasscode) {
         res.status(401).json({
-          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+          error: 'Admin cloud session expired. Please verify your Server Admin Passcode to continue.',
+          code: 'ADMIN_CLOUD_SESSION_EXPIRED',
         });
         return;
       }
       await deleteBatchEntity(cloudPasscode, 'test', req.params.id);
+      await deleteBatchEntity(cloudPasscode, 'notification', `meta_${req.params.id}`).catch(() => {});
       db.prepare('DELETE FROM tests WHERE id = ?').run(req.params.id);
       invalidateBatchPullCache();
       res.json({ success: true });
@@ -3154,7 +5302,8 @@ async function startServer() {
       const cloudPasscode = getServerCloudAdminPasscode();
       if (!cloudPasscode) {
         res.status(401).json({
-          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+          error: 'Admin cloud session expired. Please verify your Server Admin Passcode to continue.',
+          code: 'ADMIN_CLOUD_SESSION_EXPIRED',
         });
         return;
       }
@@ -3264,6 +5413,15 @@ async function startServer() {
         VALUES (?, NULL, ?, ?, ?, 'live_classes', ?, ?)
       `).run(ntfId, ntfType, ntfTitle, ntfMsg, id, nowIso);
 
+      sendPushToAllSubscribers({
+        title: ntfTitle,
+        body: ntfMsg,
+        image: thumbnailUrl,
+        tag: ntfId,
+        targetScreen: 'live_classes',
+        targetId: id,
+      }).catch(() => {});
+
       invalidateBatchPullCache();
       res.status(201).json({ success: true, id });
     } catch (err) {
@@ -3276,7 +5434,8 @@ async function startServer() {
       const cloudPasscode = getServerCloudAdminPasscode();
       if (!cloudPasscode) {
         res.status(401).json({
-          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+          error: 'Admin cloud session expired. Please verify your Server Admin Passcode to continue.',
+          code: 'ADMIN_CLOUD_SESSION_EXPIRED',
         });
         return;
       }
@@ -3331,11 +5490,21 @@ async function startServer() {
         req.body?.recordingUrl !== undefined ? normalizeLink(String(req.body.recordingUrl)) : existing.recording_url;
       const meetingUrl =
         req.body?.meetingUrl !== undefined ? normalizeLink(String(req.body.meetingUrl)) : existing.meeting_url;
+      let thumbnailUrl =
+        req.body?.thumbnailUrl !== undefined ? String(req.body.thumbnailUrl).trim() : existing.thumbnail_url;
 
       if (nextTitle.length < 3 || !nextSubject) {
         res.status(400).json({ error: 'Title and subject are required.' });
         return;
       }
+
+      const uploadedThumbBase64 =
+        typeof req.body?.uploadedThumbnailBase64 === 'string' ? req.body.uploadedThumbnailBase64 : '';
+      if (uploadedThumbBase64.startsWith('data:image/')) {
+        const uploadedThumb = await uploadBatchFile(cloudPasscode, uploadedThumbBase64, `${existing.id}_thumb`);
+        thumbnailUrl = uploadedThumb.publicUrl;
+      }
+
       if (!['auto', 'live', 'upcoming', 'completed'].includes(statusOverride)) {
         res.status(400).json({ error: 'Invalid status override.' });
         return;
@@ -3348,6 +5517,10 @@ async function startServer() {
         res.status(400).json({ error: 'Invalid recording URL.' });
         return;
       }
+      if (thumbnailUrl && !isValidHttpOrLocalUrl(thumbnailUrl)) {
+        res.status(400).json({ error: 'Invalid thumbnail URL.' });
+        return;
+      }
 
       await upsertBatchEntity(cloudPasscode, 'live_class', {
         id: existing.id,
@@ -3355,7 +5528,7 @@ async function startServer() {
         title: nextTitle,
         subject: nextSubject,
         teacher_name: nextTeacher,
-        thumbnail_url: existing.thumbnail_url,
+        thumbnail_url: thumbnailUrl,
         scheduled_start: nextStart,
         scheduled_end: nextEnd,
         status_override: statusOverride,
@@ -3367,13 +5540,14 @@ async function startServer() {
 
       db.prepare(`
         UPDATE live_classes
-        SET course_id = ?, title = ?, subject = ?, teacher_name = ?, scheduled_start = ?, scheduled_end = ?, status_override = ?, meeting_url = ?, recording_url = ?
+        SET course_id = ?, title = ?, subject = ?, teacher_name = ?, thumbnail_url = ?, scheduled_start = ?, scheduled_end = ?, status_override = ?, meeting_url = ?, recording_url = ?
         WHERE id = ?
       `).run(
         nextCourseId,
         nextTitle,
         nextSubject,
         nextTeacher,
+        thumbnailUrl,
         nextStart,
         nextEnd,
         statusOverride,
@@ -3401,6 +5575,14 @@ async function startServer() {
           INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
           VALUES (?, NULL, 'live_starting', ?, ?, 'live_classes', ?, ?)
         `).run(ntfId, ntfTitle, ntfMsg, existing.id, nowIso);
+        sendPushToAllSubscribers({
+          title: ntfTitle,
+          body: ntfMsg,
+          image: thumbnailUrl,
+          tag: ntfId,
+          targetScreen: 'live_classes',
+          targetId: existing.id,
+        }).catch(() => {});
       }
 
       invalidateBatchPullCache();
@@ -3415,7 +5597,8 @@ async function startServer() {
       const cloudPasscode = getServerCloudAdminPasscode();
       if (!cloudPasscode) {
         res.status(401).json({
-          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+          error: 'Admin cloud session expired. Please verify your Server Admin Passcode to continue.',
+          code: 'ADMIN_CLOUD_SESSION_EXPIRED',
         });
         return;
       }
@@ -3433,7 +5616,8 @@ async function startServer() {
       const cloudPasscode = getServerCloudAdminPasscode();
       if (!cloudPasscode) {
         res.status(401).json({
-          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+          error: 'Admin cloud session expired. Please verify your Server Admin Passcode to continue.',
+          code: 'ADMIN_CLOUD_SESSION_EXPIRED',
         });
         return;
       }
@@ -3442,6 +5626,7 @@ async function startServer() {
       const title = String(req.body?.title || '').trim().slice(0, 140);
       const message = String(req.body?.message || '').trim().slice(0, 600);
       const targetScreen = String(req.body?.targetScreen || 'home');
+      let thumbnailUrl = String(req.body?.thumbnailUrl || '').trim();
 
       if (title.length < 3 || message.length < 3) {
         res.status(400).json({ error: 'Notification title and message are required.' });
@@ -3449,6 +5634,17 @@ async function startServer() {
       }
 
       const id = generateId('ntf');
+      const uploadedThumbBase64 =
+        typeof req.body?.uploadedThumbnailBase64 === 'string' ? req.body.uploadedThumbnailBase64 : '';
+      if (uploadedThumbBase64.startsWith('data:image/')) {
+        const uploadedThumb = await uploadBatchFile(cloudPasscode, uploadedThumbBase64, `${id}_thumb`);
+        thumbnailUrl = uploadedThumb.publicUrl;
+      }
+      if (thumbnailUrl && !isValidHttpOrLocalUrl(thumbnailUrl)) {
+        res.status(400).json({ error: 'Invalid thumbnail URL.' });
+        return;
+      }
+
       const nowIso = new Date().toISOString();
 
       await upsertBatchEntity(cloudPasscode, 'notification', {
@@ -3462,10 +5658,30 @@ async function startServer() {
         created_at: nowIso,
       });
 
+      await upsertBatchEntity(cloudPasscode, 'notification', {
+        id: `meta_${id}`,
+        user_id: '__entity_meta__',
+        type: 'entity_meta_sync',
+        title,
+        message: JSON.stringify({ kind: 'notification', thumbnail_url: thumbnailUrl }),
+        target_screen: 'admin',
+        target_id: id,
+        created_at: nowIso,
+      }).catch(() => {});
+
       db.prepare(`
-        INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
-        VALUES (?, NULL, ?, ?, ?, ?, '', ?)
-      `).run(id, type, title, message, targetScreen, nowIso);
+        INSERT INTO notifications (id, user_id, type, title, message, thumbnail_url, target_screen, target_id, created_at)
+        VALUES (?, NULL, ?, ?, ?, ?, ?, '', ?)
+      `).run(id, type, title, message, thumbnailUrl, targetScreen, nowIso);
+
+      sendPushToAllSubscribers({
+        title,
+        body: message,
+        image: thumbnailUrl,
+        tag: id,
+        targetScreen,
+        targetId: '',
+      }).catch(() => {});
 
       invalidateBatchPullCache();
       res.status(201).json({ success: true, id });
@@ -3479,16 +5695,301 @@ async function startServer() {
       const cloudPasscode = getServerCloudAdminPasscode();
       if (!cloudPasscode) {
         res.status(401).json({
-          error: 'Admin cloud session expired. Please sign out and sign in again to Admin Portal with your passcode.',
+          error: 'Admin cloud session expired. Please verify your Server Admin Passcode to continue.',
+          code: 'ADMIN_CLOUD_SESSION_EXPIRED',
         });
         return;
       }
       await deleteBatchEntity(cloudPasscode, 'notification', req.params.id);
+      await deleteBatchEntity(cloudPasscode, 'notification', `meta_${req.params.id}`).catch(() => {});
       db.prepare('DELETE FROM notifications WHERE id = ?').run(req.params.id);
       invalidateBatchPullCache();
       res.json({ success: true });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to delete notification.' });
+    }
+  });
+
+  // ==================== APP UPDATE MANAGER (SUPABASE + APK) ====================
+  const resolveSupabaseAdminKey = (): string =>
+    (process.env.SUPABASE_SERVICE_ROLE_KEY || getSupabasePublicAnonKey() || '').trim();
+
+  const readSqliteAppUpdate = () => {
+    const row = db.prepare('SELECT * FROM app_updates ORDER BY updated_at DESC LIMIT 1').get() as
+      | {
+          id: string;
+          version: string;
+          release_notes: string;
+          apk_url: string;
+          enable_popup: number;
+          force_update: number;
+          updated_at: string;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      id: row.id,
+      version: row.version,
+      release_notes: row.release_notes || '',
+      apk_url: row.apk_url || '',
+      enable_popup: Boolean(row.enable_popup),
+      force_update: Boolean(row.force_update),
+      updated_at: row.updated_at,
+    };
+  };
+
+  const fetchSupabaseAppUpdatesRest = async () => {
+    const key = resolveSupabaseAdminKey();
+    if (!key) return null;
+    try {
+      const response = await fetch(
+        `${SUPABASE_PROJECT_URL}/rest/v1/app_updates?select=*&order=updated_at.desc&limit=1`,
+        {
+          headers: {
+            apikey: key,
+            Authorization: `Bearer ${key}`,
+          },
+        }
+      );
+      if (!response.ok) return null;
+      const rows = (await response.json()) as Array<Record<string, unknown>>;
+      const first = rows?.[0];
+      if (!first) return null;
+      return {
+        id: String(first.id || 'latest'),
+        version: String(first.version || ''),
+        release_notes: String(first.release_notes || ''),
+        apk_url: isValidHttpOrLocalUrl(String(first.apk_url || '')) ? String(first.apk_url || '') : '',
+        enable_popup: Boolean(first.enable_popup),
+        force_update: Boolean(first.force_update),
+        updated_at: String(first.updated_at || new Date().toISOString()),
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  app.get('/api/app-update', requireAuth, async (req, res) => {
+    try {
+      const direct = await fetchSupabaseAppUpdatesRest();
+      if (direct) {
+        res.json({ update: direct, currentVersion: CURRENT_APP_VERSION });
+        return;
+      }
+      await syncBatchContentToSqlite(req.query.refresh === '1').catch(() => {});
+      const local = readSqliteAppUpdate();
+      res.json({ update: local, currentVersion: CURRENT_APP_VERSION });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to check updates.' });
+    }
+  });
+
+  app.get('/api/admin/app-update', requireAdmin, async (_req, res) => {
+    try {
+      const direct = await fetchSupabaseAppUpdatesRest();
+      if (direct) {
+        res.json({ update: direct, currentVersion: CURRENT_APP_VERSION });
+        return;
+      }
+      await syncBatchContentToSqlite(true).catch(() => {});
+      res.json({ update: readSqliteAppUpdate(), currentVersion: CURRENT_APP_VERSION });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load app update config.' });
+    }
+  });
+
+  app.post(
+    '/api/admin/app-update/upload-apk',
+    requireAdmin,
+    express.raw({
+      type: ['application/vnd.android.package-archive', 'application/octet-stream'],
+      limit: '120mb',
+    }),
+    async (req, res) => {
+      try {
+        const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        if (buf.length === 0) {
+          res.status(400).json({ error: 'Uploaded APK file is empty.' });
+          return;
+        }
+        const rawHeaderName = String(req.headers['x-apk-filename'] || 'Prime-Study.apk').trim();
+        const baseClean =
+          rawHeaderName
+            .replace(/[^a-zA-Z0-9._-]/g, '_')
+            .replace(/\.apk$/i, '')
+            .slice(0, 60) || 'Prime-Study';
+        const safeFileName = `${baseClean}_${Date.now()}.apk`;
+
+        // 1. Try direct Supabase Storage upload with service role key (supports large APKs)
+        const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+        if (serviceKey) {
+          for (const bucket of ['app-updates', 'batch-files']) {
+            try {
+              const upRes = await fetch(
+                `${SUPABASE_PROJECT_URL}/storage/v1/object/${bucket}/apks/${safeFileName}`,
+                {
+                  method: 'POST',
+                  headers: {
+                    apikey: serviceKey,
+                    Authorization: `Bearer ${serviceKey}`,
+                    'Content-Type': 'application/vnd.android.package-archive',
+                    'x-upsert': 'true',
+                  },
+                  body: new Uint8Array(buf),
+                }
+              );
+              if (upRes.ok) {
+                const publicUrl = `${SUPABASE_PROJECT_URL}/storage/v1/object/public/${bucket}/apks/${safeFileName}`;
+                res.json({ success: true, publicUrl, storageLabel: `Supabase Storage (${bucket})` });
+                return;
+              }
+            } catch {
+              // try next bucket
+            }
+          }
+        }
+
+        // 2. Try Supabase Edge Function storage upload for <= 4.5 MB APKs
+        const cloudPasscode = getServerCloudAdminPasscode();
+        if (cloudPasscode && buf.length <= 4.5 * 1024 * 1024) {
+          try {
+            const dataUrl = `data:application/vnd.android.package-archive;base64,${buf.toString('base64')}`;
+            const uploaded = await uploadBatchFile(cloudPasscode, dataUrl, baseClean, `${baseClean}.apk`);
+            res.json({
+              success: true,
+              publicUrl: uploaded.publicUrl,
+              storageLabel: 'Supabase Storage (Cloud)',
+            });
+            return;
+          } catch {
+            // fall through to local hosted APK route
+          }
+        }
+
+        // 3. Save safely in UPLOADS_DIR for direct download via /api/files/upload/:filename?download=1
+        const destPath = resolveSafeUploadPath(UPLOADS_DIR, safeFileName);
+        if (!destPath) {
+          res.status(400).json({ error: 'Invalid APK filename.' });
+          return;
+        }
+        fs.writeFileSync(destPath, buf);
+        const host = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host || '';
+        const proto = (req.headers['x-forwarded-proto'] as string | undefined) || 'https';
+        const publicUrl = host
+          ? `${proto}://${host}/api/files/upload/${safeFileName}?download=1`
+          : `/api/files/upload/${safeFileName}?download=1`;
+        res.json({
+          success: true,
+          publicUrl,
+          storageLabel: 'App Server Download Storage',
+        });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to upload APK.' });
+      }
+    }
+  );
+
+  app.post('/api/admin/app-update', requireAdmin, async (req, res) => {
+    try {
+      const version = String(req.body?.version || '').trim().replace(/^v/i, '').slice(0, 32);
+      const releaseNotes = String(req.body?.releaseNotes ?? req.body?.release_notes ?? '').trim().slice(0, 4000);
+      const apkUrl = String(req.body?.apkUrl ?? req.body?.apk_url ?? '').trim().slice(0, 1000);
+      const enablePopup = Boolean(req.body?.enablePopup ?? req.body?.enable_popup);
+      const forceUpdate = Boolean(req.body?.forceUpdate ?? req.body?.force_update);
+
+      if (!version || !/^\d+(\.\d+){0,3}$/.test(version)) {
+        res.status(400).json({ error: 'Enter a valid semantic version number (for example: 1.1.0).' });
+        return;
+      }
+      if (apkUrl && !isValidHttpOrLocalUrl(apkUrl)) {
+        res.status(400).json({ error: 'APK download link must be a valid http(s) URL.' });
+        return;
+      }
+      if (enablePopup && !apkUrl) {
+        res.status(400).json({ error: 'Upload an .apk file or paste a direct .apk link before enabling the popup.' });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      db.prepare(`
+        INSERT OR REPLACE INTO app_updates (id, version, release_notes, apk_url, enable_popup, force_update, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run('latest', version, releaseNotes, apkUrl, enablePopup ? 1 : 0, forceUpdate ? 1 : 0, nowIso);
+
+      let savedToSupabaseTable = false;
+      const supaKey = resolveSupabaseAdminKey();
+      if (supaKey) {
+        try {
+          const tableRes = await fetch(`${SUPABASE_PROJECT_URL}/rest/v1/app_updates?on_conflict=id`, {
+            method: 'POST',
+            headers: {
+              apikey: supaKey,
+              Authorization: `Bearer ${supaKey}`,
+              'Content-Type': 'application/json',
+              Prefer: 'resolution=merge-duplicates,return=representation',
+            },
+            body: JSON.stringify({
+              id: 'latest',
+              version,
+              release_notes: releaseNotes,
+              apk_url: apkUrl,
+              enable_popup: enablePopup,
+              force_update: forceUpdate,
+              updated_at: nowIso,
+            }),
+          });
+          savedToSupabaseTable = tableRes.ok;
+        } catch {
+          savedToSupabaseTable = false;
+        }
+      }
+
+      const cloudPasscode = getServerCloudAdminPasscode();
+      let savedToCloudSync = false;
+      if (cloudPasscode) {
+        try {
+          await upsertBatchEntity(cloudPasscode, 'notification', {
+            id: 'meta_app_update_latest',
+            user_id: '__entity_meta__',
+            type: 'entity_meta_sync',
+            title: `App Update v${version}`,
+            message: JSON.stringify({
+              kind: 'app_update',
+              id: 'latest',
+              version,
+              release_notes: releaseNotes,
+              apk_url: apkUrl,
+              enable_popup: enablePopup,
+              force_update: forceUpdate,
+              updated_at: nowIso,
+            }),
+            target_screen: 'admin',
+            target_id: 'app_update_latest',
+            created_at: nowIso,
+          });
+          savedToCloudSync = true;
+          invalidateBatchPullCache();
+        } catch {
+          savedToCloudSync = false;
+        }
+      }
+
+      res.json({
+        success: true,
+        savedToSupabaseTable,
+        savedToCloudSync,
+        update: {
+          id: 'latest',
+          version,
+          release_notes: releaseNotes,
+          apk_url: apkUrl,
+          enable_popup: enablePopup,
+          force_update: forceUpdate,
+          updated_at: nowIso,
+        },
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to save app update config.' });
     }
   });
 
@@ -3736,16 +6237,41 @@ The compiled APK will be output at:
   // ==================== VITE / STATIC SERVING ====================
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
-    // Allow direct /sw.js and /workbox-*.js checks in dev mode alongside Vite's /dev-sw.js?dev-sw
-    app.get(/^\/(sw\.js|workbox-[^/]+\.js)$/, (req, res, next) => {
-      const candidate = path.resolve(process.cwd(), 'dev-dist', req.path.replace(/^\//, ''));
-      if (fs.existsSync(candidate)) {
-        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-        res.setHeader('Service-Worker-Allowed', '/');
-        res.setHeader('Cache-Control', 'no-cache');
-        return res.sendFile(candidate);
-      }
-      next();
+    // Clean up any stale vite-plugin-pwa dev-dist artifacts so raw index.html is never precached in dev
+    const devDistDir = path.resolve(process.cwd(), 'dev-dist');
+    if (fs.existsSync(devDistDir)) {
+      fs.rmSync(devDistDir, { recursive: true, force: true });
+    }
+    // Serve a safe push-only cleanup SW on /dev-sw.js and /sw.js in dev mode so any browser
+    // with an older Workbox dev SW upgrades immediately and clears stale index.html caches.
+    app.get(/^\/(dev-sw\.js|sw\.js)$/, (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Service-Worker-Allowed', '/');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.send(`
+importScripts('/sw-push.js');
+self.addEventListener('install', () => {
+  self.skipWaiting();
+});
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    const staleKeys = keys.filter(
+      (k) => k.includes('workbox') || k.includes('precache') || k.includes('vite-pwa')
+    );
+    await Promise.all(staleKeys.map((k) => caches.delete(k)));
+    await self.clients.claim();
+    if (staleKeys.length > 0) {
+      const winClients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      await Promise.all(
+        winClients.map((c) =>
+          typeof c.navigate === 'function' ? c.navigate(c.url).catch(() => {}) : Promise.resolve()
+        )
+      );
+    }
+  })());
+});
+`.trim());
     });
     const vite = await createViteServer({
       server: {

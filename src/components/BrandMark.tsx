@@ -11,12 +11,12 @@ export const BrandMark: React.FC<{ size?: 'sm' | 'md' | 'lg' | 'splash'; classNa
   const [imgError, setImgError] = useState(false);
   const dim =
     size === 'sm'
-      ? 'w-10 h-10 rounded-xl'
+      ? 'w-10 h-10 p-0.5 rounded-xl'
       : size === 'lg'
-        ? 'w-20 h-20 rounded-2xl'
+        ? 'w-20 h-20 p-1 rounded-2xl'
         : size === 'splash'
-          ? 'w-40 h-40 sm:w-44 sm:h-44 max-w-[176px] max-h-[176px] p-2.5 rounded-3xl shadow-2xl'
-          : 'w-12 h-12 rounded-xl';
+          ? 'w-48 h-48 sm:w-56 sm:h-56 p-3 rounded-[28px] shadow-2xl'
+          : 'w-12 h-12 p-0.5 rounded-xl';
 
   if (imgError) {
     return (
@@ -33,14 +33,14 @@ export const BrandMark: React.FC<{ size?: 'sm' | 'md' | 'lg' | 'splash'; classNa
 
   return (
     <div
-      className={`${dim} bg-[#12151B] border border-amber-400/40 overflow-hidden flex items-center justify-center shrink-0 ${className}`}
+      className={`${dim} bg-[#12151B] border border-amber-400/40 flex items-center justify-center shrink-0 ${className}`}
     >
       <img
         src={PRIME_STUDY_LOGO_PATH}
         alt="Prime Study Logo"
         referrerPolicy="no-referrer"
         onError={() => setImgError(true)}
-        className="w-full h-full object-contain"
+        className="w-full h-full object-contain rounded-2xl"
       />
     </div>
   );

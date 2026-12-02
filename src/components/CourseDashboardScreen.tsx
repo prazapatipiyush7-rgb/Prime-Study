@@ -18,13 +18,15 @@ import {
 } from 'lucide-react';
 import { Course, MaterialCategory } from '../types';
 import { DEFAULT_COURSE_BANNER } from './BrandMark';
+import { PullToRefresh } from './PullToRefresh';
 
 interface CourseDashboardScreenProps {
   course: Course | null;
   unreadCount: number;
   isAdmin?: boolean;
   isBatchUnlocked?: boolean;
-  onRequestUnlock?: () => void;
+  onRequestUnlock?: (course?: Course | null) => void;
+  onRefresh?: () => Promise<void> | void;
   onBack: () => void;
   onOpenNotifications: () => void;
   onSelectCategory: (category: MaterialCategory, title: string) => void;
@@ -38,6 +40,7 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
   isAdmin = false,
   isBatchUnlocked = false,
   onRequestUnlock,
+  onRefresh,
   onBack,
   onOpenNotifications,
   onSelectCategory,
@@ -45,11 +48,12 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
   onAddContent,
 }) => {
   const [bannerError, setBannerError] = useState(false);
-  const hasAccess = isAdmin || isBatchUnlocked;
+  const isFreeCourse = Boolean(course && !course.has_access_key);
+  const hasAccess = isAdmin || isFreeCourse || (course && course.is_locked !== undefined ? !course.is_locked : isBatchUnlocked);
 
   const guardAction = (fn: () => void) => {
     if (!hasAccess) {
-      onRequestUnlock?.();
+      onRequestUnlock?.(course);
       return;
     }
     fn();
@@ -69,12 +73,6 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
       onClick: () => guardAction(() => onSelectCategory('lectures', 'Lectures')),
     },
     {
-      title: 'Notes',
-      subtitle: 'Class study PDFs',
-      icon: FileText,
-      onClick: () => guardAction(() => onSelectCategory('notes', 'Notes')),
-    },
-    {
       title: 'DPPs',
       subtitle: 'Daily Practice Problems',
       icon: FileCheck2,
@@ -91,12 +89,6 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
       subtitle: 'Timed evaluation tests',
       icon: ClipboardList,
       onClick: () => guardAction(onSelectTests),
-    },
-    {
-      title: 'Assignments',
-      subtitle: 'Subjective practice sheets',
-      icon: ClipboardCheck,
-      onClick: () => guardAction(() => onSelectCategory('assignments', 'Assignments')),
     },
     {
       title: 'Important Questions',
@@ -128,7 +120,7 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
   const hasBannerImage = Boolean(bannerSrc && !bannerError);
 
   return (
-    <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-slate-50 pb-24">
+    <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-slate-50 dark:bg-slate-950 pb-24 animate-fadeIn">
       {/* Top Bar */}
       <header className="sticky top-0 z-30 bg-[#0A192F] text-white border-b border-white/10">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
@@ -150,7 +142,7 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
             {!hasAccess && (
               <button
                 type="button"
-                onClick={() => onRequestUnlock?.()}
+                onClick={() => onRequestUnlock?.(course)}
                 className="min-h-[36px] px-3 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold flex items-center gap-1.5"
               >
                 <KeyRound className="w-3.5 h-3.5 shrink-0" />
@@ -184,9 +176,10 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
         </div>
       </header>
 
+      <PullToRefresh onRefresh={onRefresh || (() => {})} mode="window">
       <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5 space-y-6">
         {/* Course Header */}
-        <section className="relative rounded-2xl overflow-hidden bg-[#0A192F] text-white border border-slate-200">
+        <section className="relative rounded-2xl overflow-hidden bg-[#0A192F] text-white border border-slate-200 dark:border-slate-800 animate-slideUp">
           {hasBannerImage ? (
             <img
               src={bannerSrc}
@@ -206,10 +199,15 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
                     Class {course.class_name}
                     {course.academic_session ? ` · Academic Session ${course.academic_session}` : ''}
                   </div>
+                  {isFreeCourse && (
+                    <span className="px-2.5 py-0.5 rounded-lg bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 text-[11px] font-extrabold">
+                      Free Course
+                    </span>
+                  )}
                   {!hasAccess && (
                     <button
                       type="button"
-                      onClick={() => onRequestUnlock?.()}
+                      onClick={() => onRequestUnlock?.(course)}
                       className="px-2.5 py-0.5 rounded-lg bg-amber-400 text-[#0A192F] text-[11px] font-extrabold"
                     >
                       Purchase
@@ -244,12 +242,12 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
         {/* Responsive Grid of 10 Exact Cards */}
         <section className="space-y-3">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="font-display text-base font-bold text-[#0A192F]">Course Modules</h3>
+            <h3 className="font-display text-base font-bold text-[#0A192F] dark:text-white">Course Modules</h3>
             {!hasAccess && (
               <button
                 type="button"
-                onClick={() => onRequestUnlock?.()}
-                className="text-xs font-bold text-amber-700 hover:text-amber-800 inline-flex items-center gap-1"
+                onClick={() => onRequestUnlock?.(course)}
+                className="text-xs font-bold text-amber-700 dark:text-amber-400 hover:text-amber-800 dark:hover:text-amber-300 inline-flex items-center gap-1"
               >
                 <Lock className="w-3.5 h-3.5" />
                 <span>Purchase to Unlock All Modules</span>
@@ -257,26 +255,26 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
             )}
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 sm:gap-4">
-            {cards.map((card, idx) => {
+            {cards.map((card) => {
               const Icon = card.icon;
               return (
                 <button
                   key={card.title}
                   type="button"
                   onClick={card.onClick}
-                  className="min-w-0 w-full text-left bg-white rounded-2xl border border-slate-200 p-3.5 sm:p-5 hover:border-[#0A192F] hover:shadow-sm transition flex flex-col justify-between gap-3 sm:gap-4 min-h-[126px] sm:min-h-[132px] group"
+                  className="min-w-0 w-full text-left bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3.5 sm:p-5 hover:border-[#0A192F] dark:hover:border-amber-400/50 hover:shadow-sm transition flex flex-col justify-between gap-3 sm:gap-4 min-h-[126px] sm:min-h-[132px] group animate-cardEnter"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-[#0A192F] text-amber-400 flex items-center justify-center group-hover:bg-[#112240] transition shrink-0">
                       <Icon className="w-5 h-5" />
                     </div>
-                    {!hasAccess && <Lock className="w-4 h-4 text-amber-600 shrink-0" />}
+                    {!hasAccess && <Lock className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />}
                   </div>
                   <div className="min-w-0">
-                    <div className="font-display text-sm sm:text-base font-bold text-[#0A192F] break-words leading-snug">
+                    <div className="font-display text-sm sm:text-base font-bold text-[#0A192F] dark:text-white break-words leading-snug">
                       {card.title}
                     </div>
-                    <div className="text-[11px] text-slate-500 mt-0.5 break-words">{card.subtitle}</div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 break-words">{card.subtitle}</div>
                   </div>
                 </button>
               );
@@ -284,6 +282,7 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
           </div>
         </section>
       </main>
+      </PullToRefresh>
     </div>
   );
 };

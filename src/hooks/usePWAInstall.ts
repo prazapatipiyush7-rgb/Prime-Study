@@ -1,4 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import { getAuthToken } from '../lib/api';
+import { isNativeStandalone } from '../lib/localBackend';
+import { SUPABASE_BATCH_API_URL } from '../lib/supabaseBatch';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -57,45 +60,239 @@ export function usePWAInstall() {
   };
 }
 
+async function probeNetworkReachability(): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 4500);
+  try {
+    if (isNativeStandalone()) {
+      const res = await fetch(SUPABASE_BATCH_API_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'pull' }),
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      return res.ok || res.status > 0;
+    }
+    const res = await fetch(`/api/health?_t=${Date.now()}`, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    return res.ok || res.status < 500;
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      return typeof navigator !== 'undefined' ? navigator.onLine : true;
+    }
+    return false;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export function useOnlineStatus() {
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
+  const [isChecking, setIsChecking] = useState(false);
+
+  const retryConnection = useCallback(async (): Promise<boolean> => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setIsOnline(false);
+      return false;
+    }
+    setIsChecking(true);
+    try {
+      const reachable = await probeNetworkReachability();
+      setIsOnline(reachable);
+      return reachable;
+    } finally {
+      setIsChecking(false);
+    }
+  }, []);
 
   useEffect(() => {
-    const onOnline = () => setIsOnline(true);
+    const onOnline = () => {
+      void retryConnection();
+    };
     const onOffline = () => setIsOnline(false);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void retryConnection();
+      }
+    };
+
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
+    window.addEventListener('focus', onOnline);
+    document.addEventListener('visibilitychange', onVisibility);
+
+    void retryConnection();
+    const interval = window.setInterval(() => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setIsOnline(false);
+        return;
+      }
+      void probeNetworkReachability().then((reachable) => {
+        setIsOnline(reachable);
+      });
+    }, 15000);
+
     return () => {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
+      window.removeEventListener('focus', onOnline);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.clearInterval(interval);
     };
-  }, []);
+  }, [retryConnection]);
 
-  return isOnline;
+  return { isOnline, isChecking, retryConnection };
+}
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const outputArray = new Uint8Array(new ArrayBuffer(rawData.length));
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+export async function subscribeToWebPush(): Promise<boolean> {
+  if (
+    typeof window === 'undefined' ||
+    isNativeStandalone() ||
+    !('serviceWorker' in navigator) ||
+    !('PushManager' in window) ||
+    typeof Notification === 'undefined' ||
+    Notification.permission !== 'granted'
+  ) {
+    return false;
+  }
+
+  try {
+    const token = getAuthToken();
+    const headers: Record<string, string> = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+
+    const keyRes = await fetch('/api/push/vapid-public-key', {
+      credentials: 'include',
+      headers,
+    });
+    if (!keyRes.ok) return false;
+    const { publicKey } = (await keyRes.json()) as { publicKey?: string };
+    if (!publicKey) return false;
+
+    const reg = await navigator.serviceWorker.ready;
+    if (!reg.pushManager) return false;
+
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(publicKey),
+      });
+    }
+
+    const subJson = sub.toJSON();
+    if (!subJson.endpoint || !subJson.keys?.p256dh || !subJson.keys?.auth) {
+      return false;
+    }
+
+    const saveHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'PRIME-STUDY-APP',
+    };
+    if (token) saveHeaders.Authorization = `Bearer ${token}`;
+
+    const saveRes = await fetch('/api/push/subscribe', {
+      method: 'POST',
+      credentials: 'include',
+      headers: saveHeaders,
+      body: JSON.stringify({
+        endpoint: subJson.endpoint,
+        keys: subJson.keys,
+      }),
+    });
+    return saveRes.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function unsubscribeFromWebPush(): Promise<void> {
+  if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager?.getSubscription();
+    if (!sub) return;
+    const endpoint = sub.endpoint;
+    const token = getAuthToken();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'PRIME-STUDY-APP',
+    };
+    if (token) headers.Authorization = `Bearer ${token}`;
+
+    await fetch('/api/push/unsubscribe', {
+      method: 'DELETE',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({ endpoint }),
+    }).catch(() => {});
+  } catch {
+    // ignore errors
+  }
 }
 
 export async function requestNotificationPermission(): Promise<NotificationPermission | 'unsupported'> {
   if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
-  if (Notification.permission === 'granted') return 'granted';
+  if (Notification.permission === 'granted') {
+    void subscribeToWebPush();
+    return 'granted';
+  }
   try {
-    return await Notification.requestPermission();
+    const perm = await Notification.requestPermission();
+    if (perm === 'granted') {
+      void subscribeToWebPush();
+    }
+    return perm;
   } catch {
     return 'denied';
   }
 }
 
-export function sendBrowserNotification(title: string, body: string): void {
+export function sendBrowserNotification(title: string, body: string, thumbnailUrl?: string): void {
   if (typeof window === 'undefined' || !('Notification' in window)) return;
   if (Notification.permission === 'granted') {
+    const options: NotificationOptions & { image?: string } = {
+      body,
+      icon: '/pwa-192x192.png',
+      badge: '/pwa-192x192.png',
+      tag: `prime-study-local-${Date.now()}`,
+      ...(thumbnailUrl ? { image: thumbnailUrl } : {}),
+    };
+    if (navigator.serviceWorker?.controller) {
+      navigator.serviceWorker.ready
+        .then((reg) => reg.showNotification(title, options))
+        .catch(() => {
+          try {
+            new Notification(title, options);
+          } catch {
+            // ignore
+          }
+        });
+      return;
+    }
     try {
-      new Notification(title, {
-        body,
-        icon: '/pwa-192x192.png',
-      });
+      new Notification(title, options);
     } catch {
-      // Fallback via service worker registration if direct Notification constructor is restricted
       navigator.serviceWorker?.ready
-        .then((reg) => reg.showNotification(title, { body, icon: '/pwa-192x192.png' }))
+        .then((reg) => reg.showNotification(title, options))
         .catch(() => {});
     }
   }

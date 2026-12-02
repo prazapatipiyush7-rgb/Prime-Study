@@ -8,7 +8,24 @@ const SESSION_SECRET_KEY = (() => {
   if (envSecret && envSecret.length >= 16) {
     return envSecret;
   }
-  return crypto.randomBytes(32).toString('hex');
+  try {
+    const dataDir = path.resolve(process.cwd(), 'data');
+    if (!fs.existsSync(dataDir)) {
+      fs.mkdirSync(dataDir, { recursive: true });
+    }
+    const secretFile = path.resolve(dataDir, '.session_secret');
+    if (fs.existsSync(secretFile)) {
+      const saved = fs.readFileSync(secretFile, 'utf8').trim();
+      if (saved.length >= 32) {
+        return saved;
+      }
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(secretFile, generated, { mode: 0o600 });
+    return generated;
+  } catch {
+    return crypto.randomBytes(32).toString('hex');
+  }
 })();
 
 export const COOKIE_NAME = 'prime_study_session';
@@ -46,7 +63,7 @@ export function hashOtp(mobile: string, code: string): string {
 
 export function signSessionToken(
   payload: Omit<SessionPayload, 'exp'>,
-  ttlMs = 1000 * 60 * 60 * 24 * 30
+  ttlMs = 1000 * 60 * 60 * 24 * 365
 ): string {
   const fullPayload: SessionPayload = {
     ...payload,
@@ -110,7 +127,7 @@ export function parseCookies(cookieHeader: string | undefined): Record<string, s
 }
 
 export function setSessionCookie(res: Response, token: string): void {
-  const maxAgeSec = 60 * 60 * 24 * 30;
+  const maxAgeSec = 60 * 60 * 24 * 365;
   res.setHeader(
     'Set-Cookie',
     `${COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`

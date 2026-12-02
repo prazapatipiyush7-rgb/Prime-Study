@@ -1,8 +1,15 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, Download, ExternalLink, FileText, X } from 'lucide-react';
+import { CheckCircle2, Download, ExternalLink, FileText, Loader2, X } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { generateLocalPdfBlob, isNativeStandalone } from '../lib/localBackend';
-import { cacheMaterialOffline, getOfflineCachedBlobUrl } from '../lib/offlineStorage';
+import {
+  downloadFileWithProgress,
+  DownloadProgress,
+  formatBytesLabel,
+  getOfflineCachedBlobUrl,
+  hasOfflineCachedFile,
+  saveOfflineDownloadRecord,
+} from '../lib/offlineStorage';
 import { StudyMaterial } from '../types';
 
 interface PdfViewerModalProps {
@@ -20,12 +27,16 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({ material, onClos
   const isLocalNativePdf = isNativeStandalone() && pdfUrl.startsWith('/api/files/pdf/');
   const [viewerUrl, setViewerUrl] = useState<string>(isLocalNativePdf ? '' : pdfUrl);
   const [downloading, setDownloading] = useState(false);
+  const [progress, setProgress] = useState<DownloadProgress | null>(null);
   const [downloaded, setDownloaded] = useState(material.is_downloaded === 1);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   useEffect(() => {
     let revokeUrl: string | null = null;
     let active = true;
+    hasOfflineCachedFile(pdfUrl).then((cached) => {
+      if (active && cached) setDownloaded(true);
+    });
     getOfflineCachedBlobUrl(pdfUrl).then((cachedUrl) => {
       if (!active) {
         if (cachedUrl) URL.revokeObjectURL(cachedUrl);
@@ -49,41 +60,56 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({ material, onClos
   const handleSaveOfflineAndDownload = async () => {
     setDownloading(true);
     setStatusMsg(null);
+    setProgress({ receivedBytes: 0, totalBytes: 0, percent: 0 });
+    const fileName = `${material.title.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48) || 'document'}.pdf`;
+
     try {
-      await cacheMaterialOffline(pdfUrl);
+      const res = await downloadFileWithProgress(pdfUrl, {
+        fallbackMimeType: 'application/pdf',
+        triggerDeviceSave: true,
+        fileName,
+        onProgress: (p) => setProgress(p),
+      });
+
+      await saveOfflineDownloadRecord({
+        ...material,
+        file_url: pdfUrl,
+        file_size_label: res.sizeLabel || material.file_size_label,
+        is_downloaded: 1,
+        downloaded_at: new Date().toISOString(),
+        mime_type: res.mimeType,
+      });
+
       await apiRequest('/api/downloads', {
         method: 'POST',
-        body: JSON.stringify({ materialId: material.id }),
-      });
+        body: JSON.stringify({
+          materialId: material.id.startsWith('note_') ? undefined : material.id,
+          courseId: material.course_id || 'general',
+          category: material.category,
+          subject: material.subject,
+          title: material.title,
+          description: material.description,
+          fileUrl: pdfUrl,
+          fileSizeLabel: res.sizeLabel || material.file_size_label,
+          mimeType: res.mimeType,
+          itemType: material.item_type || material.category,
+          folderId: material.download_folder_id || material.folder_id || '',
+        }),
+      }).catch(() => {});
+
+      const cachedViewer = await getOfflineCachedBlobUrl(pdfUrl);
+      if (cachedViewer) setViewerUrl(cachedViewer);
+
       setDownloaded(true);
       onDownloaded();
-
-      const fileName = `${material.title.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48)}.pdf`;
-      if (isLocalNativePdf) {
-        const blob = generateLocalPdfBlob(material.id);
-        const blobUrl = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = blobUrl;
-        a.download = fileName;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        window.setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
-      } else {
-        const downloadHref = pdfUrl.includes('/api/files/pdf/') ? `${pdfUrl}?download=1` : pdfUrl;
-        const a = document.createElement('a');
-        a.href = downloadHref;
-        a.download = fileName;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-      }
-
-      setStatusMsg('Saved to My Downloads for offline access and downloaded to your device.');
+      setStatusMsg(
+        `Saved to My Downloads (${res.sizeLabel || formatBytesLabel(res.sizeBytes)}) for offline access and downloaded to your device.`
+      );
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : 'Download failed.');
     } finally {
       setDownloading(false);
+      setProgress(null);
     }
   };
 
@@ -91,7 +117,7 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({ material, onClos
 
   return (
     <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-0 sm:p-4 overflow-x-hidden">
-      <div className="w-full max-w-4xl bg-white sm:rounded-2xl overflow-hidden shadow-2xl border border-slate-200 flex flex-col h-screen sm:h-[90vh]">
+      <div className="w-full max-w-4xl bg-white dark:bg-slate-900 sm:rounded-2xl overflow-hidden shadow-2xl border border-slate-200 dark:border-slate-800 flex flex-col h-screen sm:h-[90vh]">
         {/* Header */}
         <div className="bg-[#0A192F] text-white px-3 sm:px-4 py-3 flex items-center justify-between gap-2 sm:gap-3">
           <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
@@ -112,10 +138,24 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({ material, onClos
               type="button"
               onClick={handleSaveOfflineAndDownload}
               disabled={downloading}
-              className="min-h-[40px] px-2.5 sm:px-3.5 py-2 rounded-xl bg-amber-400 text-[#0A192F] font-semibold text-xs flex items-center gap-1.5 hover:bg-amber-300 transition"
+              className="min-h-[40px] px-2.5 sm:px-3.5 py-2 rounded-xl bg-amber-400 text-[#0A192F] font-semibold text-xs flex items-center gap-1.5 hover:bg-amber-300 transition disabled:opacity-70"
             >
-              {downloaded ? <CheckCircle2 className="w-4 h-4 shrink-0" /> : <Download className="w-4 h-4 shrink-0" />}
-              <span>{downloading ? 'Saving...' : downloaded ? 'Saved' : 'Download'}</span>
+              {downloading ? (
+                <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+              ) : downloaded ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+              ) : (
+                <Download className="w-4 h-4 shrink-0" />
+              )}
+              <span>
+                {downloading
+                  ? progress?.percent !== null && progress?.percent !== undefined
+                    ? `${progress.percent}%`
+                    : `${formatBytesLabel(progress?.receivedBytes || 0) || 'Saving...'}`
+                  : downloaded
+                    ? 'Saved Offline'
+                    : 'Download'}
+              </span>
             </button>
             <button
               type="button"
@@ -128,8 +168,30 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({ material, onClos
           </div>
         </div>
 
-        {statusMsg && (
-          <div className="bg-emerald-50 border-b border-emerald-200 px-4 py-2 text-xs font-medium text-emerald-800 flex flex-wrap items-center justify-between gap-2">
+        {downloading && progress && (
+          <div className="bg-amber-50 dark:bg-slate-800 border-b border-amber-200 dark:border-slate-700 px-4 py-2 space-y-1">
+            <div className="flex items-center justify-between text-[11px] font-semibold text-[#0A192F] dark:text-slate-200 tabular-nums">
+              <span>Downloading to offline storage...</span>
+              <span>
+                {progress.percent !== null ? `${progress.percent}%` : ''}
+                {progress.receivedBytes > 0
+                  ? ` (${formatBytesLabel(progress.receivedBytes)}${
+                      progress.totalBytes > 0 ? ` / ${formatBytesLabel(progress.totalBytes)}` : ''
+                    })`
+                  : ''}
+              </span>
+            </div>
+            <div className="h-1.5 w-full rounded-full bg-amber-200/70 dark:bg-slate-700 overflow-hidden">
+              <div
+                className="h-full bg-[#0A192F] dark:bg-amber-400 transition-all duration-150"
+                style={{ width: `${progress.percent ?? 50}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {statusMsg && !downloading && (
+          <div className="bg-emerald-50 dark:bg-emerald-950/40 border-b border-emerald-200 dark:border-emerald-900 px-4 py-2 text-xs font-medium text-emerald-800 dark:text-emerald-300 flex flex-wrap items-center justify-between gap-2">
             <span className="min-w-0 break-words">{statusMsg}</span>
             {!isLocalNativePdf && (
               <a
@@ -145,23 +207,23 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({ material, onClos
         )}
 
         {/* PDF Preview Frame + Accessible Structured Study Reader */}
-        <div className="flex-1 grid lg:grid-cols-2 overflow-hidden bg-slate-100">
-          <div className="min-w-0 h-60 sm:h-64 lg:h-full bg-slate-200 border-b lg:border-b-0 lg:border-r border-slate-300">
+        <div className="flex-1 grid lg:grid-cols-2 overflow-hidden bg-slate-100 dark:bg-slate-950">
+          <div className="min-w-0 h-60 sm:h-64 lg:h-full bg-slate-200 dark:bg-slate-900 border-b lg:border-b-0 lg:border-r border-slate-300 dark:border-slate-800">
             {viewerUrl && <iframe title={material.title} src={viewerUrl} className="w-full h-full border-0 bg-white" />}
           </div>
-          <div className="min-w-0 overflow-y-auto overflow-x-hidden p-4 sm:p-6 bg-white space-y-4">
+          <div className="min-w-0 overflow-y-auto overflow-x-hidden p-4 sm:p-6 bg-white dark:bg-slate-900 space-y-4">
             <div className="min-w-0">
-              <div className="text-xs font-semibold text-amber-600 break-words">
+              <div className="text-xs font-semibold text-amber-600 dark:text-amber-400 break-words">
                 {material.subject}
                 {material.teacher_name ? ` · ${material.teacher_name}` : ''}
               </div>
-              <h4 className="font-display text-lg font-bold text-[#0A192F] mt-1 break-words">{material.title}</h4>
-              <p className="text-xs sm:text-sm text-slate-600 mt-1.5 leading-relaxed break-words">{material.description}</p>
+              <h4 className="font-display text-lg font-bold text-[#0A192F] dark:text-white mt-1 break-words">{material.title}</h4>
+              <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 mt-1.5 leading-relaxed break-words">{material.description}</p>
             </div>
-            <div className="border-t border-slate-200 pt-4 space-y-2.5">
-              <div className="text-xs font-semibold text-slate-500">Key Study Content &amp; Summary</div>
+            <div className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-2.5">
+              <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">Key Study Content &amp; Summary</div>
               {lines.map((line, i) => (
-                <div key={i} className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs sm:text-sm text-slate-800 leading-relaxed break-words">
+                <div key={i} className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs sm:text-sm text-slate-800 dark:text-slate-200 leading-relaxed break-words">
                   {line}
                 </div>
               ))}
@@ -172,3 +234,4 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({ material, onClos
     </div>
   );
 };
+

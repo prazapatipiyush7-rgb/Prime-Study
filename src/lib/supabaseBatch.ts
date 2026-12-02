@@ -9,6 +9,7 @@ export interface CloudCourseRow {
   banner_url: string;
   logo_url: string;
   price_label: string;
+  access_key?: string;
   is_active?: number | boolean;
   created_at?: string;
   updated_at?: string;
@@ -54,6 +55,7 @@ export interface CloudTestRow {
   title: string;
   subject: string;
   description: string;
+  thumbnail_url?: string;
   duration_minutes: number;
   total_marks: number;
   scheduled_date: string;
@@ -68,8 +70,18 @@ export interface CloudNotificationRow {
   type: string;
   title: string;
   message: string;
+  thumbnail_url?: string;
   target_screen: string;
   target_id: string;
+  created_at: string;
+}
+
+export interface CloudFolderRow {
+  id: string;
+  course_id: string;
+  category: string;
+  parent_folder_id?: string;
+  title: string;
   created_at: string;
 }
 
@@ -79,6 +91,7 @@ export interface BatchPullPayload {
   liveClasses: CloudLiveClassRow[];
   tests: CloudTestRow[];
   notifications: CloudNotificationRow[];
+  folders: CloudFolderRow[];
 }
 
 interface BatchApiResponse {
@@ -93,6 +106,7 @@ interface BatchApiResponse {
   liveClasses?: CloudLiveClassRow[];
   tests?: CloudTestRow[];
   notifications?: CloudNotificationRow[];
+  folders?: CloudFolderRow[];
 }
 
 const DEFAULT_SUPABASE_BATCH_API_URL =
@@ -221,6 +235,7 @@ export async function pullBatchContent(forceRefresh = false): Promise<BatchPullP
       liveClasses: Array.isArray(res.liveClasses) ? res.liveClasses : [],
       tests: Array.isArray(res.tests) ? res.tests : [],
       notifications: Array.isArray(res.notifications) ? res.notifications : [],
+      folders: Array.isArray(res.folders) ? res.folders : [],
     };
     cachedPull = { data, timestamp: Date.now() };
     return data;
@@ -275,13 +290,14 @@ export async function deleteBatchEntity(passcode: string, entity: BatchEntityTyp
 export async function uploadBatchFile(
   passcode: string,
   dataUrl: string,
-  baseFilename: string
+  baseFilename: string,
+  originalFilename?: string
 ): Promise<{ publicUrl: string; sizeBytes: number; contentType: string }> {
-  const match = dataUrl.match(/^data:([a-zA-Z0-9.+_-]+\/[a-zA-Z0-9.+_-]+)(?:;[^,]*)?;base64,([A-Za-z0-9+/=\s]+)$/);
+  const match = dataUrl.match(/^data:([^;,]*)?(?:;[^,]*)?;base64,([A-Za-z0-9+/=\s]+)$/);
   if (!match) {
     throw new Error('Invalid uploaded file format.');
   }
-  const contentType = match[1].toLowerCase();
+  const contentType = (match[1] || 'application/octet-stream').trim().toLowerCase();
   const cleanBase64 = match[2].replace(/\s+/g, '');
   const padding = cleanBase64.endsWith('==') ? 2 : cleanBase64.endsWith('=') ? 1 : 0;
   const sizeBytes = Math.max(0, Math.floor((cleanBase64.length * 3) / 4) - padding);
@@ -298,14 +314,29 @@ export async function uploadBatchFile(
     'image/jpeg': 'jpg',
     'image/jpg': 'jpg',
     'image/webp': 'webp',
+    'image/gif': 'gif',
     'video/mp4': 'mp4',
     'video/webm': 'webm',
     'video/quicktime': 'mov',
     'video/x-m4v': 'm4v',
     'video/ogg': 'ogg',
     'video/x-matroska': 'mkv',
+    'text/plain': 'txt',
+    'text/csv': 'csv',
+    'application/zip': 'zip',
+    'application/x-zip-compressed': 'zip',
+    'application/msword': 'doc',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+    'application/vnd.ms-powerpoint': 'ppt',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
+    'application/vnd.ms-excel': 'xls',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
+    'application/vnd.android.package-archive': 'apk',
   };
-  const ext = extMap[contentType] || contentType.split('/')[1] || 'bin';
+  const origExtMatch = originalFilename?.trim().match(/\.([a-zA-Z0-9]{1,8})$/);
+  const origExt = origExtMatch ? origExtMatch[1].toLowerCase() : '';
+  const mimeSub = contentType.split('/')[1]?.replace(/[^a-zA-Z0-9]/g, '') || '';
+  const ext = extMap[contentType] || origExt || (mimeSub && mimeSub !== 'octetstream' ? mimeSub : 'bin');
   const safeBase = baseFilename.replace(/[^a-zA-Z0-9_-]/g, '_');
 
   const res = await callBatchApi(

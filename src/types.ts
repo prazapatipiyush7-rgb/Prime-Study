@@ -10,6 +10,7 @@ export interface User {
   batchName: string;
   isActive: boolean;
   batchUnlocked: boolean;
+  unlockedCourseIds?: string[];
   activeSessionToken?: string;
   createdAt: string;
   updatedAt: string;
@@ -24,6 +25,9 @@ export interface Course {
   banner_url: string;
   logo_url: string;
   price_label: string;
+  access_key?: string;
+  has_access_key?: boolean;
+  is_locked?: boolean;
   is_active?: number | boolean;
   created_at?: string;
   updated_at?: string;
@@ -39,12 +43,29 @@ export type MaterialCategory =
   | 'revision_materials'
   | 'sample_papers'
   | 'syllabus'
-  | 'ebooks';
+  | 'ebooks'
+  | 'downloads';
+
+export interface FolderItem {
+  id: string;
+  course_id: string;
+  category: MaterialCategory | 'downloads';
+  parent_folder_id: string;
+  title: string;
+  created_at: string;
+}
+
+export type DownloadModuleCategory =
+  | MaterialCategory
+  | 'tests'
+  | 'recorded_classes'
+  | 'downloads';
 
 export interface StudyMaterial {
   id: string;
+  material_id?: string;
   course_id: string;
-  category: MaterialCategory;
+  category: DownloadModuleCategory;
   subject: string;
   title: string;
   description: string;
@@ -54,6 +75,7 @@ export interface StudyMaterial {
   thumbnail_url: string;
   duration_seconds: number;
   file_size_label: string;
+  mime_type?: string;
   chapter_number: number;
   content_body: string;
   created_at: string;
@@ -62,17 +84,61 @@ export interface StudyMaterial {
   is_dpp_completed?: number;
   is_downloaded?: number;
   downloaded_at?: string;
+  attached_note_id?: string;
+  attached_note_title?: string;
+  attached_note_file_url?: string;
+  folder_id?: string;
+  download_folder_id?: string;
+  item_type?: string;
+}
+
+export interface DownloadItem {
+  id: string;
+  item_type: 'material' | 'test_file' | 'recorded_class';
+  course_id: string;
+  category: DownloadModuleCategory;
+  subject: string;
+  title: string;
+  description: string;
+  teacher_name: string;
+  file_url: string;
+  video_url: string;
+  thumbnail_url: string;
+  duration_seconds: number;
+  file_size_label: string;
+  mime_type?: string;
+  chapter_number: number;
+  content_body: string;
+  parent_id?: string;
+  folder_id?: string;
+  download_folder_id?: string;
+  attached_note_title?: string;
+  attached_note_file_url?: string;
+  created_at: string;
+  downloaded_at: string;
+  is_downloaded?: number;
+}
+
+export interface TestAttachment {
+  id: string;
+  name: string;
+  url: string;
+  mimeType: string;
+  sizeLabel?: string;
 }
 
 export interface TestSummary {
   id: string;
+  course_id?: string;
   title: string;
   subject: string;
   description: string;
+  thumbnail_url?: string;
   duration_minutes: number;
   total_marks: number;
   scheduled_date: string;
   question_count: number;
+  attachments?: TestAttachment[];
   latest_score: number | null;
   last_attempted_at: string | null;
   attempt_count: number;
@@ -93,10 +159,53 @@ export interface TestDetail {
   title: string;
   subject: string;
   description: string;
+  thumbnail_url?: string;
   duration_minutes: number;
   total_marks: number;
   scheduled_date: string;
   questions: TestQuestion[];
+  attachments?: TestAttachment[];
+}
+
+export interface TestQuestionBreakdown {
+  questionId: string;
+  question: string;
+  options: string[];
+  chosenIndex: number;
+  correctIndex: number;
+  isCorrect: boolean;
+  isSkipped?: boolean;
+  marks: number;
+  explanation: string;
+}
+
+export interface TestResultResponse {
+  test?: {
+    id: string;
+    course_id?: string;
+    title: string;
+    subject: string;
+    description?: string;
+    duration_minutes: number;
+    total_marks: number;
+    scheduled_date?: string;
+    attachments?: TestAttachment[];
+  };
+  attempt: {
+    id: string;
+    score: number;
+    total_marks: number;
+    correct_count: number;
+    wrong_count: number;
+    unattempted_count?: number;
+    total_questions?: number;
+    percentage?: number;
+    accuracy_percent?: number;
+    time_taken_seconds: number;
+    submitted_at: string;
+  };
+  breakdown: TestQuestionBreakdown[];
+  newCertificate: { title: string; certificate_code: string } | null;
 }
 
 export interface LiveClassItem {
@@ -123,6 +232,7 @@ export interface NotificationItem {
   type: string;
   title: string;
   message: string;
+  thumbnail_url?: string;
   target_screen: string;
   target_id: string;
   created_at: string;
@@ -145,6 +255,8 @@ export interface PurchaseItem {
   course_title: string;
   class_name: string;
   academic_session: string;
+  banner_url?: string;
+  description?: string;
   order_code: string;
   amount_inr: number;
   status: string;
@@ -162,14 +274,24 @@ export interface CertificateItem {
 
 export type MainTab = 'home' | 'my_courses' | 'live_classes' | 'profile';
 
-export type AdminTab = 'students' | 'course' | 'content' | 'tests' | 'live' | 'notifications';
+export type AdminTab = 'students' | 'course' | 'content' | 'tests' | 'live' | 'notifications' | 'updates';
+
+export interface AppUpdateConfig {
+  id: string;
+  version: string;
+  release_notes: string;
+  apk_url: string;
+  enable_popup: boolean;
+  force_update: boolean;
+  updated_at: string;
+}
 
 export type ActiveScreen =
   | { name: 'home' }
   | { name: 'my_library'; initialTab?: 0 | 1 | 2 }
   | { name: 'course_dashboard'; courseId?: string }
-  | { name: 'study_category'; category: MaterialCategory; title: string }
-  | { name: 'tests'; initialTestId?: string }
+  | { name: 'study_category'; category: MaterialCategory; title: string; courseId?: string }
+  | { name: 'tests'; initialTestId?: string; courseId?: string }
   | { name: 'live_classes'; initialTab?: 0 | 1 | 2 }
   | { name: 'profile' }
   | { name: 'edit_profile' }
@@ -177,7 +299,7 @@ export type ActiveScreen =
   | { name: 'purchases' }
   | { name: 'certificates' }
   | { name: 'study_materials_hub' }
-  | { name: 'help_support' }
+  | { name: 'help_support'; initialTicketId?: string }
   | { name: 'contact_us' }
   | { name: 'about' }
   | { name: 'settings' }
@@ -191,6 +313,7 @@ export interface AdminStudent {
   full_name: string;
   mobile: string;
   email: string;
+  avatar_url?: string;
   class_name: string;
   batch_name: string;
   is_active: number;
@@ -203,6 +326,25 @@ export interface AdminStudent {
   last_activity_at: string | null;
   batch_unlocked?: number;
   cloud_synced?: boolean;
+  open_tickets_count?: number;
+  total_tickets_count?: number;
+}
+
+export interface SupportTicket {
+  id: string;
+  user_id: string;
+  student_name?: string;
+  student_code?: string;
+  student_mobile?: string;
+  student_avatar_url?: string;
+  subject: string;
+  message: string;
+  status: 'Open' | 'Replied' | 'Resolved' | string;
+  admin_reply?: string;
+  replied_at?: string;
+  resolved_at?: string;
+  created_at: string;
+  updated_at?: string;
 }
 
 export interface StudentWatchedLecture {
@@ -245,6 +387,7 @@ export interface StudentActivityDetail {
   watchedLectures: StudentWatchedLecture[];
   testAttempts: StudentTestAttempt[];
   completedDpps: StudentCompletedDpp[];
+  supportTickets?: SupportTicket[];
   cloudSynced: boolean;
   syncNote?: string;
 }

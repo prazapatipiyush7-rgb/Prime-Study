@@ -67,6 +67,7 @@ export interface SupabaseUserSyncRecord {
   full_name?: string;
   mobile: string;
   email?: string;
+  avatar_url?: string;
   role?: string;
   class_name?: string;
   batch_name?: string;
@@ -79,23 +80,30 @@ export async function syncUserProfileToSupabase(record: SupabaseUserSyncRecord):
   const client = getSupabaseClient();
   if (!client) return false;
   try {
-    const { error } = await client.from('abhay_users').upsert(
-      {
-        id: record.id,
-        student_code: record.student_code || '',
-        full_name: record.full_name || '',
-        mobile: record.mobile,
-        email: record.email || '',
-        role: record.role || 'student',
-        class_name: record.class_name || '10th',
-        batch_name: record.batch_name || 'Prime Study',
-        batch_unlocked: record.batch_unlocked,
-        active_session_token: record.active_session_token,
-        updated_at: record.updated_at,
-      },
-      { onConflict: 'mobile' }
-    );
+    const payload: Record<string, unknown> = {
+      id: record.id,
+      student_code: record.student_code || '',
+      full_name: record.full_name || '',
+      mobile: record.mobile,
+      email: record.email || '',
+      role: record.role || 'student',
+      class_name: record.class_name || '10th',
+      batch_name: record.batch_name && !/^prime\s*study$/i.test(record.batch_name.trim()) ? record.batch_name : 'Abhay Batch',
+      batch_unlocked: record.batch_unlocked,
+      active_session_token: record.active_session_token,
+      updated_at: record.updated_at,
+    };
+    if (record.avatar_url) {
+      payload.avatar_url = record.avatar_url;
+    }
+    const { error } = await client.from('abhay_users').upsert(payload, { onConflict: 'mobile' });
     if (!error) return true;
+    // Fallback without avatar_url if remote table omits avatar_url column
+    if (payload.avatar_url) {
+      delete payload.avatar_url;
+      const retry = await client.from('abhay_users').upsert(payload, { onConflict: 'mobile' });
+      if (!retry.error) return true;
+    }
   } catch {
     // ignore if abhay_users table is not provisioned or RLS rejects
   }
@@ -105,7 +113,12 @@ export async function syncUserProfileToSupabase(record: SupabaseUserSyncRecord):
 export async function fetchUserProfileFromSupabase(
   userId: string,
   mobile: string
-): Promise<{ batch_unlocked?: boolean; active_session_token?: string; updated_at?: string } | null> {
+): Promise<{
+  batch_unlocked?: boolean;
+  active_session_token?: string;
+  avatar_url?: string;
+  updated_at?: string;
+} | null> {
   const client = getSupabaseClient();
   if (!client) return null;
   try {

@@ -1,6 +1,27 @@
+import { FolderItem, StudyMaterial } from '../types';
+import { getAuthToken } from './api';
 import { generateLocalPdfBlob, isNativeStandalone } from './localBackend';
 
 const OFFLINE_CACHE_NAME = 'prime-study-offline-files-v1';
+const IDB_NAME = 'prime-study-offline-db';
+const IDB_VERSION = 2;
+const STORE_FILES = 'files';
+const STORE_DOWNLOADS = 'downloads';
+const STORE_FOLDERS = 'folders';
+
+export interface DownloadProgress {
+  receivedBytes: number;
+  totalBytes: number;
+  percent: number | null;
+}
+
+interface StoredFileRecord {
+  url: string;
+  blob: Blob;
+  mimeType: string;
+  sizeBytes: number;
+  updatedAt: number;
+}
 
 function extractLocalMaterialId(pdfUrl: string): string | null {
   if (!pdfUrl.startsWith('/api/files/pdf/')) return null;
@@ -8,63 +29,383 @@ function extractLocalMaterialId(pdfUrl: string): string | null {
   return id || null;
 }
 
-export async function cacheMaterialOffline(pdfUrl: string): Promise<boolean> {
-  if (typeof window === 'undefined') return false;
-  const localId = extractLocalMaterialId(pdfUrl);
-  if (isNativeStandalone() && localId) {
+export function formatBytesLabel(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '';
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+function openOfflineDb(): Promise<IDBDatabase | null> {
+  if (typeof window === 'undefined' || !('indexedDB' in window)) {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
     try {
-      if ('caches' in window) {
-        const cache = await window.caches.open(OFFLINE_CACHE_NAME);
-        const blob = generateLocalPdfBlob(localId);
-        await cache.put(
-          pdfUrl,
-          new Response(blob, { status: 200, headers: { 'Content-Type': 'application/pdf' } })
-        );
-      }
-      return true;
+      const req = window.indexedDB.open(IDB_NAME, IDB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORE_FILES)) {
+          db.createObjectStore(STORE_FILES, { keyPath: 'url' });
+        }
+        if (!db.objectStoreNames.contains(STORE_DOWNLOADS)) {
+          db.createObjectStore(STORE_DOWNLOADS, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_FOLDERS)) {
+          db.createObjectStore(STORE_FOLDERS, { keyPath: 'key' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
     } catch {
-      return true;
+      resolve(null);
+    }
+  });
+}
+
+async function putIdbFile(url: string, blob: Blob, mimeType: string): Promise<void> {
+  const db = await openOfflineDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    const tx = db.transaction(STORE_FILES, 'readwrite');
+    const store = tx.objectStore(STORE_FILES);
+    const rec: StoredFileRecord = {
+      url,
+      blob,
+      mimeType: mimeType || blob.type || 'application/octet-stream',
+      sizeBytes: blob.size,
+      updatedAt: Date.now(),
+    };
+    store.put(rec);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => resolve();
+  });
+}
+
+async function getIdbFile(url: string): Promise<StoredFileRecord | null> {
+  const db = await openOfflineDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    const tx = db.transaction(STORE_FILES, 'readonly');
+    const store = tx.objectStore(STORE_FILES);
+    const req = store.get(url);
+    req.onsuccess = () => resolve((req.result as StoredFileRecord) || null);
+    req.onerror = () => resolve(null);
+  });
+}
+
+async function deleteIdbFile(url: string): Promise<void> {
+  const db = await openOfflineDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    const tx = db.transaction(STORE_FILES, 'readwrite');
+    tx.objectStore(STORE_FILES).delete(url);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => resolve();
+  });
+}
+
+export async function saveOfflineDownloadRecord(item: StudyMaterial): Promise<void> {
+  const db = await openOfflineDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    const tx = db.transaction(STORE_DOWNLOADS, 'readwrite');
+    tx.objectStore(STORE_DOWNLOADS).put({
+      ...item,
+      is_downloaded: 1,
+      downloaded_at: item.downloaded_at || new Date().toISOString(),
+    });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => resolve();
+  });
+}
+
+export async function saveOfflineDownloadsSnapshot(items: StudyMaterial[]): Promise<void> {
+  const db = await openOfflineDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    const tx = db.transaction(STORE_DOWNLOADS, 'readwrite');
+    const store = tx.objectStore(STORE_DOWNLOADS);
+    store.clear();
+    for (const item of items) {
+      store.put({ ...item, is_downloaded: 1 });
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => resolve();
+  });
+}
+
+export async function listOfflineDownloads(): Promise<StudyMaterial[]> {
+  const db = await openOfflineDb();
+  if (!db) return [];
+  return new Promise((resolve) => {
+    const tx = db.transaction(STORE_DOWNLOADS, 'readonly');
+    const req = tx.objectStore(STORE_DOWNLOADS).getAll();
+    req.onsuccess = () => {
+      const list = (req.result as StudyMaterial[]) || [];
+      list.sort((a, b) => (b.downloaded_at || '').localeCompare(a.downloaded_at || ''));
+      resolve(list);
+    };
+    req.onerror = () => resolve([]);
+  });
+}
+
+export async function removeOfflineDownloadRecord(id: string): Promise<void> {
+  const db = await openOfflineDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    const tx = db.transaction(STORE_DOWNLOADS, 'readwrite');
+    tx.objectStore(STORE_DOWNLOADS).delete(id);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => resolve();
+  });
+}
+
+export async function saveOfflineFoldersSnapshot(key: string, folders: FolderItem[]): Promise<void> {
+  const db = await openOfflineDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    const tx = db.transaction(STORE_FOLDERS, 'readwrite');
+    tx.objectStore(STORE_FOLDERS).put({
+      key,
+      folders,
+      updatedAt: Date.now(),
+    });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => resolve();
+  });
+}
+
+export async function listOfflineFolders(key: string): Promise<FolderItem[]> {
+  const db = await openOfflineDb();
+  if (!db) return [];
+  return new Promise((resolve) => {
+    const tx = db.transaction(STORE_FOLDERS, 'readonly');
+    const req = tx.objectStore(STORE_FOLDERS).get(key);
+    req.onsuccess = () => {
+      const res = req.result as { folders?: FolderItem[] } | undefined;
+      resolve(Array.isArray(res?.folders) ? res.folders : []);
+    };
+    req.onerror = () => resolve([]);
+  });
+}
+
+export function triggerDeviceBlobSave(blob: Blob, fileName: string): void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  const blobUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = blobUrl;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(blobUrl), 8000);
+}
+
+export async function downloadFileWithProgress(
+  url: string,
+  options?: {
+    onProgress?: (progress: DownloadProgress) => void;
+    fallbackMimeType?: string;
+    triggerDeviceSave?: boolean;
+    fileName?: string;
+  }
+): Promise<{ blob: Blob; sizeBytes: number; sizeLabel: string; mimeType: string }> {
+  if (typeof window === 'undefined') {
+    throw new Error('Downloads are only supported in the browser.');
+  }
+  const onProgress = options?.onProgress;
+  const localId = extractLocalMaterialId(url);
+
+  if (isNativeStandalone() && localId) {
+    const blob = generateLocalPdfBlob(localId);
+    onProgress?.({ receivedBytes: blob.size, totalBytes: blob.size, percent: 100 });
+    await putIdbFile(url, blob, 'application/pdf');
+    if ('caches' in window) {
+      const cache = await window.caches.open(OFFLINE_CACHE_NAME).catch(() => null);
+      await cache?.put(
+        url,
+        new Response(blob, { status: 200, headers: { 'Content-Type': 'application/pdf' } })
+      );
+    }
+    if (options?.triggerDeviceSave && options.fileName) {
+      triggerDeviceBlobSave(blob, options.fileName);
+    }
+    return {
+      blob,
+      sizeBytes: blob.size,
+      sizeLabel: formatBytesLabel(blob.size),
+      mimeType: 'application/pdf',
+    };
+  }
+
+  const token = getAuthToken();
+  const headers: Record<string, string> = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const fetchTarget = async (targetUrl: string, useCredentials: boolean): Promise<Response> => {
+    const res = await fetch(targetUrl, {
+      credentials: useCredentials ? 'include' : 'omit',
+      headers: useCredentials ? headers : undefined,
+    });
+    if (!res.ok) {
+      throw new Error(`Download failed (HTTP ${res.status})`);
+    }
+    return res;
+  };
+
+  let response: Response;
+  const isExternal = /^https?:\/\//i.test(url) && !url.startsWith(window.location.origin);
+  try {
+    response = await fetchTarget(url, !isExternal);
+  } catch (err) {
+    if (isExternal) {
+      const proxyUrl = `/api/files/proxy-download?url=${encodeURIComponent(url)}`;
+      response = await fetchTarget(proxyUrl, true);
+    } else {
+      throw err instanceof Error ? err : new Error('Network error while downloading file.');
     }
   }
-  if (!('caches' in window)) return false;
+
+  const mimeType = response.headers.get('content-type') || options?.fallbackMimeType || 'application/octet-stream';
+  const contentLengthHeader = response.headers.get('content-length');
+  const totalBytes = contentLengthHeader ? Number(contentLengthHeader) : 0;
+
+  let blob: Blob;
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array<ArrayBuffer>[] = [];
+    let receivedBytes = 0;
+
+    onProgress?.({ receivedBytes: 0, totalBytes, percent: totalBytes > 0 ? 0 : null });
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        const copy = new Uint8Array(new ArrayBuffer(value.byteLength));
+        copy.set(value);
+        chunks.push(copy);
+        receivedBytes += value.byteLength;
+        const percent = totalBytes > 0 ? Math.min(99, Math.round((receivedBytes / totalBytes) * 100)) : null;
+        onProgress?.({ receivedBytes, totalBytes, percent });
+      }
+    }
+
+    blob = new Blob(chunks, { type: mimeType });
+    onProgress?.({
+      receivedBytes: blob.size,
+      totalBytes: totalBytes || blob.size,
+      percent: 100,
+    });
+  } else {
+    blob = await response.blob();
+    onProgress?.({ receivedBytes: blob.size, totalBytes: blob.size, percent: 100 });
+  }
+
+  await putIdbFile(url, blob, mimeType);
+  if ('caches' in window) {
+    try {
+      const cache = await window.caches.open(OFFLINE_CACHE_NAME);
+      await cache.put(
+        url,
+        new Response(blob, {
+          status: 200,
+          headers: { 'Content-Type': mimeType, 'Content-Length': String(blob.size) },
+        })
+      );
+    } catch {
+      // Cache API optional fallback; IndexedDB holds full blob
+    }
+  }
+
+  if (options?.triggerDeviceSave && options.fileName) {
+    triggerDeviceBlobSave(blob, options.fileName);
+  }
+
+  return {
+    blob,
+    sizeBytes: blob.size,
+    sizeLabel: formatBytesLabel(blob.size),
+    mimeType,
+  };
+}
+
+export async function cacheMaterialOffline(pdfUrl: string): Promise<boolean> {
   try {
-    const cache = await window.caches.open(OFFLINE_CACHE_NAME);
-    const response = await fetch(pdfUrl, { credentials: 'include' });
-    if (!response.ok) return false;
-    await cache.put(pdfUrl, response.clone());
+    await downloadFileWithProgress(pdfUrl);
     return true;
   } catch {
     return false;
   }
 }
 
-export async function getOfflineCachedBlobUrl(pdfUrl: string): Promise<string | null> {
-  if (typeof window === 'undefined') return null;
+export async function hasOfflineCachedFile(url: string): Promise<boolean> {
+  if (typeof window === 'undefined' || !url) return false;
+  const idb = await getIdbFile(url);
+  if (idb?.blob) return true;
   if ('caches' in window) {
     try {
       const cache = await window.caches.open(OFFLINE_CACHE_NAME);
-      const match = await cache.match(pdfUrl);
+      const match = await cache.match(url);
+      if (match) return true;
+    } catch {
+      // ignore
+    }
+  }
+  return false;
+}
+
+export async function getOfflineCachedBlobUrl(fileUrl: string): Promise<string | null> {
+  if (typeof window === 'undefined' || !fileUrl) return null;
+  const idb = await getIdbFile(fileUrl);
+  if (idb?.blob) {
+    return URL.createObjectURL(idb.blob);
+  }
+  if ('caches' in window) {
+    try {
+      const cache = await window.caches.open(OFFLINE_CACHE_NAME);
+      const match = await cache.match(fileUrl);
       if (match) {
         const blob = await match.blob();
+        await putIdbFile(fileUrl, blob, blob.type).catch(() => {});
         return URL.createObjectURL(blob);
       }
     } catch {
       // fall through
     }
   }
-  const localId = extractLocalMaterialId(pdfUrl);
+  const localId = extractLocalMaterialId(fileUrl);
   if (isNativeStandalone() && localId) {
     return URL.createObjectURL(generateLocalPdfBlob(localId));
   }
   return null;
 }
 
-export async function removeOfflineCachedFile(pdfUrl: string): Promise<void> {
-  if (typeof window === 'undefined' || !('caches' in window)) return;
+export async function removeOfflineCachedFile(fileUrl: string): Promise<void> {
+  if (typeof window === 'undefined') return;
+  await deleteIdbFile(fileUrl);
+  if ('caches' in window) {
+    try {
+      const cache = await window.caches.open(OFFLINE_CACHE_NAME);
+      await cache.delete(fileUrl);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export async function requestPersistentDeviceStorage(): Promise<'granted' | 'denied' | 'unsupported'> {
+  if (typeof navigator === 'undefined' || !navigator.storage?.persist) {
+    return 'unsupported';
+  }
   try {
-    const cache = await window.caches.open(OFFLINE_CACHE_NAME);
-    await cache.delete(pdfUrl);
+    const already = await navigator.storage.persisted?.();
+    if (already) return 'granted';
+    const granted = await navigator.storage.persist();
+    return granted ? 'granted' : 'denied';
   } catch {
-    // ignore
+    return 'denied';
   }
 }

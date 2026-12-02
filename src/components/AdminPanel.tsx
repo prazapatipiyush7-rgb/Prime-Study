@@ -9,32 +9,54 @@ import {
   CheckSquare,
   ClipboardList,
   Clock,
+  Download,
   Edit3,
   Eye,
   FileText,
+  Folder,
+  FolderPlus,
+  Image as ImageIcon,
+  KeyRound,
   Loader2,
+  Lock,
+  MessageSquare,
+  Paperclip,
   Plus,
   Radio,
   RefreshCw,
   Search,
+  Send,
+  ShieldCheck,
+  Smartphone,
   Trash2,
+  Upload,
   Users,
   Video,
   X,
 } from 'lucide-react';
-import { apiRequest } from '../lib/api';
+import { apiRequest, setAuthToken } from '../lib/api';
+import { saveAppUpdateDirectToSupabaseTable, uploadApkToSupabaseStorageOrServer } from '../lib/appUpdates';
+import { compareAppVersions, CURRENT_APP_VERSION } from '../lib/appVersion';
+import { saveAuthSessionToken } from '../lib/persistentSession';
 import {
   AdminStudent,
   AdminTab,
+  AppUpdateConfig,
   Course,
+  FolderItem,
   LiveClassItem,
   MaterialCategory,
   NotificationItem,
   StudentActivityDetail,
   StudyMaterial,
+  SupportTicket,
+  TestAttachment,
   TestDetail,
   TestSummary,
 } from '../types';
+import { AppUpdateModal } from './AppUpdateModal';
+import { StudentAvatar } from './BrandMark';
+import { PullToRefresh } from './PullToRefresh';
 
 interface AdminPanelProps {
   courses: Course[];
@@ -74,16 +96,53 @@ interface DraftQuestion {
 
 const CATEGORIES: Array<{ value: MaterialCategory; label: string }> = [
   { value: 'lectures', label: 'Lectures' },
-  { value: 'notes', label: 'Notes' },
   { value: 'dpps', label: 'DPPs' },
   { value: 'pyqs', label: 'PYQs' },
-  { value: 'assignments', label: 'Assignments' },
   { value: 'important_questions', label: 'Important Questions' },
   { value: 'revision_materials', label: 'Revision Materials' },
   { value: 'sample_papers', label: 'Sample Papers' },
   { value: 'syllabus', label: 'Syllabus' },
   { value: 'ebooks', label: 'E-Books' },
+  { value: 'downloads', label: 'Downloads Library' },
 ];
+
+function buildFolderTreeOptions(
+  folders: FolderItem[],
+  parentId = '',
+  depth = 0,
+  visited = new Set<string>()
+): Array<{ id: string; label: string; title: string; depth: number; parent_folder_id: string }> {
+  const children = folders.filter((f) => (f.parent_folder_id || '') === parentId);
+  const out: Array<{ id: string; label: string; title: string; depth: number; parent_folder_id: string }> = [];
+  for (const child of children) {
+    if (visited.has(child.id)) continue;
+    visited.add(child.id);
+    const prefix = depth > 0 ? `${'\u00A0\u00A0'.repeat(depth)}└─ ` : '';
+    out.push({
+      id: child.id,
+      label: `${prefix}${child.title}`,
+      title: child.title,
+      depth,
+      parent_folder_id: child.parent_folder_id || '',
+    });
+    out.push(...buildFolderTreeOptions(folders, child.id, depth + 1, visited));
+  }
+  return out;
+}
+
+function getFolderPathLabel(folders: FolderItem[], folderId?: string): string {
+  if (!folderId) return '';
+  const map = new Map(folders.map((f) => [f.id, f]));
+  const parts: string[] = [];
+  let cur: FolderItem | undefined = map.get(folderId);
+  let guard = 0;
+  while (cur && guard < 12) {
+    parts.unshift(cur.title);
+    cur = cur.parent_folder_id ? map.get(cur.parent_folder_id) : undefined;
+    guard++;
+  }
+  return parts.join(' / ');
+}
 
 function toDatetimeLocalValue(iso?: string): string {
   if (!iso) return '';
@@ -110,13 +169,23 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const reportError = (err: unknown, fallback: string) => {
     const msg = err instanceof Error ? err.message : fallback;
-    if (msg.includes('ADMIN_CLOUD_SESSION_EXPIRED')) {
+    if (
+      msg.includes('ADMIN_CLOUD_SESSION_EXPIRED') ||
+      /admin passcode.*expired|verify your server admin passcode/i.test(msg)
+    ) {
       setNeedsPasscodeReauth(true);
-      setError('Verify your Server Admin Passcode below to sync or publish changes to Supabase.');
       return;
     }
     setError(msg);
   };
+
+  useEffect(() => {
+    const handleReverifyEvent = () => {
+      setNeedsPasscodeReauth(true);
+    };
+    window.addEventListener('prime-study-admin-reverify', handleReverifyEvent);
+    return () => window.removeEventListener('prime-study-admin-reverify', handleReverifyEvent);
+  }, []);
 
   const handleReauthAdminPasscode = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -124,14 +193,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setReauthing(true);
     setError(null);
     try {
-      await apiRequest('/api/admin/login', {
+      const res = await apiRequest<{ success?: boolean; token?: string }>('/api/admin/reverify', {
         method: 'POST',
         body: JSON.stringify({ passcode: reauthPasscode.trim() }),
       });
+      if (res.token) {
+        setAuthToken(res.token);
+        await saveAuthSessionToken(res.token);
+      }
       setNeedsPasscodeReauth(false);
       setReauthPasscode('');
-      setFeedback('Admin cloud write session re-verified! You can now publish or edit content.');
-      await loadAll();
+      setFeedback('Admin passcode verified! You can now publish or save your changes right here.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Invalid Server Admin Passcode.');
     } finally {
@@ -151,6 +223,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [selectedStudentId, setSelectedStudentId] = useState<string | null>(null);
   const [studentActivity, setStudentActivity] = useState<StudentActivityDetail | null>(null);
   const [loadingActivity, setLoadingActivity] = useState(false);
+  const [supportTickets, setSupportTickets] = useState<SupportTicket[]>([]);
+  const [ticketFilter, setTicketFilter] = useState<'all' | 'open' | 'resolved'>('all');
+  const [ticketReplyDrafts, setTicketReplyDrafts] = useState<Record<string, string>>({});
+  const [ticketBusyId, setTicketBusyId] = useState<string | null>(null);
 
   // Course management state (create & edit)
   const [editingCourseId, setEditingCourseId] = useState<string | null>(null);
@@ -158,6 +234,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [courseClass, setCourseClass] = useState('10th');
   const [courseSession, setCourseSession] = useState('');
   const [courseDesc, setCourseDesc] = useState('');
+  const [courseAccessKey, setCourseAccessKey] = useState('');
   const [courseBannerBase64, setCourseBannerBase64] = useState('');
   const [bannerFileKey, setBannerFileKey] = useState(0);
   const [isSavingCourse, setIsSavingCourse] = useState(false);
@@ -184,6 +261,46 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [materialSuccess, setMaterialSuccess] = useState<string | null>(null);
   const [validationErrors, setValidationErrors] = useState<Record<string, string>>({});
 
+  const [adminFolders, setAdminFolders] = useState<FolderItem[]>([]);
+  const [downloadFolders, setDownloadFolders] = useState<FolderItem[]>([]);
+  const [matFolderId, setMatFolderId] = useState('');
+  const [matDownloadFolderId, setMatDownloadFolderId] = useState('');
+  const [matAttachedNoteTitle, setMatAttachedNoteTitle] = useState('');
+  const [matAttachedNoteFileUrl, setMatAttachedNoteFileUrl] = useState('');
+  const [uploadedNoteBase64, setUploadedNoteBase64] = useState('');
+  const [modFolderParentId, setModFolderParentId] = useState('');
+  const [newModFolderTitle, setNewModFolderTitle] = useState('');
+  const [creatingModFolder, setCreatingModFolder] = useState(false);
+  const [dlFolderParentId, setDlFolderParentId] = useState('');
+  const [newDlFolderTitle, setNewDlFolderTitle] = useState('');
+  const [creatingDlFolder, setCreatingDlFolder] = useState(false);
+  const [confirmDeleteFolderId, setConfirmDeleteFolderId] = useState<string | null>(null);
+
+  const loadModuleFolders = async (courseIdValue = matCourseId, categoryValue = matCategory) => {
+    try {
+      const targetCourse = courseIdValue || 'general';
+      const res = await apiRequest<{ folders: FolderItem[] }>(
+        `/api/folders?course_id=${encodeURIComponent(targetCourse)}&category=${encodeURIComponent(categoryValue)}`
+      );
+      setAdminFolders(res.folders || []);
+    } catch {
+      setAdminFolders([]);
+    }
+  };
+
+  const loadDownloadFolders = async () => {
+    try {
+      const res = await apiRequest<{ folders: FolderItem[] }>('/api/folders?category=downloads');
+      setDownloadFolders(res.folders || []);
+    } catch {
+      setDownloadFolders([]);
+    }
+  };
+
+  useEffect(() => {
+    void loadModuleFolders(matCourseId, matCategory);
+  }, [matCourseId, matCategory]);
+
   // Tests state (create & edit)
   const [tests, setTests] = useState<TestSummary[]>([]);
   const [testResults, setTestResults] = useState<AdminTestResult[]>([]);
@@ -193,7 +310,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [testSubject, setTestSubject] = useState('');
   const [testDesc, setTestDesc] = useState('');
   const [testDuration, setTestDuration] = useState(30);
+  const [testTotalMarks, setTestTotalMarks] = useState('');
   const [testDate, setTestDate] = useState(new Date().toISOString().slice(0, 10));
+  const [testThumbUrl, setTestThumbUrl] = useState('');
+  const [testThumbBase64, setTestThumbBase64] = useState('');
+  const [testThumbFileKey, setTestThumbFileKey] = useState(0);
+  const [testAttachments, setTestAttachments] = useState<TestAttachment[]>([]);
+  const [pendingTestFiles, setPendingTestFiles] = useState<
+    Array<{ id: string; name: string; dataUrl: string; mimeType: string; sizeLabel: string }>
+  >([]);
+  const [testFilesInputKey, setTestFilesInputKey] = useState(0);
+  const [testAttachmentUrlInput, setTestAttachmentUrlInput] = useState('');
+  const [testAttachmentNameInput, setTestAttachmentNameInput] = useState('');
   const [qText, setQText] = useState('');
   const [qOpt1, setQOpt1] = useState('');
   const [qOpt2, setQOpt2] = useState('');
@@ -215,6 +343,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [lcEnd, setLcEnd] = useState('');
   const [lcMeetingUrl, setLcMeetingUrl] = useState('');
   const [lcStatus, setLcStatus] = useState<'auto' | 'live' | 'upcoming' | 'completed'>('upcoming');
+  const [lcThumbUrl, setLcThumbUrl] = useState('');
+  const [lcThumbBase64, setLcThumbBase64] = useState('');
+  const [lcThumbFileKey, setLcThumbFileKey] = useState(0);
   const [recordingInput, setRecordingInput] = useState<Record<string, string>>({});
   const [isSavingLive, setIsSavingLive] = useState(false);
 
@@ -224,23 +355,44 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [notifTitle, setNotifTitle] = useState('');
   const [notifMessage, setNotifMessage] = useState('');
   const [notifTarget, setNotifTarget] = useState('home');
+  const [notifThumbBase64, setNotifThumbBase64] = useState('');
+  const [notifThumbFileKey, setNotifThumbFileKey] = useState(0);
   const [isSendingNotif, setIsSendingNotif] = useState(false);
 
-  const loadAll = async () => {
+  // App Update Manager state
+  const [appUpdateVersion, setAppUpdateVersion] = useState('1.1.0');
+  const [appUpdateNotes, setAppUpdateNotes] = useState('');
+  const [appUpdateApkUrl, setAppUpdateApkUrl] = useState('');
+  const [appUpdateEnablePopup, setAppUpdateEnablePopup] = useState(false);
+  const [appUpdateForceUpdate, setAppUpdateForceUpdate] = useState(false);
+  const [appUpdateUpdatedAt, setAppUpdateUpdatedAt] = useState<string | null>(null);
+  const [uploadingApk, setUploadingApk] = useState(false);
+  const [apkUploadInfo, setApkUploadInfo] = useState<string | null>(null);
+  const [apkFileInputKey, setApkFileInputKey] = useState(0);
+  const [savingAppUpdate, setSavingAppUpdate] = useState(false);
+  const [previewAppUpdateOpen, setPreviewAppUpdateOpen] = useState(false);
+  const [showSupabaseSql, setShowSupabaseSql] = useState(false);
+
+  const loadAll = async (forceRefresh = false) => {
+    const refreshSuffix = forceRefresh ? '?refresh=1' : '';
     try {
-      const [ov, st, mats, tsts, res, lcs, ntfs] = await Promise.all([
+      const [ov, st, tktRes, mats, tsts, res, lcs, ntfs, dlFoldRes, appUpdRes] = await Promise.all([
         apiRequest<typeof overview>('/api/admin/overview'),
         apiRequest<{ students: AdminStudent[]; cloudSynced?: boolean; cloudSyncError?: string | null }>(
           `/api/admin/students?q=${encodeURIComponent(searchQ)}`
         ),
-        apiRequest<{ materials: StudyMaterial[] }>('/api/materials'),
-        apiRequest<{ tests: TestSummary[] }>('/api/tests'),
+        apiRequest<{ tickets: SupportTicket[] }>('/api/admin/support').catch(() => ({ tickets: [] as SupportTicket[] })),
+        apiRequest<{ materials: StudyMaterial[] }>(`/api/materials${refreshSuffix}`),
+        apiRequest<{ tests: TestSummary[] }>(`/api/tests${refreshSuffix}`),
         apiRequest<{ results: AdminTestResult[] }>('/api/admin/test-results'),
-        apiRequest<{ classes: LiveClassItem[] }>('/api/live-classes'),
-        apiRequest<{ notifications: NotificationItem[] }>('/api/notifications'),
+        apiRequest<{ classes: LiveClassItem[] }>(`/api/live-classes${refreshSuffix}`),
+        apiRequest<{ notifications: NotificationItem[] }>(`/api/notifications${refreshSuffix}`),
+        apiRequest<{ folders: FolderItem[] }>('/api/folders?category=downloads').catch(() => ({ folders: [] as FolderItem[] })),
+        apiRequest<{ update: AppUpdateConfig | null }>('/api/admin/app-update').catch(() => ({ update: null })),
       ]);
       setOverview(ov);
       setStudents(st.students);
+      setSupportTickets(tktRes.tickets || []);
       setStudentsCloudSynced(Boolean(st.cloudSynced));
       if (st.cloudSyncError) {
         setError(st.cloudSyncError);
@@ -249,9 +401,22 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       setTests(tsts.tests);
       setTestResults(res.results);
       setLiveClasses(lcs.classes);
-      setNotifications(ntfs.notifications.filter((n) => !n.user_id && n.type !== 'student_activity_sync'));
+      setDownloadFolders(dlFoldRes.folders || []);
+      setNotifications(
+        ntfs.notifications.filter(
+          (n) => !n.user_id && n.type !== 'student_activity_sync' && n.type !== 'entity_meta_sync' && n.type !== 'support_ticket_sync'
+        )
+      );
+      if (appUpdRes.update) {
+        setAppUpdateVersion(appUpdRes.update.version || '1.1.0');
+        setAppUpdateNotes(appUpdRes.update.release_notes || '');
+        setAppUpdateApkUrl(appUpdRes.update.apk_url || '');
+        setAppUpdateEnablePopup(Boolean(appUpdRes.update.enable_popup));
+        setAppUpdateForceUpdate(Boolean(appUpdRes.update.force_update));
+        setAppUpdateUpdatedAt(appUpdRes.update.updated_at || null);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load admin data from Supabase.');
+      reportError(err, 'Failed to load admin data from Supabase.');
     }
   };
 
@@ -335,9 +500,53 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         await openStudentActivity(s.id);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to update student status.');
+      reportError(err, 'Failed to update student status.');
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleReplySupportTicket = async (
+    ticket: SupportTicket,
+    opts: { markResolved?: boolean; nextStatus?: 'Open' | 'Replied' | 'Resolved' } = {}
+  ) => {
+    const draft = (ticketReplyDrafts[ticket.id] ?? ticket.admin_reply ?? '').trim();
+    if (!draft && !opts.markResolved && !opts.nextStatus) {
+      setError('Please enter a reply message or choose Mark Solved.');
+      return;
+    }
+    setError(null);
+    setFeedback(null);
+    setTicketBusyId(ticket.id);
+    try {
+      const res = await apiRequest<{ success: boolean; ticket: SupportTicket }>(`/api/admin/support/${ticket.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          adminReply: draft,
+          markResolved: Boolean(opts.markResolved),
+          ...(opts.nextStatus ? { status: opts.nextStatus } : {}),
+        }),
+      });
+      const updated = res.ticket;
+      setSupportTickets((prev) => prev.map((item) => (item.id === ticket.id ? updated : item)));
+      setStudentActivity((prev) =>
+        prev
+          ? {
+              ...prev,
+              supportTickets: (prev.supportTickets || []).map((item) => (item.id === ticket.id ? updated : item)),
+            }
+          : prev
+      );
+      setFeedback(
+        updated.status === 'Resolved'
+          ? `Ticket "${ticket.subject}" marked as solved and student notified.`
+          : `Reply sent to ${ticket.student_name || 'student'} on "${ticket.subject}".`
+      );
+      await loadAll();
+    } catch (err) {
+      reportError(err, 'Failed to update support ticket.');
+    } finally {
+      setTicketBusyId(null);
     }
   };
 
@@ -347,22 +556,27 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setCourseClass('10th');
     setCourseSession('');
     setCourseDesc('');
+    setCourseAccessKey('');
     setCourseBannerBase64('');
     setBannerFileKey((k) => k + 1);
   };
 
-  const handleBannerUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const readImageDataUrl = (e: React.ChangeEvent<HTMLInputElement>, onLoaded: (url: string) => void) => {
     const f = e.target.files?.[0];
     if (!f) return;
     if (f.size > 5 * 1024 * 1024) {
-      setError('Banner image must be under 5 MB.');
+      setError('Image must be under 5 MB.');
       return;
     }
     const reader = new FileReader();
     reader.onload = () => {
-      if (typeof reader.result === 'string') setCourseBannerBase64(reader.result);
+      if (typeof reader.result === 'string') onLoaded(reader.result);
     };
     reader.readAsDataURL(f);
+  };
+
+  const handleBannerUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    readImageDataUrl(e, setCourseBannerBase64);
   };
 
   const handleSaveCourse = async (e: React.FormEvent) => {
@@ -376,6 +590,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         className: courseClass,
         academicSession: courseSession,
         description: courseDesc,
+        accessKey: courseAccessKey.trim(),
         ...(courseBannerBase64 ? { uploadedBannerBase64: courseBannerBase64 } : {}),
       };
       if (editingCourseId) {
@@ -392,10 +607,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         setFeedback('Course created and published to Supabase.');
       }
       resetCourseForm();
-      await loadAll();
+      await loadAll(true);
       onDataChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to save course.');
+      reportError(err, 'Unable to save course.');
     } finally {
       setIsSavingCourse(false);
     }
@@ -407,6 +622,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setCourseClass(c.class_name);
     setCourseSession(c.academic_session);
     setCourseDesc(c.description);
+    setCourseAccessKey(c.access_key || '');
     setCourseBannerBase64('');
     setBannerFileKey((k) => k + 1);
     setError(null);
@@ -421,10 +637,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       await apiRequest(`/api/admin/courses/${id}`, { method: 'DELETE' });
       if (editingCourseId === id) resetCourseForm();
       setFeedback('Course removed from cloud.');
-      await loadAll();
+      await loadAll(true);
       onDataChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to delete course.');
+      reportError(err, 'Unable to delete course.');
     } finally {
       setBusyId(null);
     }
@@ -460,6 +676,125 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     reader.readAsDataURL(f);
   };
 
+  const handleNoteFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    if (f.size > 35 * 1024 * 1024) {
+      setMaterialError('Attached note file must be under 35 MB.');
+      return;
+    }
+    if (!matAttachedNoteTitle.trim()) {
+      setMatAttachedNoteTitle(f.name.replace(/\.[^.]+$/, ''));
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') setUploadedNoteBase64(reader.result);
+    };
+    reader.readAsDataURL(f);
+  };
+
+  const handleCreateModuleFolder = async () => {
+    const title = newModFolderTitle.trim();
+    if (!title) return;
+    setCreatingModFolder(true);
+    setMaterialError(null);
+    try {
+      const targetCourseId = matCourseId || 'general';
+      const res = await apiRequest<{ folder: FolderItem }>('/api/admin/folders', {
+        method: 'POST',
+        body: JSON.stringify({
+          courseId: targetCourseId,
+          category: matCategory,
+          parentFolderId: modFolderParentId,
+          title,
+        }),
+      });
+      setNewModFolderTitle('');
+      await loadModuleFolders(targetCourseId, matCategory);
+      if (res.folder?.id) {
+        setMatFolderId(res.folder.id);
+      }
+      setMaterialSuccess(`Folder "${title}" created inside ${matCategory.replace(/_/g, ' ')}.`);
+    } catch (err) {
+      reportError(err, 'Unable to create module folder.');
+    } finally {
+      setCreatingModFolder(false);
+    }
+  };
+
+  const handleCreateDownloadFolder = async () => {
+    const title = newDlFolderTitle.trim();
+    if (!title) return;
+    setCreatingDlFolder(true);
+    setError(null);
+    try {
+      const res = await apiRequest<{ folder: FolderItem }>('/api/admin/folders', {
+        method: 'POST',
+        body: JSON.stringify({
+          courseId: 'general',
+          category: 'downloads',
+          parentFolderId: dlFolderParentId,
+          title,
+        }),
+      });
+      setNewDlFolderTitle('');
+      await loadDownloadFolders();
+      if (res.folder?.id) {
+        setMatDownloadFolderId(res.folder.id);
+      }
+      setFeedback(`Downloads folder "${title}" created.`);
+    } catch (err) {
+      reportError(err, 'Unable to create Downloads folder.');
+    } finally {
+      setCreatingDlFolder(false);
+    }
+  };
+
+  const handleDeleteFolderConfirmed = async (folderId: string, scope: 'module' | 'downloads') => {
+    setBusyId(folderId);
+    setError(null);
+    try {
+      await apiRequest(`/api/admin/folders/${folderId}`, { method: 'DELETE' });
+      setConfirmDeleteFolderId(null);
+      if (scope === 'module') {
+        if (matFolderId === folderId) setMatFolderId('');
+        if (modFolderParentId === folderId) setModFolderParentId('');
+        await loadModuleFolders(matCourseId, matCategory);
+      } else {
+        if (matDownloadFolderId === folderId) setMatDownloadFolderId('');
+        if (dlFolderParentId === folderId) setDlFolderParentId('');
+        await loadDownloadFolders();
+      }
+      await loadAll(true);
+      onDataChanged();
+      setFeedback('Folder and subfolders deleted.');
+    } catch (err) {
+      reportError(err, 'Unable to delete folder.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleAssignMaterialDownloadFolder = async (materialId: string, nextDownloadFolderId: string) => {
+    setBusyId(materialId);
+    setError(null);
+    try {
+      await apiRequest(`/api/admin/materials/${materialId}/folder`, {
+        method: 'PATCH',
+        body: JSON.stringify({ downloadFolderId: nextDownloadFolderId }),
+      });
+      setMaterials((prev) =>
+        prev.map((m) => (m.id === materialId ? { ...m, download_folder_id: nextDownloadFolderId } : m))
+      );
+      setFeedback('Downloads folder assignment saved.');
+      onDataChanged();
+    } catch (err) {
+      reportError(err, 'Unable to move material in Downloads.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const resetMaterialForm = () => {
     setEditingMaterialId(null);
     setMatTitle('');
@@ -469,8 +804,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setMatFileUrl('');
     setMatContentBody('');
     setMatChapter(1);
+    setMatFolderId('');
+    setMatDownloadFolderId('');
+    setMatAttachedNoteTitle('');
+    setMatAttachedNoteFileUrl('');
     setUploadedBase64('');
     setUploadedThumbBase64('');
+    setUploadedNoteBase64('');
     setContentFileKey((k) => k + 1);
     setValidationErrors({});
   };
@@ -478,7 +818,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const handleEditMaterial = (m: StudyMaterial) => {
     setEditingMaterialId(m.id);
     setMatCourseId(m.course_id || '');
-    setMatCategory(m.category);
+    setMatCategory(
+      (m.category === 'tests' || m.category === 'recorded_classes' ? 'downloads' : m.category) as MaterialCategory
+    );
     setMatSubject(m.subject);
     setMatTitle(m.title);
     setMatDesc(m.description || '');
@@ -488,8 +830,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setMatFileUrl(m.file_url || '');
     setMatContentBody(m.content_body || '');
     setMatChapter(m.chapter_number || 1);
+    setMatFolderId(m.folder_id || '');
+    setMatDownloadFolderId(m.download_folder_id || '');
+    setMatAttachedNoteTitle(m.attached_note_title || '');
+    setMatAttachedNoteFileUrl(m.attached_note_file_url || '');
     setUploadedBase64('');
     setUploadedThumbBase64('');
+    setUploadedNoteBase64('');
     setContentFileKey((k) => k + 1);
     setValidationErrors({});
     setMaterialError(null);
@@ -555,8 +902,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         fileUrl: trimmedFileUrl,
         contentBody: matContentBody.trim(),
         chapterNumber: matChapter,
+        folderId: matFolderId,
+        downloadFolderId: matDownloadFolderId,
+        attachedNoteTitle: matCategory === 'lectures' ? matAttachedNoteTitle.trim() : '',
+        attachedNoteFileUrl: matCategory === 'lectures' ? matAttachedNoteFileUrl.trim() : '',
         ...(uploadedBase64 ? { uploadedFileBase64: uploadedBase64 } : {}),
         ...(uploadedThumbBase64 ? { uploadedThumbnailBase64: uploadedThumbBase64 } : {}),
+        ...(matCategory === 'lectures' && uploadedNoteBase64 ? { uploadedNoteBase64 } : {}),
       };
 
       const res = editingMaterialId
@@ -602,12 +954,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       await apiRequest(`/api/admin/materials/${id}`, { method: 'DELETE' });
       if (editingMaterialId === id) resetMaterialForm();
       setFeedback('Material deleted from Supabase cloud.');
-      await loadAll();
+      await loadAll(true);
       onDataChanged();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to delete material from cloud.';
       setMaterialError(msg);
-      setError(msg);
+      reportError(err, msg);
     } finally {
       setBusyId(null);
     }
@@ -639,13 +991,89 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setQCorrect(0);
   };
 
+  const handleTestAttachmentFilesSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const fileList = e.target.files;
+    if (!fileList || fileList.length === 0) return;
+    const files = Array.from(fileList);
+    setError(null);
+    for (const file of files) {
+      if (file.size > 25 * 1024 * 1024) {
+        setError(`"${file.name}" exceeds the 25 MB upload limit.`);
+        continue;
+      }
+      const sizeLabel =
+        file.size >= 1024 * 1024
+          ? `${(file.size / (1024 * 1024)).toFixed(1)} MB`
+          : `${Math.max(1, Math.round(file.size / 1024))} KB`;
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string') {
+          const dataUrl = reader.result;
+          setPendingTestFiles((prev) => [
+            ...prev,
+            {
+              id: `pending_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+              name: file.name,
+              dataUrl,
+              mimeType: file.type || 'application/octet-stream',
+              sizeLabel,
+            },
+          ]);
+        }
+      };
+      reader.readAsDataURL(file);
+    }
+    setTestFilesInputKey((k) => k + 1);
+  };
+
+  const addTestAttachmentUrl = () => {
+    const cleanUrl = testAttachmentUrlInput.trim();
+    if (!cleanUrl) return;
+    if (!/^https?:\/\/\S+/i.test(cleanUrl) && !cleanUrl.startsWith('/')) {
+      setError('Enter a valid http(s) file link or local upload path.');
+      return;
+    }
+    const inferredName =
+      testAttachmentNameInput.trim() ||
+      cleanUrl.split('?')[0].split('/').filter(Boolean).pop() ||
+      `Test File ${testAttachments.length + 1}`;
+    const lower = cleanUrl.toLowerCase();
+    const mimeType = lower.endsWith('.pdf')
+      ? 'application/pdf'
+      : /\.(png|jpe?g|webp|gif)(\?|$)/i.test(lower)
+        ? 'image/png'
+        : 'application/octet-stream';
+    setError(null);
+    setTestAttachments((prev) => [
+      ...prev,
+      {
+        id: `url_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        name: inferredName,
+        url: cleanUrl,
+        mimeType,
+        sizeLabel: 'Link',
+      },
+    ]);
+    setTestAttachmentUrlInput('');
+    setTestAttachmentNameInput('');
+  };
+
   const resetTestForm = () => {
     setEditingTestId(null);
     setTestTitle('');
     setTestSubject('');
     setTestDesc('');
     setTestDuration(30);
+    setTestTotalMarks('');
     setTestDate(new Date().toISOString().slice(0, 10));
+    setTestThumbUrl('');
+    setTestThumbBase64('');
+    setTestThumbFileKey((k) => k + 1);
+    setTestAttachments([]);
+    setPendingTestFiles([]);
+    setTestFilesInputKey((k) => k + 1);
+    setTestAttachmentUrlInput('');
+    setTestAttachmentNameInput('');
     setDraftQuestions([]);
   };
 
@@ -661,7 +1089,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       setTestSubject(detail.test.subject);
       setTestDesc(detail.test.description || '');
       setTestDuration(detail.test.duration_minutes || 30);
+      setTestTotalMarks(
+        detail.test.questions.length === 0 && detail.test.total_marks > 0 ? String(detail.test.total_marks) : ''
+      );
       setTestDate(detail.test.scheduled_date || new Date().toISOString().slice(0, 10));
+      setTestThumbUrl(detail.test.thumbnail_url || t.thumbnail_url || '');
+      setTestThumbBase64('');
+      setTestThumbFileKey((k) => k + 1);
+      setTestAttachments(detail.test.attachments || t.attachments || []);
+      setPendingTestFiles([]);
+      setTestFilesInputKey((k) => k + 1);
+      setTestAttachmentUrlInput('');
+      setTestAttachmentNameInput('');
       setDraftQuestions(
         detail.test.questions.map((q) => ({
           id: q.id,
@@ -673,7 +1112,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         }))
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load test details for editing.');
+      reportError(err, 'Unable to load test details for editing.');
     } finally {
       setBusyId(null);
     }
@@ -683,8 +1122,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     e.preventDefault();
     setError(null);
     setFeedback(null);
+    if (draftQuestions.length === 0 && testAttachments.length === 0 && pendingTestFiles.length === 0) {
+      setError('Add at least one question or upload a test PDF/file before publishing.');
+      return;
+    }
     setIsSavingTest(true);
     try {
+      const parsedManualMarks = testTotalMarks.trim() ? Number(testTotalMarks) : 0;
       const payload = {
         courseId: testCourseId,
         title: testTitle,
@@ -693,6 +1137,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         durationMinutes: testDuration,
         scheduledDate: testDate,
         questions: draftQuestions,
+        attachments: testAttachments,
+        uploadedFiles: pendingTestFiles.map(({ name, dataUrl, mimeType, sizeLabel }) => ({
+          name,
+          dataUrl,
+          mimeType,
+          sizeLabel,
+        })),
+        ...(draftQuestions.length === 0
+          ? { totalMarks: Number.isFinite(parsedManualMarks) && parsedManualMarks >= 0 ? parsedManualMarks : 0 }
+          : {}),
+        thumbnailUrl: testThumbUrl,
+        ...(testThumbBase64 ? { uploadedThumbnailBase64: testThumbBase64 } : {}),
       };
       if (editingTestId) {
         await apiRequest(`/api/admin/tests/${editingTestId}`, {
@@ -708,10 +1164,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         setFeedback('Test published to Supabase cloud.');
       }
       resetTestForm();
-      await loadAll();
+      await loadAll(true);
       onDataChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save test.');
+      reportError(err, 'Failed to save test.');
     } finally {
       setIsSavingTest(false);
     }
@@ -725,10 +1181,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       await apiRequest(`/api/admin/tests/${id}`, { method: 'DELETE' });
       if (editingTestId === id) resetTestForm();
       setFeedback('Test deleted from Supabase cloud.');
-      await loadAll();
+      await loadAll(true);
       onDataChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to delete test.');
+      reportError(err, 'Unable to delete test.');
     } finally {
       setBusyId(null);
     }
@@ -743,6 +1199,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setLcEnd('');
     setLcMeetingUrl('');
     setLcStatus('upcoming');
+    setLcThumbUrl('');
+    setLcThumbBase64('');
+    setLcThumbFileKey((k) => k + 1);
   };
 
   const handleEditLiveClass = (lc: LiveClassItem) => {
@@ -755,6 +1214,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setLcEnd(toDatetimeLocalValue(lc.scheduled_end));
     setLcMeetingUrl(lc.meeting_url || '');
     setLcStatus((['auto', 'live', 'upcoming', 'completed'].includes(lc.status_override) ? lc.status_override : 'auto') as typeof lcStatus);
+    setLcThumbUrl(lc.thumbnail_url || '');
+    setLcThumbBase64('');
+    setLcThumbFileKey((k) => k + 1);
     setError(null);
     setFeedback(null);
   };
@@ -776,6 +1238,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         scheduledEnd: endIso,
         meetingUrl: lcMeetingUrl,
         statusOverride: lcStatus,
+        thumbnailUrl: lcThumbUrl,
+        ...(lcThumbBase64 ? { uploadedThumbnailBase64: lcThumbBase64 } : {}),
       };
       if (editingLiveId) {
         await apiRequest(`/api/admin/live-classes/${editingLiveId}`, {
@@ -791,10 +1255,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         setFeedback('Live class scheduled and synced to Supabase cloud.');
       }
       resetLiveForm();
-      await loadAll();
+      await loadAll(true);
       onDataChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save live class.');
+      reportError(err, 'Failed to save live class.');
     } finally {
       setIsSavingLive(false);
     }
@@ -810,10 +1274,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         body: JSON.stringify({ statusOverride, ...(recordingUrl !== undefined ? { recordingUrl } : {}) }),
       });
       setFeedback('Live class updated in Supabase cloud.');
-      await loadAll();
+      await loadAll(true);
       onDataChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to update live class.');
+      reportError(err, 'Unable to update live class.');
     } finally {
       setBusyId(null);
     }
@@ -827,10 +1291,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       await apiRequest(`/api/admin/live-classes/${id}`, { method: 'DELETE' });
       if (editingLiveId === id) resetLiveForm();
       setFeedback('Live class deleted from Supabase cloud.');
-      await loadAll();
+      await loadAll(true);
       onDataChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to delete live class.');
+      reportError(err, 'Unable to delete live class.');
     } finally {
       setBusyId(null);
     }
@@ -849,15 +1313,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           title: notifTitle,
           message: notifMessage,
           targetScreen: notifTarget,
+          ...(notifThumbBase64 ? { uploadedThumbnailBase64: notifThumbBase64 } : {}),
         }),
       });
       setNotifTitle('');
       setNotifMessage('');
-      setFeedback('Notification broadcast saved to Supabase and sent to all students.');
-      await loadAll();
+      setNotifThumbBase64('');
+      setNotifThumbFileKey((k) => k + 1);
+      setFeedback('Notification broadcast saved to Supabase and pushed to all subscribed devices.');
+      await loadAll(true);
       onDataChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to send notification.');
+      reportError(err, 'Failed to send notification.');
     } finally {
       setIsSendingNotif(false);
     }
@@ -870,12 +1337,94 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     try {
       await apiRequest(`/api/admin/notifications/${id}`, { method: 'DELETE' });
       setFeedback('Notification removed from Supabase cloud.');
-      await loadAll();
+      await loadAll(true);
       onDataChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete notification.');
+      reportError(err, 'Failed to delete notification.');
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleUploadApkFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setError(null);
+    setFeedback(null);
+    setApkUploadInfo(null);
+    setUploadingApk(true);
+    try {
+      const uploaded = await uploadApkToSupabaseStorageOrServer(file);
+      setAppUpdateApkUrl(uploaded.publicUrl);
+      const sizeMb = (file.size / (1024 * 1024)).toFixed(2);
+      setApkUploadInfo(`Uploaded ${file.name} (${sizeMb} MB) via ${uploaded.storageLabel}`);
+      setApkFileInputKey((k) => k + 1);
+    } catch (err) {
+      reportError(err, 'Failed to upload .apk file.');
+    } finally {
+      setUploadingApk(false);
+    }
+  };
+
+  const handleSaveAppUpdate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    const cleanVersion = appUpdateVersion.trim().replace(/^v/i, '');
+    if (!cleanVersion || !/^\d+(\.\d+){0,3}$/.test(cleanVersion)) {
+      setError('Enter a valid version number (for example: 1.1.0).');
+      return;
+    }
+    if (appUpdateEnablePopup && !appUpdateApkUrl.trim()) {
+      setError('Upload an .apk file or paste a direct .apk download link before enabling the update popup.');
+      return;
+    }
+
+    setSavingAppUpdate(true);
+    try {
+      const [directOk, serverRes] = await Promise.all([
+        saveAppUpdateDirectToSupabaseTable({
+          version: cleanVersion,
+          releaseNotes: appUpdateNotes,
+          apkUrl: appUpdateApkUrl,
+          enablePopup: appUpdateEnablePopup,
+          forceUpdate: appUpdateForceUpdate,
+        }),
+        apiRequest<{ update?: AppUpdateConfig; savedToSupabaseTable?: boolean; savedToCloudSync?: boolean }>(
+          '/api/admin/app-update',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              version: cleanVersion,
+              releaseNotes: appUpdateNotes,
+              apkUrl: appUpdateApkUrl,
+              enablePopup: appUpdateEnablePopup,
+              forceUpdate: appUpdateForceUpdate,
+            }),
+          }
+        ),
+      ]);
+
+      if (serverRes.update) {
+        setAppUpdateVersion(serverRes.update.version);
+        setAppUpdateNotes(serverRes.update.release_notes);
+        setAppUpdateApkUrl(serverRes.update.apk_url);
+        setAppUpdateEnablePopup(Boolean(serverRes.update.enable_popup));
+        setAppUpdateForceUpdate(Boolean(serverRes.update.force_update));
+        setAppUpdateUpdatedAt(serverRes.update.updated_at);
+      }
+
+      const persistedCloud = directOk || serverRes.savedToSupabaseTable || serverRes.savedToCloudSync;
+      setFeedback(
+        persistedCloud
+          ? `App Update v${cleanVersion} saved and synced to Supabase.`
+          : `App Update v${cleanVersion} saved.`
+      );
+      onDataChanged();
+    } catch (err) {
+      reportError(err, 'Failed to save App Update configuration.');
+    } finally {
+      setSavingAppUpdate(false);
     }
   };
 
@@ -886,10 +1435,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     { id: 'live', label: 'Live Classes', icon: Radio },
     { id: 'notifications', label: 'Notifications', icon: Bell },
     { id: 'students', label: 'Student Activity', icon: Users },
+    { id: 'updates', label: 'App Updates', icon: Smartphone },
   ];
 
   return (
-    <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-slate-50 pb-24">
+    <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 pb-24">
       <header className="sticky top-0 z-30 bg-[#0A192F] text-white border-b border-white/10">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
@@ -940,39 +1490,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         </div>
       </header>
 
-      <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5 space-y-5">
-        {needsPasscodeReauth && (
-          <form
-            onSubmit={handleReauthAdminPasscode}
-            className="rounded-2xl bg-[#0A192F] text-white border border-amber-400/50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-          >
-            <div className="min-w-0">
-              <div className="text-xs font-bold text-amber-400">Admin Cloud Write Verification</div>
-              <div className="text-xs text-slate-300 mt-0.5">
-                Enter your Server Admin Passcode once to re-enable Supabase cloud uploads &amp; edits after app restart.
-              </div>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <input
-                type="password"
-                value={reauthPasscode}
-                onChange={(e) => setReauthPasscode(e.target.value)}
-                placeholder="Server Admin Passcode"
-                className="h-10 px-3 rounded-xl bg-white/10 border border-white/20 text-xs text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-amber-400"
-              />
-              <button
-                type="submit"
-                disabled={reauthing || !reauthPasscode.trim()}
-                className="h-10 px-4 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold shrink-0 disabled:opacity-50"
-              >
-                {reauthing ? 'Verifying...' : 'Verify'}
-              </button>
-            </div>
-          </form>
-        )}
-        {error && (
-          <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 flex items-start gap-2.5 text-xs font-medium text-red-800">
-            <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+      <PullToRefresh
+        onRefresh={async () => {
+          await loadAll(true);
+          onDataChanged();
+          if (selectedStudentId) await openStudentActivity(selectedStudentId);
+        }}
+      >
+        <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5 space-y-5 animate-fadeIn">
+          {error && (
+          <div className="rounded-xl bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 px-4 py-3 flex items-start gap-2.5 text-xs font-medium text-red-800 dark:text-red-200">
+            <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
             <div className="flex-1 min-w-0 break-words">{error}</div>
             <button
               type="button"
@@ -985,8 +1513,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           </div>
         )}
         {feedback && (
-          <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-4 py-3 flex items-start gap-2.5 text-xs font-medium text-emerald-800">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+          <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 px-4 py-3 flex items-start gap-2.5 text-xs font-medium text-emerald-800 dark:text-emerald-200">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
             <div className="flex-1 min-w-0 break-words">{feedback}</div>
             <button
               type="button"
@@ -1011,7 +1539,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       setSelectedStudentId(null);
                       setStudentActivity(null);
                     }}
-                    className="min-h-[40px] px-3.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-[#0A192F] flex items-center gap-1.5 hover:bg-slate-100"
+                    className="min-h-[40px] px-3.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-semibold text-[#0A192F] dark:text-slate-100 flex items-center gap-1.5 hover:bg-slate-100 dark:hover:bg-slate-800"
                   >
                     <ArrowLeft className="w-4 h-4" />
                     <span>Back to All Students</span>
@@ -1029,8 +1557,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </div>
 
                 {loadingActivity && !studentActivity ? (
-                  <div className="bg-white rounded-2xl border border-slate-200 p-10 flex flex-col items-center justify-center gap-2 text-xs text-slate-500">
-                    <Loader2 className="w-5 h-5 animate-spin text-[#0A192F]" />
+                  <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-10 flex flex-col items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                    <Loader2 className="w-5 h-5 animate-spin text-[#0A192F] dark:text-amber-400" />
                     <span>Loading individual student activity from Supabase...</span>
                   </div>
                 ) : studentActivity ? (
@@ -1038,42 +1566,51 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     {/* Individual Student Header Card */}
                     <div className="bg-gradient-to-br from-[#0A192F] to-[#112240] text-white rounded-2xl p-5 border border-[#1B3358] space-y-4">
                       <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <h2 className="font-display text-lg font-bold text-white break-words">
-                              {studentActivity.student.full_name}
-                            </h2>
-                            <span
-                              className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
-                                studentActivity.student.is_active === 1
-                                  ? 'bg-emerald-500/20 text-emerald-300'
-                                  : 'bg-red-500/20 text-red-300'
-                              }`}
-                            >
-                              {studentActivity.student.is_active === 1 ? 'Active' : 'Suspended'}
-                            </span>
-                            <span
-                              className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
-                                studentActivity.student.batch_unlocked === 1
-                                  ? 'bg-amber-400 text-[#0A192F]'
-                                  : 'bg-white/10 text-slate-300'
-                              }`}
-                            >
-                              {studentActivity.student.batch_unlocked === 1 ? 'Batch Unlocked' : 'Batch Locked'}
-                            </span>
-                            {studentActivity.cloudSynced && (
-                              <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-amber-400/20 text-amber-300">
-                                Supabase Synced
+                        <div className="flex items-start gap-3.5 min-w-0 flex-1">
+                          <StudentAvatar
+                            fullName={studentActivity.student.full_name}
+                            avatarUrl={studentActivity.student.avatar_url}
+                            size="lg"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <h2 className="font-display text-lg font-bold text-white break-words">
+                                {studentActivity.student.full_name}
+                              </h2>
+                              <span
+                                className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
+                                  studentActivity.student.is_active === 1
+                                    ? 'bg-emerald-500/20 text-emerald-300'
+                                    : 'bg-red-500/20 text-red-300'
+                                }`}
+                              >
+                                {studentActivity.student.is_active === 1 ? 'Active' : 'Suspended'}
                               </span>
-                            )}
-                          </div>
-                          <div className="text-xs text-slate-300 mt-1 tabular-nums break-all">
-                            {studentActivity.student.student_code} · +91 {studentActivity.student.mobile}
-                            {studentActivity.student.email ? ` · ${studentActivity.student.email}` : ''}
-                          </div>
-                          <div className="text-[11px] text-slate-400 mt-0.5">
-                            {studentActivity.student.batch_name || 'Prime Study'} · Class {studentActivity.student.class_name} · Joined{' '}
-                            {new Date(studentActivity.student.created_at).toLocaleDateString()}
+                              <span
+                                className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
+                                  studentActivity.student.batch_unlocked === 1
+                                    ? 'bg-amber-400 text-[#0A192F]'
+                                    : 'bg-white/10 text-slate-300'
+                                }`}
+                              >
+                                {studentActivity.student.batch_unlocked === 1 ? 'Batch Unlocked' : 'Batch Locked'}
+                              </span>
+                              {studentActivity.cloudSynced && (
+                                <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-amber-400/20 text-amber-300">
+                                  Supabase Synced
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-xs text-slate-300 mt-1 tabular-nums break-all">
+                              {studentActivity.student.student_code} · +91 {studentActivity.student.mobile}
+                              {studentActivity.student.email ? ` · ${studentActivity.student.email}` : ''}
+                            </div>
+                            <div className="text-[11px] text-slate-400 mt-0.5">
+                              {studentActivity.student.batch_name && !/^prime\s*study$/i.test(studentActivity.student.batch_name.trim())
+                                ? studentActivity.student.batch_name
+                                : 'Abhay Batch'} · Class {studentActivity.student.class_name} · Joined{' '}
+                              {new Date(studentActivity.student.created_at).toLocaleDateString()}
+                            </div>
                           </div>
                         </div>
 
@@ -1124,50 +1661,50 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     </div>
 
                     {/* Section A: Lectures Watched */}
-                    <section className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
-                      <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 flex items-center justify-between gap-2">
+                    <section className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+                      <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
-                          <Video className="w-4 h-4 text-[#0A192F]" />
-                          <h3 className="font-display text-sm font-bold text-[#0A192F]">
+                          <Video className="w-4 h-4 text-[#0A192F] dark:text-amber-400" />
+                          <h3 className="font-display text-sm font-bold text-[#0A192F] dark:text-white">
                             Lectures Watched ({studentActivity.watchedLectures.length})
                           </h3>
                         </div>
                       </div>
                       {studentActivity.watchedLectures.length === 0 ? (
-                        <div className="p-6 text-center text-xs text-slate-500">
+                        <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
                           This student has not watched any lectures yet.
                         </div>
                       ) : (
-                        <div className="divide-y divide-slate-100">
+                        <div className="divide-y divide-slate-100 dark:divide-slate-800">
                           {studentActivity.watchedLectures.map((lec) => (
                             <div key={lec.material_id} className="p-4 space-y-2">
                               <div className="flex flex-wrap items-start justify-between gap-2">
                                 <div className="min-w-0 flex-1">
-                                  <div className="text-[11px] font-semibold text-amber-700">
+                                  <div className="text-[11px] font-semibold text-amber-700 dark:text-amber-400">
                                     {lec.subject} · Ch. {lec.chapter_number}
                                     {lec.teacher_name ? ` · ${lec.teacher_name}` : ''}
                                   </div>
-                                  <div className="text-sm font-bold text-[#0A192F] break-words mt-0.5">
+                                  <div className="text-sm font-bold text-[#0A192F] dark:text-white break-words mt-0.5">
                                     {lec.title}
                                   </div>
                                 </div>
                                 <span
                                   className={`text-[11px] font-bold px-2.5 py-1 rounded-lg shrink-0 ${
                                     lec.completed
-                                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                      : 'bg-amber-50 text-amber-800 border border-amber-200'
+                                      ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
+                                      : 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
                                   }`}
                                 >
                                   {lec.completed ? 'Completed' : `${lec.progress_percent}% Watched`}
                                 </span>
                               </div>
-                              <div className="w-full h-1.5 rounded-full bg-slate-100 overflow-hidden">
+                              <div className="w-full h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
                                 <div
-                                  className={`h-full rounded-full ${lec.completed ? 'bg-emerald-600' : 'bg-[#0A192F]'}`}
+                                  className={`h-full rounded-full ${lec.completed ? 'bg-emerald-600' : 'bg-[#0A192F] dark:bg-amber-400'}`}
                                   style={{ width: `${lec.progress_percent}%` }}
                                 />
                               </div>
-                              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 tabular-nums">
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                                 <span>
                                   Watch time: {formatDurationLabel(lec.watched_seconds)}
                                   {lec.duration_seconds > 0 ? ` / ${formatDurationLabel(lec.duration_seconds)}` : ''}
@@ -1181,27 +1718,27 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     </section>
 
                     {/* Section B: Tests Attempted & Scores */}
-                    <section className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
-                      <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 flex items-center gap-2">
-                        <Award className="w-4 h-4 text-amber-600" />
-                        <h3 className="font-display text-sm font-bold text-[#0A192F]">
+                    <section className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+                      <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 flex items-center gap-2">
+                        <Award className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                        <h3 className="font-display text-sm font-bold text-[#0A192F] dark:text-white">
                           Tests Attempted &amp; Scores ({studentActivity.testAttempts.length})
                         </h3>
                       </div>
                       {studentActivity.testAttempts.length === 0 ? (
-                        <div className="p-6 text-center text-xs text-slate-500">
+                        <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
                           This student has not attempted any tests yet.
                         </div>
                       ) : (
-                        <div className="divide-y divide-slate-100">
+                        <div className="divide-y divide-slate-100 dark:divide-slate-800">
                           {studentActivity.testAttempts.map((att) => (
                             <div key={att.id} className="p-4 flex flex-wrap items-center justify-between gap-3">
                               <div className="min-w-0 flex-1">
-                                <div className="text-[11px] font-semibold text-amber-700">{att.subject || 'Test'}</div>
-                                <div className="text-sm font-bold text-[#0A192F] break-words mt-0.5">
+                                <div className="text-[11px] font-semibold text-amber-700 dark:text-amber-400">{att.subject || 'Test'}</div>
+                                <div className="text-sm font-bold text-[#0A192F] dark:text-white break-words mt-0.5">
                                   {att.test_title}
                                 </div>
-                                <div className="text-[11px] text-slate-500 mt-1 flex flex-wrap items-center gap-3 tabular-nums">
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 flex flex-wrap items-center gap-3 tabular-nums">
                                   <span>Correct: {att.correct_count}</span>
                                   <span>Wrong: {att.wrong_count}</span>
                                   <span className="inline-flex items-center gap-1">
@@ -1212,12 +1749,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                 </div>
                               </div>
                               <div className="text-right shrink-0">
-                                <div className="font-display text-base font-bold text-[#0A192F] tabular-nums">
+                                <div className="font-display text-base font-bold text-[#0A192F] dark:text-white tabular-nums">
                                   {att.score}/{att.total_marks}
                                 </div>
                                 <div
                                   className={`text-[11px] font-bold tabular-nums ${
-                                    att.percentage >= 60 ? 'text-emerald-700' : 'text-amber-700'
+                                    att.percentage >= 60 ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'
                                   }`}
                                 >
                                   {att.percentage}%
@@ -1230,34 +1767,136 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     </section>
 
                     {/* Section C: DPPs Completed */}
-                    <section className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
-                      <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 flex items-center gap-2">
-                        <CheckSquare className="w-4 h-4 text-emerald-700" />
-                        <h3 className="font-display text-sm font-bold text-[#0A192F]">
+                    <section className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+                      <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 flex items-center gap-2">
+                        <CheckSquare className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
+                        <h3 className="font-display text-sm font-bold text-[#0A192F] dark:text-white">
                           DPPs Completed ({studentActivity.completedDpps.length})
                         </h3>
                       </div>
                       {studentActivity.completedDpps.length === 0 ? (
-                        <div className="p-6 text-center text-xs text-slate-500">
+                        <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
                           This student has not marked any DPPs completed yet.
                         </div>
                       ) : (
-                        <div className="divide-y divide-slate-100">
+                        <div className="divide-y divide-slate-100 dark:divide-slate-800">
                           {studentActivity.completedDpps.map((dpp) => (
                             <div key={dpp.material_id} className="p-4 flex flex-wrap items-center justify-between gap-3">
                               <div className="min-w-0 flex-1">
-                                <div className="text-[11px] font-semibold text-emerald-700">
+                                <div className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
                                   {dpp.subject} · Ch. {dpp.chapter_number}
                                 </div>
-                                <div className="text-sm font-bold text-[#0A192F] break-words mt-0.5">
+                                <div className="text-sm font-bold text-[#0A192F] dark:text-white break-words mt-0.5">
                                   {dpp.title}
                                 </div>
                               </div>
-                              <div className="text-[11px] text-slate-500 tabular-nums shrink-0">
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
                                 Completed {new Date(dpp.completed_at).toLocaleDateString()}
                               </div>
                             </div>
                           ))}
+                        </div>
+                      )}
+                    </section>
+
+                    {/* Section D: Support Tickets & Admin Replies */}
+                    <section className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+                      <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <MessageSquare className="w-4 h-4 text-[#0A192F] dark:text-amber-400" />
+                          <h3 className="font-display text-sm font-bold text-[#0A192F] dark:text-white">
+                            Support Tickets &amp; Replies ({(studentActivity.supportTickets || []).length})
+                          </h3>
+                        </div>
+                      </div>
+                      {!studentActivity.supportTickets || studentActivity.supportTickets.length === 0 ? (
+                        <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                          This student has not raised any support tickets yet.
+                        </div>
+                      ) : (
+                        <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                          {studentActivity.supportTickets.map((tkt) => {
+                            const draftVal = ticketReplyDrafts[tkt.id] ?? tkt.admin_reply ?? '';
+                            const isBusy = ticketBusyId === tkt.id;
+                            const isResolved = tkt.status === 'Resolved';
+                            return (
+                              <div key={tkt.id} className="p-4 space-y-3">
+                                <div className="flex flex-wrap items-start justify-between gap-2">
+                                  <div className="min-w-0 flex-1">
+                                    <div className="text-sm font-bold text-[#0A192F] dark:text-white break-words">{tkt.subject}</div>
+                                    <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                                      Submitted {new Date(tkt.created_at).toLocaleString()}
+                                    </div>
+                                  </div>
+                                  <span
+                                    className={`text-[11px] font-bold px-2.5 py-0.5 rounded-md border shrink-0 ${
+                                      isResolved
+                                        ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                                        : tkt.status === 'Replied'
+                                          ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800'
+                                          : 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                                    }`}
+                                  >
+                                    {isResolved ? 'Solved' : tkt.status}
+                                  </span>
+                                </div>
+                                <p className="text-xs text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-xl p-3 leading-relaxed break-words">
+                                  {tkt.message}
+                                </p>
+                                {tkt.admin_reply && (
+                                  <div className="text-xs bg-emerald-50/70 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-xl p-3 space-y-1">
+                                    <div className="font-semibold text-emerald-800 dark:text-emerald-300">
+                                      Sent Admin Reply
+                                      {tkt.replied_at ? ` · ${new Date(tkt.replied_at).toLocaleString()}` : ''}
+                                    </div>
+                                    <p className="text-slate-700 dark:text-slate-200 break-words">{tkt.admin_reply}</p>
+                                  </div>
+                                )}
+                                <div className="space-y-2">
+                                  <textarea
+                                    rows={2}
+                                    value={draftVal}
+                                    onChange={(e) =>
+                                      setTicketReplyDrafts((prev) => ({ ...prev, [tkt.id]: e.target.value }))
+                                    }
+                                    placeholder="Write reply message to student..."
+                                    className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-white"
+                                  />
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => handleReplySupportTicket(tkt)}
+                                      className="min-h-[36px] px-3.5 rounded-xl bg-[#0A192F] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                                    >
+                                      {isBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5 text-amber-400" />}
+                                      <span>{tkt.admin_reply ? 'Update Reply' : 'Send Reply'}</span>
+                                    </button>
+                                    {!isResolved ? (
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={() => handleReplySupportTicket(tkt, { markResolved: true })}
+                                        className="min-h-[36px] px-3.5 rounded-xl bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-emerald-800 disabled:opacity-50"
+                                      >
+                                        <CheckCircle2 className="w-3.5 h-3.5" />
+                                        <span>Reply &amp; Mark Solved</span>
+                                      </button>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={() => handleReplySupportTicket(tkt, { nextStatus: 'Open' })}
+                                        className="min-h-[36px] px-3.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50"
+                                      >
+                                        Reopen Ticket
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })}
                         </div>
                       )}
                     </section>
@@ -1266,6 +1905,180 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
             ) : (
               <>
+                {/* Support Tickets Inbox in Student Activity */}
+                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+                  <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <MessageSquare className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                      <span className="font-display text-sm font-bold text-[#0A192F] dark:text-white">
+                        Student Support Tickets ({supportTickets.filter((t) => t.status !== 'Resolved').length} Active · {supportTickets.length} Total)
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {[
+                        { id: 'all' as const, label: 'All' },
+                        { id: 'open' as const, label: 'Open / Replied' },
+                        { id: 'resolved' as const, label: 'Solved' },
+                      ].map((f) => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          onClick={() => setTicketFilter(f.id)}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition ${
+                            ticketFilter === f.id
+                              ? 'bg-[#0A192F] text-amber-400 border-[#0A192F] dark:border-amber-400'
+                              : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-slate-300'
+                          }`}
+                        >
+                          {f.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  {(() => {
+                    const filteredTickets = supportTickets.filter((t) => {
+                      if (ticketFilter === 'open') return t.status !== 'Resolved';
+                      if (ticketFilter === 'resolved') return t.status === 'Resolved';
+                      return true;
+                    });
+                    if (filteredTickets.length === 0) {
+                      return (
+                        <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                          {supportTickets.length === 0
+                            ? 'No student support tickets submitted yet.'
+                            : 'No tickets match this filter.'}
+                        </div>
+                      );
+                    }
+                    return (
+                      <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-[520px] overflow-y-auto">
+                        {filteredTickets.map((tkt) => {
+                          const draftVal = ticketReplyDrafts[tkt.id] ?? tkt.admin_reply ?? '';
+                          const isBusy = ticketBusyId === tkt.id;
+                          const isResolved = tkt.status === 'Resolved';
+                          return (
+                            <div key={tkt.id} className="p-4 space-y-3">
+                              <div className="flex flex-wrap items-start justify-between gap-2">
+                                <div className="flex items-start gap-3 min-w-0 flex-1">
+                                  <StudentAvatar
+                                    fullName={tkt.student_name || 'Student'}
+                                    avatarUrl={tkt.student_avatar_url}
+                                    size="sm"
+                                  />
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <span className="font-bold text-xs text-[#0A192F] dark:text-white truncate">
+                                        {tkt.student_name || 'Student'}
+                                      </span>
+                                      {tkt.student_code && (
+                                        <span className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
+                                          {tkt.student_code}
+                                        </span>
+                                      )}
+                                      {tkt.student_mobile && (
+                                        <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                                          +91 {tkt.student_mobile}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="text-sm font-bold text-[#0A192F] dark:text-white mt-0.5 break-words">
+                                      {tkt.subject}
+                                    </div>
+                                    <div className="text-[11px] text-slate-400 dark:text-slate-500 tabular-nums">
+                                      {new Date(tkt.created_at).toLocaleString()}
+                                    </div>
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <span
+                                    className={`text-[11px] font-bold px-2.5 py-0.5 rounded-md border ${
+                                      isResolved
+                                        ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                                        : tkt.status === 'Replied'
+                                          ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800'
+                                          : 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                                    }`}
+                                  >
+                                    {isResolved ? 'Solved' : tkt.status}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => openStudentActivity(tkt.user_id)}
+                                    className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-[11px] font-semibold text-[#0A192F] dark:text-slate-200"
+                                  >
+                                    View Profile
+                                  </button>
+                                </div>
+                              </div>
+
+                              <p className="text-xs text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-xl p-3 leading-relaxed break-words">
+                                {tkt.message}
+                              </p>
+
+                              {tkt.admin_reply && (
+                                <div className="text-xs bg-emerald-50/70 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-xl p-3 space-y-1">
+                                  <div className="font-semibold text-emerald-800 dark:text-emerald-300">
+                                    Admin Reply
+                                    {tkt.replied_at ? ` · ${new Date(tkt.replied_at).toLocaleString()}` : ''}
+                                  </div>
+                                  <p className="text-slate-700 dark:text-slate-200 break-words">{tkt.admin_reply}</p>
+                                </div>
+                              )}
+
+                              <div className="space-y-2">
+                                <textarea
+                                  rows={2}
+                                  value={draftVal}
+                                  onChange={(e) =>
+                                    setTicketReplyDrafts((prev) => ({ ...prev, [tkt.id]: e.target.value }))
+                                  }
+                                  placeholder="Reply to solve this student's problem..."
+                                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-white"
+                                />
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => handleReplySupportTicket(tkt)}
+                                    className="min-h-[36px] px-3.5 rounded-xl bg-[#0A192F] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                                  >
+                                    {isBusy ? (
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                    ) : (
+                                      <Send className="w-3.5 h-3.5 text-amber-400" />
+                                    )}
+                                    <span>{tkt.admin_reply ? 'Update Reply' : 'Send Reply'}</span>
+                                  </button>
+                                  {!isResolved ? (
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => handleReplySupportTicket(tkt, { markResolved: true })}
+                                      className="min-h-[36px] px-3.5 rounded-xl bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-emerald-800 disabled:opacity-50"
+                                    >
+                                      <CheckCircle2 className="w-3.5 h-3.5" />
+                                      <span>Reply &amp; Mark Solved</span>
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => handleReplySupportTicket(tkt, { nextStatus: 'Open' })}
+                                      className="min-h-[36px] px-3.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50"
+                                    >
+                                      Reopen Ticket
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
+                </div>
+
                 <div className="flex flex-wrap items-center gap-2">
                   <form onSubmit={searchStudents} className="flex flex-1 min-w-[240px] gap-2">
                     <div className="relative flex-1 min-w-0">
@@ -1275,12 +2088,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         value={searchQ}
                         onChange={(e) => setSearchQ(e.target.value)}
                         placeholder="Search by student name, mobile, or ID..."
-                        className="w-full min-w-0 h-11 pl-10 pr-3 rounded-xl bg-white border border-slate-200 text-sm"
+                        className="w-full min-w-0 h-11 pl-10 pr-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white text-sm"
                       />
                     </div>
                     <button
                       type="submit"
-                      className="px-4 sm:px-5 rounded-xl bg-[#0A192F] text-white text-xs font-semibold shrink-0"
+                      className="px-4 sm:px-5 rounded-xl bg-[#0A192F] dark:bg-slate-800 text-white text-xs font-semibold shrink-0"
                     >
                       Search
                     </button>
@@ -1297,56 +2110,72 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   </button>
                 </div>
 
-                <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
-                  <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-display text-sm font-bold text-[#0A192F]">
+                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+                  <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-display text-sm font-bold text-[#0A192F] dark:text-white">
                       Registered Students — Individual Activity ({students.length})
                     </span>
-                    <span className="text-[11px] font-semibold text-slate-500">
+                    <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
                       {studentsCloudSynced ? 'Synced with Supabase' : 'Individual Student Records'}
                     </span>
                   </div>
                   {students.length === 0 ? (
-                    <div className="p-8 text-center text-xs text-slate-500">No students registered yet.</div>
+                    <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">No students registered yet.</div>
                   ) : (
-                    <div className="divide-y divide-slate-100">
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800">
                       {students.map((s) => (
                         <div key={s.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                          <div className="min-w-0 flex-1 space-y-1.5">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-semibold text-sm text-[#0A192F] break-words">{s.full_name}</span>
-                              <span
-                                className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
-                                  s.is_active === 1
-                                    ? 'bg-emerald-50 text-emerald-700'
-                                    : 'bg-red-50 text-red-700'
-                                }`}
-                              >
-                                {s.is_active === 1 ? 'Active' : 'Suspended'}
-                              </span>
-                              <span
-                                className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
-                                  s.batch_unlocked === 1
-                                    ? 'bg-amber-100 text-amber-800'
-                                    : 'bg-slate-100 text-slate-600'
-                                }`}
-                              >
-                                {s.batch_unlocked === 1 ? 'Unlocked' : 'Locked'}
-                              </span>
-                            </div>
-                            <div className="text-xs text-slate-500 tabular-nums break-all">
-                              {s.student_code} · +91 {s.mobile} {s.email ? `· ${s.email}` : ''}
-                            </div>
-                            <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px] tabular-nums">
-                              <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 font-medium">
-                                Lectures Watched: {s.watched_lectures_count ?? s.completed_lectures} ({s.completed_lectures} done)
-                              </span>
-                              <span className="px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 font-medium">
-                                Tests Attempted: {s.test_attempts_count} ({s.avg_test_score_percent ?? 0}% avg)
-                              </span>
-                              <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-800 font-medium">
-                                DPPs Completed: {s.completed_dpps_count ?? 0}
-                              </span>
+                          <div className="flex items-start gap-3 min-w-0 flex-1">
+                            <StudentAvatar fullName={s.full_name} avatarUrl={s.avatar_url} size="md" />
+                            <div className="min-w-0 flex-1 space-y-1.5">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-semibold text-sm text-[#0A192F] dark:text-white break-words">{s.full_name}</span>
+                                <span
+                                  className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
+                                    s.is_active === 1
+                                      ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                                      : 'bg-red-50 dark:bg-red-950/60 text-red-700 dark:text-red-300'
+                                  }`}
+                                >
+                                  {s.is_active === 1 ? 'Active' : 'Suspended'}
+                                </span>
+                                <span
+                                  className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
+                                    s.batch_unlocked === 1
+                                      ? 'bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300'
+                                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                                  }`}
+                                >
+                                  {s.batch_unlocked === 1 ? 'Unlocked' : 'Locked'}
+                                </span>
+                              </div>
+                              <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums break-all">
+                                {s.student_code} · +91 {s.mobile} {s.email ? `· ${s.email}` : ''}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px] tabular-nums">
+                                <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-medium">
+                                  Lectures Watched: {s.watched_lectures_count ?? s.completed_lectures} ({s.completed_lectures} done)
+                                </span>
+                                <span className="px-2 py-0.5 rounded-md bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 font-medium">
+                                  Tests Attempted: {s.test_attempts_count} ({s.avg_test_score_percent ?? 0}% avg)
+                                </span>
+                                <span className="px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 font-medium">
+                                  DPPs Completed: {s.completed_dpps_count ?? 0}
+                                </span>
+                                {(s.total_tickets_count ?? 0) > 0 && (
+                                  <span
+                                    className={`px-2 py-0.5 rounded-md font-semibold ${
+                                      (s.open_tickets_count ?? 0) > 0
+                                        ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800'
+                                        : 'bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800'
+                                    }`}
+                                  >
+                                    {(s.open_tickets_count ?? 0) > 0
+                                      ? `${s.open_tickets_count} Active Ticket${s.open_tickets_count === 1 ? '' : 's'}`
+                                      : `${s.total_tickets_count} Ticket${s.total_tickets_count === 1 ? '' : 's'} Solved`}
+                                  </span>
+                                )}
+                              </div>
                             </div>
                           </div>
 
@@ -1365,8 +2194,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               onClick={() => toggleStudentStatus(s)}
                               className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold border disabled:opacity-50 ${
                                 s.is_active === 1
-                                  ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                                  : 'bg-red-50 border-red-200 text-red-700'
+                                  ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                                  : 'bg-red-50 dark:bg-red-950/50 border-red-200 dark:border-red-800 text-red-700 dark:text-red-300'
                               }`}
                             >
                               {s.is_active === 1 ? 'Suspend' : 'Activate'}
@@ -1385,67 +2214,85 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         {/* 2. COURSE MANAGEMENT */}
         {tab === 'course' && (
           <div className="grid lg:grid-cols-2 gap-6">
-            <form onSubmit={handleSaveCourse} className="min-w-0 bg-white rounded-2xl border border-slate-200 p-4 sm:p-6 space-y-4">
+            <form onSubmit={handleSaveCourse} className="min-w-0 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-6 space-y-4">
               <div className="flex items-center justify-between gap-2">
-                <h2 className="font-display text-base font-bold text-[#0A192F]">
+                <h2 className="font-display text-base font-bold text-[#0A192F] dark:text-white">
                   {editingCourseId ? 'Edit Course' : 'Add New Course'}
                 </h2>
                 {editingCourseId && (
                   <button
                     type="button"
                     onClick={resetCourseForm}
-                    className="text-xs font-semibold text-slate-500 hover:text-[#0A192F]"
+                    className="text-xs font-semibold text-slate-500 dark:text-slate-400 hover:text-[#0A192F] dark:hover:text-white"
                   >
                     Cancel Edit
                   </button>
                 )}
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Course / Batch Name</label>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Course / Batch Name</label>
                 <input
                   type="text"
                   required
                   value={courseTitle}
                   onChange={(e) => setCourseTitle(e.target.value)}
                   placeholder="Enter course title"
-                  className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                  className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm"
                 />
               </div>
               <div className="grid sm:grid-cols-2 gap-4">
                 <div className="min-w-0">
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Class</label>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Class</label>
                   <input
                     type="text"
                     required
                     value={courseClass}
                     onChange={(e) => setCourseClass(e.target.value)}
                     placeholder="e.g., 10th"
-                    className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                    className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm"
                   />
                 </div>
                 <div className="min-w-0">
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Academic Session</label>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Academic Session</label>
                   <input
                     type="text"
                     value={courseSession}
                     onChange={(e) => setCourseSession(e.target.value)}
                     placeholder="e.g., 2026-27 (optional)"
-                    className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                    className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm"
                   />
                 </div>
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Course Description</label>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Course Description</label>
                 <textarea
                   rows={3}
                   value={courseDesc}
                   onChange={(e) => setCourseDesc(e.target.value)}
                   placeholder="Describe the subjects and materials covered in this course..."
-                  className="w-full min-w-0 p-3.5 rounded-xl border border-slate-200 text-sm"
+                  className="w-full min-w-0 p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm"
                 />
               </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Access Key (Optional — leave blank for Free Course)
+                </label>
+                <div className="relative">
+                  <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={courseAccessKey}
+                    onChange={(e) => setCourseAccessKey(e.target.value)}
+                    placeholder="Leave blank for Free Course, or enter key (e.g. ABHAY2027)"
+                    className="w-full min-w-0 h-11 pl-10 pr-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm font-mono"
+                  />
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                  If left blank, this course will be visible as a Free Course for all students. If set, students must enter this exact Access Key to unlock it.
+                </p>
+              </div>
               <div className="min-w-0">
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Optional Course Banner Image
                 </label>
                 <input
@@ -1453,13 +2300,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   type="file"
                   accept="image/png,image/jpeg,image/webp"
                   onChange={handleBannerUpload}
-                  className="w-full max-w-full text-xs text-slate-600 file:mr-2.5 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-[#0A192F] file:text-white file:text-xs file:font-semibold"
+                  className="w-full max-w-full text-xs text-slate-600 dark:text-slate-300 file:mr-2.5 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-[#0A192F] file:text-white file:text-xs file:font-semibold"
                 />
               </div>
               <button
                 type="submit"
                 disabled={isSavingCourse}
-                className="w-full h-11 rounded-xl bg-[#0A192F] text-amber-400 text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-60"
+                className="w-full h-11 rounded-xl bg-[#0A192F] dark:bg-amber-400 text-amber-400 dark:text-[#0A192F] text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-60"
               >
                 {isSavingCourse ? (
                   <>
@@ -1475,26 +2322,39 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </button>
             </form>
 
-            <div className="min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[600px]">
-              <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 font-display text-sm font-bold text-[#0A192F]">
+            <div className="min-w-0 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col max-h-[600px]">
+              <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 font-display text-sm font-bold text-[#0A192F] dark:text-white">
                 Courses ({courses.length})
               </div>
-              <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
+              <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
                 {courses.length === 0 ? (
-                  <div className="p-8 text-center text-xs text-slate-500">
+                  <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
                     No courses created yet. Use the form to add your first course.
                   </div>
                 ) : (
                   courses.map((c) => (
                     <div key={c.id} className="p-4 flex items-start justify-between gap-3">
                       <div className="min-w-0 flex-1">
-                        <div className="text-[11px] font-semibold text-amber-600 truncate">
-                          Class {c.class_name}
-                          {c.academic_session ? ` · Session ${c.academic_session}` : ''}
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[11px] font-semibold text-amber-600 dark:text-amber-400 truncate">
+                            Class {c.class_name}
+                            {c.academic_session ? ` · Session ${c.academic_session}` : ''}
+                          </span>
+                          {c.has_access_key ? (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300">
+                              <Lock className="w-3 h-3" />
+                              <span>Key Protected</span>
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300">
+                              <CheckCircle2 className="w-3 h-3" />
+                              <span>Free Course</span>
+                            </span>
+                          )}
                         </div>
-                        <div className="text-sm font-bold text-[#0A192F] break-words mt-0.5">{c.title}</div>
+                        <div className="text-sm font-bold text-[#0A192F] dark:text-white break-words mt-0.5">{c.title}</div>
                         {c.description && (
-                          <p className="text-xs text-slate-500 mt-1 line-clamp-2 break-words">{c.description}</p>
+                          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 line-clamp-2 break-words">{c.description}</p>
                         )}
                       </div>
                       <div className="flex items-center gap-1 shrink-0">
@@ -1502,7 +2362,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           type="button"
                           onClick={() => handleEditCourse(c)}
                           aria-label="Edit course"
-                          className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-[#0A192F] hover:bg-slate-100"
+                          className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-[#0A192F] dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
                         >
                           <Edit3 className="w-4 h-4" />
                         </button>
@@ -1511,7 +2371,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           disabled={busyId === c.id}
                           onClick={() => handleDeleteCourse(c.id)}
                           aria-label="Delete course"
-                          className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-red-600 hover:bg-red-50 disabled:opacity-50"
+                          className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/50 disabled:opacity-50"
                         >
                           <Trash2 className="w-4 h-4" />
                         </button>
@@ -1527,9 +2387,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         {/* 3. CONTENT MANAGEMENT */}
         {tab === 'content' && (
           <div className="grid lg:grid-cols-2 gap-6">
-            <form onSubmit={handleSaveMaterial} noValidate className="min-w-0 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3.5 shadow-sm">
+            <form onSubmit={handleSaveMaterial} noValidate className="min-w-0 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3.5 shadow-sm">
               <div className="flex items-center justify-between gap-2">
-                <h2 className="font-display text-base font-bold text-[#0A192F]">
+                <h2 className="font-display text-base font-bold text-[#0A192F] dark:text-white">
                   {editingMaterialId ? 'Edit Study Content' : 'Add Study Content'}
                 </h2>
                 <div className="flex items-center gap-2">
@@ -1537,23 +2397,23 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     <button
                       type="button"
                       onClick={resetMaterialForm}
-                      className="text-xs font-semibold text-slate-500 hover:text-[#0A192F]"
+                      className="text-xs font-semibold text-slate-500 dark:text-slate-400 hover:text-[#0A192F] dark:hover:text-white"
                     >
                       Cancel Edit
                     </button>
                   )}
-                  <span className="text-[11px] font-medium text-slate-500">
+                  <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
                     {matCategory === 'lectures' ? 'Video Lecture' : 'Library Material'}
                   </span>
                 </div>
               </div>
 
               {materialError && (
-                <div className="rounded-xl bg-red-50 border border-red-200 p-3.5 flex items-start gap-2.5 text-red-800 text-xs">
-                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <div className="rounded-xl bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 p-3.5 flex items-start gap-2.5 text-red-800 dark:text-red-200 text-xs">
+                  <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
                   <div className="flex-1 min-w-0">
-                    <p className="font-semibold text-red-900">Publishing Failed</p>
-                    <p className="mt-0.5 text-red-700 break-words leading-relaxed">{materialError}</p>
+                    <p className="font-semibold">Publishing Failed</p>
+                    <p className="mt-0.5 break-words leading-relaxed">{materialError}</p>
                   </div>
                   <button
                     type="button"
@@ -1567,11 +2427,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               )}
 
               {materialSuccess && (
-                <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3.5 flex items-start gap-2.5 text-emerald-800 text-xs">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 p-3.5 flex items-start gap-2.5 text-emerald-800 dark:text-emerald-200 text-xs">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
                   <div className="flex-1 min-w-0">
-                    <p className="font-semibold text-emerald-900">Synced to Supabase Cloud!</p>
-                    <p className="mt-0.5 text-emerald-700 break-words leading-relaxed">{materialSuccess}</p>
+                    <p className="font-semibold">Synced to Supabase Cloud!</p>
+                    <p className="mt-0.5 break-words leading-relaxed">{materialSuccess}</p>
                   </div>
                   <button
                     type="button"
@@ -1586,14 +2446,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
               {courses.length > 0 && (
                 <div className="min-w-0">
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Target Course / Batch</label>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Target Course / Batch</label>
                   <select
                     value={matCourseId}
                     onChange={(e) => {
                       setMatCourseId(e.target.value);
+                      setMatFolderId('');
                       setValidationErrors((prev) => ({ ...prev, course: '' }));
                     }}
-                    className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 text-sm bg-white"
+                    className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-sm bg-white dark:bg-slate-800 dark:text-white"
                   >
                     <option value="">All Courses / General Library</option>
                     {courses.map((c) => (
@@ -1607,14 +2468,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
               <div className="grid sm:grid-cols-2 gap-3">
                 <div className="min-w-0">
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Content Category *</label>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Content Category *</label>
                   <select
                     value={matCategory}
                     onChange={(e) => {
                       setMatCategory(e.target.value as MaterialCategory);
+                      setMatFolderId('');
                       setValidationErrors({});
                     }}
-                    className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 text-sm bg-white font-medium"
+                    className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-sm bg-white dark:bg-slate-800 dark:text-white font-medium"
                   >
                     {CATEGORIES.map((c) => (
                       <option key={c.value} value={c.value}>
@@ -1624,7 +2486,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   </select>
                 </div>
                 <div className="min-w-0">
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Subject / Batch *
                   </label>
                   <input
@@ -1637,10 +2499,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       }
                     }}
                     placeholder="e.g. Science, Mathematics, English"
-                    className={`w-full min-w-0 h-11 px-3.5 rounded-xl border text-sm transition-colors ${
+                    className={`w-full min-w-0 h-11 px-3.5 rounded-xl border text-sm transition-colors bg-white dark:bg-slate-800 dark:text-white ${
                       validationErrors.subject
                         ? 'border-red-500 bg-red-50/20 ring-1 ring-red-400 focus:outline-none'
-                        : 'border-slate-200 focus:border-[#0A192F]'
+                        : 'border-slate-200 dark:border-slate-700 focus:border-[#0A192F]'
                     }`}
                   />
                   {validationErrors.subject && (
@@ -1649,8 +2511,83 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </div>
               </div>
 
+              {/* Nested Course Module Folder Picker + Inline Creator */}
+              {matCategory !== 'downloads' && (
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-bold text-[#0A192F] dark:text-white flex items-center gap-1.5">
+                      <Folder className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                      <span>Module Folder / Subfolder (Optional)</span>
+                    </label>
+                    <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">Unlimited Nesting</span>
+                  </div>
+                  <select
+                    value={matFolderId}
+                    onChange={(e) => setMatFolderId(e.target.value)}
+                    className="w-full min-w-0 h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs bg-white dark:bg-slate-900 dark:text-white"
+                  >
+                    <option value="">Root (Top Level of {CATEGORIES.find((c) => c.value === matCategory)?.label})</option>
+                    {buildFolderTreeOptions(adminFolders).map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-0.5">
+                    <select
+                      value={modFolderParentId}
+                      onChange={(e) => setModFolderParentId(e.target.value)}
+                      className="sm:col-span-5 h-9 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs bg-white dark:bg-slate-900 dark:text-white"
+                      aria-label="Parent folder for new folder"
+                    >
+                      <option value="">Inside: Root Level</option>
+                      {buildFolderTreeOptions(adminFolders).map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          Inside: {opt.label.trim()}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="text"
+                      value={newModFolderTitle}
+                      onChange={(e) => setNewModFolderTitle(e.target.value)}
+                      placeholder="New folder or subfolder name..."
+                      className="sm:col-span-5 h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs bg-white dark:bg-slate-900 dark:text-white"
+                    />
+                    <button
+                      type="button"
+                      disabled={creatingModFolder || !newModFolderTitle.trim()}
+                      onClick={handleCreateModuleFolder}
+                      className="sm:col-span-2 h-9 px-3 rounded-lg bg-[#0A192F] text-amber-400 text-xs font-bold inline-flex items-center justify-center gap-1 disabled:opacity-50"
+                    >
+                      {creatingModFolder ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FolderPlus className="w-3.5 h-3.5" />}
+                      <span>Add</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Downloads Library Nested Folder Assignment */}
+              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-2">
+                <label className="block text-xs font-bold text-[#0A192F] dark:text-white">
+                  Downloads Page Folder (Optional — Mirror on Student My Downloads)
+                </label>
+                <select
+                  value={matDownloadFolderId}
+                  onChange={(e) => setMatDownloadFolderId(e.target.value)}
+                  className="w-full min-w-0 h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs bg-white dark:bg-slate-900 dark:text-white"
+                >
+                  <option value="">None (Show by module category only)</option>
+                  {buildFolderTreeOptions(downloadFolders).map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Resource Title *</label>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Resource Title *</label>
                 <input
                   type="text"
                   value={matTitle}
@@ -1661,10 +2598,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     }
                   }}
                   placeholder="e.g. Chapter 1: Chemical Reactions and Equations (Full Lecture)"
-                  className={`w-full min-w-0 h-11 px-4 rounded-xl border text-sm transition-colors ${
+                  className={`w-full min-w-0 h-11 px-4 rounded-xl border text-sm transition-colors bg-white dark:bg-slate-800 dark:text-white ${
                     validationErrors.title
                       ? 'border-red-500 bg-red-50/20 ring-1 ring-red-400 focus:outline-none'
-                      : 'border-slate-200 focus:border-[#0A192F]'
+                      : 'border-slate-200 dark:border-slate-700 focus:border-[#0A192F]'
                   }`}
                 />
                 {validationErrors.title && (
@@ -1674,17 +2611,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
               <div className="grid sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Educator Name (Optional)</label>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Educator Name (Optional)</label>
                   <input
                     type="text"
                     value={matTeacher}
                     onChange={(e) => setMatTeacher(e.target.value)}
                     placeholder="e.g. Abhishek Sir"
-                    className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                    className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Chapter #</label>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Chapter #</label>
                   <input
                     type="number"
                     min={1}
@@ -1692,14 +2629,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     value={matChapter}
                     onChange={(e) => setMatChapter(Number(e.target.value))}
                     placeholder="Chapter #"
-                    className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                    className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm"
                   />
                 </div>
               </div>
 
               {matCategory === 'lectures' && (
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Lecture Duration in Minutes (Optional)
                   </label>
                   <input
@@ -1709,25 +2646,25 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     value={matDurationMins}
                     onChange={(e) => setMatDurationMins(e.target.value)}
                     placeholder="e.g. 45"
-                    className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                    className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm"
                   />
                 </div>
               )}
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Description (Optional)</label>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Description (Optional)</label>
                 <textarea
                   rows={2}
                   value={matDesc}
                   onChange={(e) => setMatDesc(e.target.value)}
                   placeholder="Key concepts, syllabus topics covered, or notes..."
-                  className="w-full min-w-0 p-3 rounded-xl border border-slate-200 text-sm"
+                  className="w-full min-w-0 p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm"
                 />
               </div>
 
               {matCategory === 'lectures' ? (
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Video URL {uploadedBase64 ? '(Optional when file uploaded)' : '*'}
                   </label>
                   <input
@@ -1740,10 +2677,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       }
                     }}
                     placeholder="HLS (.m3u8), YouTube, Google Drive, MP4, WebM, or direct link"
-                    className={`w-full min-w-0 h-11 px-4 rounded-xl border text-sm transition-colors ${
+                    className={`w-full min-w-0 h-11 px-4 rounded-xl border text-sm transition-colors bg-white dark:bg-slate-800 dark:text-white ${
                       validationErrors.videoUrl
                         ? 'border-red-500 bg-red-50/20 ring-1 ring-red-400 focus:outline-none'
-                        : 'border-slate-200 focus:border-[#0A192F]'
+                        : 'border-slate-200 dark:border-slate-700 focus:border-[#0A192F]'
                     }`}
                   />
                   {validationErrors.videoUrl && (
@@ -1752,7 +2689,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </div>
               ) : (
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     PDF / Resource URL {uploadedBase64 || matContentBody.trim() ? '(Optional)' : '*'}
                   </label>
                   <input
@@ -1765,10 +2702,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       }
                     }}
                     placeholder="Direct PDF URL or leave blank to auto-generate PDF from text below"
-                    className={`w-full min-w-0 h-11 px-4 rounded-xl border text-sm transition-colors ${
+                    className={`w-full min-w-0 h-11 px-4 rounded-xl border text-sm transition-colors bg-white dark:bg-slate-800 dark:text-white ${
                       validationErrors.fileUrl
                         ? 'border-red-500 bg-red-50/20 ring-1 ring-red-400 focus:outline-none'
-                        : 'border-slate-200 focus:border-[#0A192F]'
+                        : 'border-slate-200 dark:border-slate-700 focus:border-[#0A192F]'
                     }`}
                   />
                   {validationErrors.fileUrl && (
@@ -1778,40 +2715,94 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               )}
 
               <div className="min-w-0">
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Optional File Upload (PDF or Video: MP4, WebM, MOV, M4V)
                 </label>
                 <input
                   key={`file-${contentFileKey}`}
                   type="file"
-                  accept="application/pdf,video/mp4,video/webm,video/quicktime,video/x-m4v,video/ogg,.mp4,.webm,.mov,.m4v,.ogg"
+                  accept="application/pdf,video/mp4,video/webm,video/quicktime,video/x-m4v,video/ogg,.mp4,.webm,.mov,.m4v,.ogg,.pdf"
                   onChange={(e) => {
                     handleFileUpload(e);
                     if (validationErrors.videoUrl || validationErrors.fileUrl) {
                       setValidationErrors((prev) => ({ ...prev, videoUrl: '', fileUrl: '' }));
                     }
                   }}
-                  className="w-full max-w-full text-xs text-slate-600 file:mr-2.5 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-[#0A192F] file:text-white file:text-xs file:font-semibold"
+                  className="w-full max-w-full text-xs text-slate-600 dark:text-slate-300 file:mr-2.5 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-[#0A192F] file:text-white file:text-xs file:font-semibold"
                 />
               </div>
 
               {matCategory === 'lectures' && (
-                <div className="min-w-0">
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Optional Video Thumbnail
-                  </label>
-                  <input
-                    key={`thumb-${contentFileKey}`}
-                    type="file"
-                    accept="image/png,image/jpeg,image/webp"
-                    onChange={handleThumbnailUpload}
-                    className="w-full max-w-full text-xs text-slate-600 file:mr-2.5 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-[#0A192F] file:text-white file:text-xs file:font-semibold"
-                  />
-                </div>
+                <>
+                  <div className="min-w-0">
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Optional Video Thumbnail
+                    </label>
+                    <input
+                      key={`thumb-${contentFileKey}`}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      onChange={handleThumbnailUpload}
+                      className="w-full max-w-full text-xs text-slate-600 dark:text-slate-300 file:mr-2.5 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-[#0A192F] file:text-white file:text-xs file:font-semibold"
+                    />
+                  </div>
+
+                  {/* Optional Lecture Notes Attachment */}
+                  <div className="p-3.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-xs font-bold text-[#0A192F] dark:text-amber-300 flex items-center gap-1.5">
+                        <Paperclip className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                        <span>Attach Notes to This Lecture (Optional)</span>
+                      </div>
+                      {(matAttachedNoteTitle || matAttachedNoteFileUrl || uploadedNoteBase64) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMatAttachedNoteTitle('');
+                            setMatAttachedNoteFileUrl('');
+                            setUploadedNoteBase64('');
+                          }}
+                          className="text-[11px] font-semibold text-red-600 hover:underline"
+                        >
+                          Clear Notes
+                        </button>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                      Students will see these attached notes right below this lecture player.
+                    </p>
+                    <input
+                      type="text"
+                      value={matAttachedNoteTitle}
+                      onChange={(e) => setMatAttachedNoteTitle(e.target.value)}
+                      placeholder="Attached Notes Title (e.g. Lecture 1 Handwritten Notes)"
+                      className="w-full h-10 px-3 rounded-lg border border-amber-200 dark:border-slate-700 bg-white dark:bg-slate-900 dark:text-white text-xs"
+                    />
+                    <input
+                      type="text"
+                      value={matAttachedNoteFileUrl}
+                      onChange={(e) => setMatAttachedNoteFileUrl(e.target.value)}
+                      placeholder="Notes PDF URL (or upload a PDF below)"
+                      className="w-full h-10 px-3 rounded-lg border border-amber-200 dark:border-slate-700 bg-white dark:bg-slate-900 dark:text-white text-xs"
+                    />
+                    <input
+                      key={`note-${contentFileKey}`}
+                      type="file"
+                      accept="application/pdf,.pdf"
+                      onChange={handleNoteFileUpload}
+                      className="w-full max-w-full text-xs text-slate-600 dark:text-slate-300 file:mr-2.5 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-amber-400 file:text-[#0A192F] file:text-xs file:font-bold"
+                    />
+                    {uploadedNoteBase64 && (
+                      <div className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                        PDF notes file ready to upload with this lecture.
+                      </div>
+                    )}
+                  </div>
+                </>
               )}
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Lesson Notes &amp; Study Points (Optional)
                 </label>
                 <textarea
@@ -1824,7 +2815,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     }
                   }}
                   placeholder="Summary points, key formulas, or complete study text..."
-                  className="w-full min-w-0 p-3 rounded-xl border border-slate-200 text-sm"
+                  className="w-full min-w-0 p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm"
                 />
               </div>
 
@@ -1853,56 +2844,224 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </button>
             </form>
 
-            {/* Real-time Cloud Materials List */}
-            <div className="min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[680px] shadow-sm">
-              <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 font-display text-sm font-bold text-[#0A192F] flex items-center justify-between">
-                <span>Library Materials ({materials.length})</span>
-                <span className="text-xs font-normal text-slate-500">Cloud synced</span>
-              </div>
-              <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
-                {materials.length === 0 ? (
-                  <div className="p-8 text-center text-xs text-slate-500">
-                    No study materials uploaded yet. Use the form to publish lectures, notes, DPPs, or e-books.
+            {/* Right Column: Library Materials + Nested Folder Organizers */}
+            <div className="min-w-0 space-y-5">
+              {/* Downloads Page Nested Folder Manager */}
+              <div className="min-w-0 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3 shadow-sm">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <FolderPlus className="w-4 h-4 text-amber-500 shrink-0" />
+                    <h3 className="font-display text-sm font-bold text-[#0A192F] dark:text-white">
+                      Downloads Page Folders (Nested)
+                    </h3>
                   </div>
-                ) : (
-                  materials.map((m) => (
-                    <div key={m.id} className="p-3.5 flex items-center justify-between gap-2 hover:bg-slate-50/60 transition-colors">
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 uppercase tracking-wider">
-                            {m.category.replace(/_/g, ' ')}
-                          </span>
-                          <span className="text-[11px] font-semibold text-slate-500 truncate">
-                            {m.subject}
-                            {m.teacher_name ? ` · ${m.teacher_name}` : ''}
-                          </span>
+                  <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    Mirrored on My Downloads
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                  <select
+                    value={dlFolderParentId}
+                    onChange={(e) => setDlFolderParentId(e.target.value)}
+                    className="sm:col-span-5 h-10 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs bg-white dark:bg-slate-800 dark:text-white"
+                    aria-label="Downloads parent folder"
+                  >
+                    <option value="">Inside: Top Level</option>
+                    {buildFolderTreeOptions(downloadFolders).map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        Inside: {opt.label.trim()}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    value={newDlFolderTitle}
+                    onChange={(e) => setNewDlFolderTitle(e.target.value)}
+                    placeholder="Downloads folder / subfolder name..."
+                    className="sm:col-span-5 h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs bg-white dark:bg-slate-800 dark:text-white"
+                  />
+                  <button
+                    type="button"
+                    disabled={creatingDlFolder || !newDlFolderTitle.trim()}
+                    onClick={handleCreateDownloadFolder}
+                    className="sm:col-span-2 h-10 px-3 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold inline-flex items-center justify-center gap-1 disabled:opacity-50"
+                  >
+                    {creatingDlFolder ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
+                    <span>Create</span>
+                  </button>
+                </div>
+
+                {downloadFolders.length > 0 && (
+                  <div className="max-h-40 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 border border-slate-100 dark:border-slate-800 rounded-xl">
+                    {buildFolderTreeOptions(downloadFolders).map((opt) => (
+                      <div key={opt.id} className="px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <Folder className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                          <span className="truncate font-medium text-[#0A192F] dark:text-slate-200">{opt.label}</span>
                         </div>
-                        <div className="text-xs font-bold text-[#0A192F] truncate mt-1">{m.title}</div>
+                        {confirmDeleteFolderId === opt.id ? (
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteFolderConfirmed(opt.id, 'downloads')}
+                              className="px-2 py-1 rounded bg-red-600 text-white text-[10px] font-bold"
+                            >
+                              Delete
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteFolderId(null)}
+                              className="px-2 py-1 rounded bg-slate-200 dark:bg-slate-700 text-[10px] font-semibold"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteFolderId(opt.id)}
+                            className="p-1 text-slate-400 hover:text-red-600 shrink-0"
+                            aria-label={`Delete folder ${opt.title}`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => handleEditMaterial(m)}
-                          className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-[#0A192F] hover:bg-slate-100 transition-colors"
-                          title="Edit material"
-                          aria-label={`Edit ${m.title}`}
-                        >
-                          <Edit3 className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busyId === m.id}
-                          onClick={() => handleDeleteMaterial(m.id)}
-                          className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-red-600 hover:bg-red-50 transition-colors disabled:opacity-50"
-                          title="Delete material"
-                          aria-label={`Delete ${m.title}`}
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    </div>
-                  ))
+                    ))}
+                  </div>
                 )}
+              </div>
+
+              {/* Module Folders Summary (for selected category) */}
+              {adminFolders.length > 0 && matCategory !== 'downloads' && (
+                <div className="min-w-0 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-2 shadow-sm">
+                  <div className="text-xs font-bold text-[#0A192F] dark:text-white">
+                    Folders in {CATEGORIES.find((c) => c.value === matCategory)?.label} ({adminFolders.length})
+                  </div>
+                  <div className="max-h-36 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 border border-slate-100 dark:border-slate-800 rounded-xl">
+                    {buildFolderTreeOptions(adminFolders).map((opt) => (
+                      <div key={opt.id} className="px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <Folder className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                          <span className="truncate font-medium text-[#0A192F] dark:text-slate-200">{opt.label}</span>
+                        </div>
+                        {confirmDeleteFolderId === opt.id ? (
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteFolderConfirmed(opt.id, 'module')}
+                              className="px-2 py-1 rounded bg-red-600 text-white text-[10px] font-bold"
+                            >
+                              Delete
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteFolderId(null)}
+                              className="px-2 py-1 rounded bg-slate-200 dark:bg-slate-700 text-[10px] font-semibold"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteFolderId(opt.id)}
+                            className="p-1 text-slate-400 hover:text-red-600 shrink-0"
+                            aria-label={`Delete folder ${opt.title}`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Real-time Cloud Materials List */}
+              <div className="min-w-0 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col max-h-[600px] shadow-sm">
+                <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 font-display text-sm font-bold text-[#0A192F] dark:text-white flex items-center justify-between">
+                  <span>Library Materials ({materials.length})</span>
+                  <span className="text-xs font-normal text-slate-500 dark:text-slate-400">Cloud synced</span>
+                </div>
+                <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+                  {materials.length === 0 ? (
+                    <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                      No study materials uploaded yet. Use the form to publish lectures, DPPs, PYQs, or e-books.
+                    </div>
+                  ) : (
+                    materials.map((m) => {
+                      const dlPath = getFolderPathLabel(downloadFolders, m.download_folder_id);
+                      return (
+                        <div key={m.id} className="p-3.5 space-y-2 hover:bg-slate-50/60 dark:hover:bg-slate-800/40 transition-colors">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 uppercase tracking-wider">
+                                  {m.category.replace(/_/g, ' ')}
+                                </span>
+                                <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 truncate">
+                                  {m.subject}
+                                  {m.teacher_name ? ` · ${m.teacher_name}` : ''}
+                                </span>
+                                {m.attached_note_title && (
+                                  <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300">
+                                    +Notes
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-xs font-bold text-[#0A192F] dark:text-white truncate mt-1">{m.title}</div>
+                              {dlPath && (
+                                <div className="text-[10px] text-amber-600 dark:text-amber-400 truncate mt-0.5">
+                                  Downloads Folder: {dlPath}
+                                </div>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => handleEditMaterial(m)}
+                                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-[#0A192F] dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                                title="Edit material"
+                                aria-label={`Edit ${m.title}`}
+                              >
+                                <Edit3 className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyId === m.id}
+                                onClick={() => handleDeleteMaterial(m.id)}
+                                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/50 transition-colors disabled:opacity-50"
+                                title="Delete material"
+                                aria-label={`Delete ${m.title}`}
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </div>
+                          {downloadFolders.length > 0 && (
+                            <div className="flex items-center gap-2">
+                              <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400 shrink-0">Downloads Folder:</span>
+                              <select
+                                value={m.download_folder_id || ''}
+                                disabled={busyId === m.id}
+                                onChange={(e) => handleAssignMaterialDownloadFolder(m.id, e.target.value)}
+                                className="flex-1 min-w-0 h-8 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[11px] dark:text-slate-200"
+                              >
+                                <option value="">Unassigned</option>
+                                {buildFolderTreeOptions(downloadFolders).map((opt) => (
+                                  <option key={opt.id} value={opt.id}>
+                                    {opt.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
               </div>
             </div>
           </div>
@@ -1912,16 +3071,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         {tab === 'tests' && (
           <div className="space-y-6">
             <div className="grid lg:grid-cols-2 gap-6">
-              <form onSubmit={handleSaveTest} className="min-w-0 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3.5">
+              <form onSubmit={handleSaveTest} className="min-w-0 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3.5">
                 <div className="flex items-center justify-between gap-2">
-                  <h2 className="font-display text-base font-bold text-[#0A192F]">
+                  <h2 className="font-display text-base font-bold text-[#0A192F] dark:text-white">
                     {editingTestId ? 'Edit Test' : 'Create New Test'}
                   </h2>
                   {editingTestId && (
                     <button
                       type="button"
                       onClick={resetTestForm}
-                      className="text-xs font-semibold text-slate-500 hover:text-[#0A192F]"
+                      className="text-xs font-semibold text-slate-500 dark:text-slate-400 hover:text-[#0A192F] dark:hover:text-white"
                     >
                       Cancel Edit
                     </button>
@@ -1931,7 +3090,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   <select
                     value={testCourseId}
                     onChange={(e) => setTestCourseId(e.target.value)}
-                    className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 text-sm bg-white"
+                    className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-sm bg-white dark:bg-slate-800 dark:text-white"
                   >
                     <option value="">All Courses / General Tests</option>
                     {courses.map((c) => (
@@ -1947,7 +3106,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   value={testTitle}
                   onChange={(e) => setTestTitle(e.target.value)}
                   placeholder="Test Title"
-                  className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                  className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm"
                 />
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   <input
@@ -1956,7 +3115,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     value={testSubject}
                     onChange={(e) => setTestSubject(e.target.value)}
                     placeholder="Subject"
-                    className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                    className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm"
                   />
                   <input
                     type="number"
@@ -1964,13 +3123,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     value={testDuration}
                     onChange={(e) => setTestDuration(Number(e.target.value))}
                     placeholder="Mins"
-                    className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                    className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm"
                   />
                   <input
                     type="date"
                     value={testDate}
                     onChange={(e) => setTestDate(e.target.value)}
-                    className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                    className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm"
                   />
                 </div>
                 <input
@@ -1978,18 +3137,167 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   value={testDesc}
                   onChange={(e) => setTestDesc(e.target.value)}
                   placeholder="Instructions / Description (optional)"
-                  className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                  className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm"
                 />
 
-                <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
-                  <div className="text-xs font-bold text-[#0A192F]">
-                    Questions ({draftQuestions.length} added)
+                <div className="min-w-0 space-y-2">
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    Upload Thumbnail (Optional)
+                  </label>
+                  <input
+                    key={`test-thumb-${testThumbFileKey}`}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    onChange={(e) => readImageDataUrl(e, setTestThumbBase64)}
+                    className="w-full max-w-full text-xs text-slate-600 dark:text-slate-300 file:mr-2.5 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-[#0A192F] file:text-white file:text-xs file:font-semibold"
+                  />
+                  {(testThumbBase64 || testThumbUrl) && (
+                    <div className="flex items-center gap-3 p-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                      <img
+                        src={testThumbBase64 || testThumbUrl}
+                        alt="Test thumbnail preview"
+                        className="w-16 h-10 object-cover rounded-lg border border-slate-200 dark:border-slate-700 shrink-0"
+                      />
+                      <span className="text-[11px] text-slate-600 dark:text-slate-300 flex-1 truncate">Thumbnail ready</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTestThumbBase64('');
+                          setTestThumbUrl('');
+                          setTestThumbFileKey((k) => k + 1);
+                        }}
+                        className="text-[11px] font-semibold text-red-600 hover:underline shrink-0"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-bold text-[#0A192F] dark:text-white flex items-center gap-1.5">
+                      <Paperclip className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                      <span>
+                        Upload Test PDF / Files (Optional — {testAttachments.length + pendingTestFiles.length} attached)
+                      </span>
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Upload PDFs, question papers, images, docs, or spreadsheets. You can publish with files only, questions only, or both.
+                  </p>
+                  <label className="flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl border border-dashed border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 hover:border-[#0A192F] dark:hover:border-amber-400 cursor-pointer text-xs font-semibold text-[#0A192F] dark:text-slate-100 transition">
+                    <Upload className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                    <span>Choose PDF or Any File(s)</span>
+                    <input
+                      key={`test-files-${testFilesInputKey}`}
+                      type="file"
+                      multiple
+                      onChange={handleTestAttachmentFilesSelected}
+                      className="hidden"
+                    />
+                  </label>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
+                    <input
+                      type="text"
+                      value={testAttachmentNameInput}
+                      onChange={(e) => setTestAttachmentNameInput(e.target.value)}
+                      placeholder="File label (optional)"
+                      className="sm:col-span-2 min-w-0 h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs bg-white dark:bg-slate-900 dark:text-white"
+                    />
+                    <div className="sm:col-span-3 flex gap-1.5">
+                      <input
+                        type="url"
+                        value={testAttachmentUrlInput}
+                        onChange={(e) => setTestAttachmentUrlInput(e.target.value)}
+                        placeholder="Or paste PDF/file URL"
+                        className="min-w-0 flex-1 h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs bg-white dark:bg-slate-900 dark:text-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={addTestAttachmentUrl}
+                        className="px-3 h-9 rounded-lg bg-[#0A192F] text-white text-xs font-semibold shrink-0"
+                      >
+                        Add Link
+                      </button>
+                    </div>
+                  </div>
+
+                  {(testAttachments.length > 0 || pendingTestFiles.length > 0) && (
+                    <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                      {testAttachments.map((att) => (
+                        <div
+                          key={att.id}
+                          className="flex items-center justify-between gap-2 bg-white dark:bg-slate-900 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs"
+                        >
+                          <div className="flex items-center gap-2 min-w-0 flex-1">
+                            <FileText className="w-3.5 h-3.5 text-[#0A192F] dark:text-amber-400 shrink-0" />
+                            <span className="truncate font-medium text-[#0A192F] dark:text-white">{att.name}</span>
+                            {att.sizeLabel && (
+                              <span className="text-[10px] text-slate-400 shrink-0">{att.sizeLabel}</span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setTestAttachments((prev) => prev.filter((item) => item.id !== att.id))}
+                            className="text-red-500 hover:text-red-700 p-0.5 shrink-0"
+                            aria-label={`Remove file ${att.name}`}
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                      {pendingTestFiles.map((pf) => (
+                        <div
+                          key={pf.id}
+                          className="flex items-center justify-between gap-2 bg-amber-50/70 dark:bg-amber-950/40 px-2.5 py-1.5 rounded-lg border border-amber-200 dark:border-amber-800 text-xs"
+                        >
+                          <div className="flex items-center gap-2 min-w-0 flex-1">
+                            <FileText className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400 shrink-0" />
+                            <span className="truncate font-medium text-[#0A192F] dark:text-white">{pf.name}</span>
+                            <span className="text-[10px] text-amber-700 dark:text-amber-400 shrink-0">{pf.sizeLabel} · Ready</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setPendingTestFiles((prev) => prev.filter((item) => item.id !== pf.id))}
+                            className="text-red-500 hover:text-red-700 p-0.5 shrink-0"
+                            aria-label={`Remove pending file ${pf.name}`}
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {draftQuestions.length === 0 && (
+                    <div className="pt-1">
+                      <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                        Total Marks for File-Only Test (Optional)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={1000}
+                        value={testTotalMarks}
+                        onChange={(e) => setTestTotalMarks(e.target.value)}
+                        placeholder="e.g. 50 (leave empty if ungraded PDF)"
+                        className="w-full min-w-0 h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs bg-white dark:bg-slate-900 dark:text-white"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-2.5">
+                  <div className="text-xs font-bold text-[#0A192F] dark:text-white">
+                    Questions — Optional if PDF/File Uploaded ({draftQuestions.length} added)
                   </div>
                   {draftQuestions.length > 0 && (
                     <div className="space-y-1.5 max-h-40 overflow-y-auto">
                       {draftQuestions.map((dq, idx) => (
-                        <div key={dq.id || idx} className="flex items-center justify-between gap-2 bg-white px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs">
-                          <span className="truncate flex-1 font-medium text-[#0A192F]">
+                        <div key={dq.id || idx} className="flex items-center justify-between gap-2 bg-white dark:bg-slate-900 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs">
+                          <span className="truncate flex-1 font-medium text-[#0A192F] dark:text-white">
                             Q{idx + 1}. {dq.question} ({dq.marks}m)
                           </span>
                           <button
@@ -2009,7 +3317,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     value={qText}
                     onChange={(e) => setQText(e.target.value)}
                     placeholder="Question prompt"
-                    className="w-full min-w-0 h-10 px-3 rounded-lg border border-slate-200 text-xs bg-white"
+                    className="w-full min-w-0 h-10 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs bg-white dark:bg-slate-900 dark:text-white"
                   />
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <input
@@ -2017,35 +3325,35 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       value={qOpt1}
                       onChange={(e) => setQOpt1(e.target.value)}
                       placeholder="Option A"
-                      className="w-full min-w-0 h-9 px-3 rounded-lg border border-slate-200 text-xs bg-white"
+                      className="w-full min-w-0 h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs bg-white dark:bg-slate-900 dark:text-white"
                     />
                     <input
                       type="text"
                       value={qOpt2}
                       onChange={(e) => setQOpt2(e.target.value)}
                       placeholder="Option B"
-                      className="w-full min-w-0 h-9 px-3 rounded-lg border border-slate-200 text-xs bg-white"
+                      className="w-full min-w-0 h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs bg-white dark:bg-slate-900 dark:text-white"
                     />
                     <input
                       type="text"
                       value={qOpt3}
                       onChange={(e) => setQOpt3(e.target.value)}
                       placeholder="Option C (optional)"
-                      className="w-full min-w-0 h-9 px-3 rounded-lg border border-slate-200 text-xs bg-white"
+                      className="w-full min-w-0 h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs bg-white dark:bg-slate-900 dark:text-white"
                     />
                     <input
                       type="text"
                       value={qOpt4}
                       onChange={(e) => setQOpt4(e.target.value)}
                       placeholder="Option D (optional)"
-                      className="w-full min-w-0 h-9 px-3 rounded-lg border border-slate-200 text-xs bg-white"
+                      className="w-full min-w-0 h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs bg-white dark:bg-slate-900 dark:text-white"
                     />
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <select
                       value={qCorrect}
                       onChange={(e) => setQCorrect(Number(e.target.value))}
-                      className="min-w-0 flex-1 h-9 px-2 rounded-lg border border-slate-200 text-xs bg-white"
+                      className="min-w-0 flex-1 h-9 px-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs bg-white dark:bg-slate-900 dark:text-white"
                     >
                       <option value={0}>Correct: Option A</option>
                       <option value={1}>Correct: Option B</option>
@@ -2058,7 +3366,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       max={10}
                       value={qMarks}
                       onChange={(e) => setQMarks(Number(e.target.value))}
-                      className="w-16 sm:w-20 h-9 px-2 rounded-lg border border-slate-200 text-xs bg-white shrink-0"
+                      className="w-16 sm:w-20 h-9 px-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs bg-white dark:bg-slate-900 dark:text-white shrink-0"
                     />
                     <button
                       type="button"
@@ -2072,30 +3380,59 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
                 <button
                   type="submit"
-                  disabled={draftQuestions.length === 0 || isSavingTest}
-                  className="w-full h-11 rounded-xl bg-[#0A192F] text-amber-400 text-sm font-semibold disabled:opacity-50 flex items-center justify-center gap-2"
+                  disabled={
+                    (draftQuestions.length === 0 &&
+                      testAttachments.length === 0 &&
+                      pendingTestFiles.length === 0) ||
+                    isSavingTest
+                  }
+                  className="w-full h-11 rounded-xl bg-[#0A192F] dark:bg-amber-400 text-amber-400 dark:text-[#0A192F] text-sm font-semibold disabled:opacity-50 flex items-center justify-center gap-2"
                 >
                   {isSavingTest && <Loader2 className="w-4 h-4 animate-spin shrink-0" />}
                   <span>
                     {editingTestId
-                      ? `Save Test Changes (${draftQuestions.length} Questions)`
-                      : `Publish Test (${draftQuestions.length} Questions)`}
+                      ? `Save Test Changes (${draftQuestions.length} Q · ${
+                          testAttachments.length + pendingTestFiles.length
+                        } Files)`
+                      : `Publish Test (${draftQuestions.length} Q · ${
+                          testAttachments.length + pendingTestFiles.length
+                        } Files)`}
                   </span>
                 </button>
               </form>
 
               <div className="min-w-0 space-y-4">
-                <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2.5">
-                  <h3 className="font-display text-sm font-bold text-[#0A192F]">Published Tests ({tests.length})</h3>
+                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-2.5">
+                  <h3 className="font-display text-sm font-bold text-[#0A192F] dark:text-white">Published Tests ({tests.length})</h3>
                   {tests.length === 0 ? (
-                    <p className="text-xs text-slate-500 py-4 text-center">No tests created yet.</p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 py-4 text-center">No tests created yet.</p>
                   ) : (
-                    tests.map((t) => (
-                      <div key={t.id} className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-50">
+                    tests.map((t) => {
+                      const fileCount = t.attachments?.length || 0;
+                      return (
+                      <div key={t.id} className="flex items-center justify-between gap-2.5 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70">
+                        {t.thumbnail_url ? (
+                          <img
+                            src={t.thumbnail_url}
+                            alt={t.title}
+                            className="w-12 h-9 object-cover rounded-lg border border-slate-200 dark:border-slate-700 shrink-0"
+                          />
+                        ) : (
+                          <div className="w-12 h-9 rounded-lg bg-[#0A192F]/5 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 flex items-center justify-center shrink-0">
+                            {fileCount > 0 && t.question_count === 0 ? (
+                              <FileText className="w-4 h-4 text-[#0A192F] dark:text-amber-400" />
+                            ) : (
+                              <ImageIcon className="w-4 h-4 text-slate-400" />
+                            )}
+                          </div>
+                        )}
                         <div className="min-w-0 flex-1">
-                          <div className="text-xs font-semibold text-[#0A192F] truncate">{t.title}</div>
-                          <div className="text-[11px] text-slate-500 truncate">
-                            {t.subject} · {t.total_marks} Marks
+                          <div className="text-xs font-semibold text-[#0A192F] dark:text-white truncate">{t.title}</div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                            {t.subject}
+                            {t.question_count > 0 ? ` · ${t.question_count} Qs` : ''}
+                            {fileCount > 0 ? ` · ${fileCount} File${fileCount === 1 ? '' : 's'}` : ''}
+                            {t.total_marks > 0 ? ` · ${t.total_marks} Marks` : ''}
                           </div>
                         </div>
                         <div className="flex items-center gap-1 shrink-0">
@@ -2104,7 +3441,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             disabled={busyId === t.id}
                             onClick={() => handleEditTest(t)}
                             aria-label={`Edit ${t.title}`}
-                            className="text-[#0A192F] p-1.5 rounded-lg hover:bg-slate-200/60 shrink-0 disabled:opacity-50"
+                            className="text-[#0A192F] dark:text-slate-200 p-1.5 rounded-lg hover:bg-slate-200/60 dark:hover:bg-slate-700 shrink-0 disabled:opacity-50"
                           >
                             <Edit3 className="w-4 h-4" />
                           </button>
@@ -2113,29 +3450,30 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             disabled={busyId === t.id}
                             onClick={() => handleDeleteTest(t.id)}
                             aria-label={`Delete ${t.title}`}
-                            className="text-red-600 p-1.5 rounded-lg hover:bg-red-50 shrink-0 disabled:opacity-50"
+                            className="text-red-600 p-1.5 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/50 shrink-0 disabled:opacity-50"
                           >
                             <Trash2 className="w-4 h-4" />
                           </button>
                         </div>
                       </div>
-                    ))
+                      );
+                    })
                   )}
                 </div>
 
-                <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2.5">
-                  <h3 className="font-display text-sm font-bold text-[#0A192F]">Student Test Results</h3>
+                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-2.5">
+                  <h3 className="font-display text-sm font-bold text-[#0A192F] dark:text-white">Student Test Results</h3>
                   {testResults.length === 0 ? (
-                    <p className="text-xs text-slate-500">No student test submissions yet.</p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">No student test submissions yet.</p>
                   ) : (
                     <div className="space-y-2 max-h-64 overflow-y-auto">
                       {testResults.map((r) => (
-                        <div key={r.id} className="p-2.5 rounded-xl bg-slate-50 flex items-center justify-between gap-2 text-xs">
+                        <div key={r.id} className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 flex items-center justify-between gap-2 text-xs">
                           <div className="min-w-0 flex-1">
-                            <div className="font-semibold text-[#0A192F] truncate">{r.full_name}</div>
-                            <div className="text-slate-500 truncate">{r.test_title}</div>
+                            <div className="font-semibold text-[#0A192F] dark:text-white truncate">{r.full_name}</div>
+                            <div className="text-slate-500 dark:text-slate-400 truncate">{r.test_title}</div>
                           </div>
-                          <div className="font-mono font-bold text-[#0A192F] tabular-nums shrink-0">
+                          <div className="font-mono font-bold text-[#0A192F] dark:text-amber-400 tabular-nums shrink-0">
                             {r.score}/{r.total_marks}
                           </div>
                         </div>
@@ -2151,16 +3489,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         {/* 5. LIVE CLASS MANAGEMENT */}
         {tab === 'live' && (
           <div className="grid lg:grid-cols-2 gap-6">
-            <form onSubmit={handleSaveLiveClass} className="min-w-0 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3.5">
+            <form onSubmit={handleSaveLiveClass} className="min-w-0 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3.5">
               <div className="flex items-center justify-between gap-2">
-                <h2 className="font-display text-base font-bold text-[#0A192F]">
+                <h2 className="font-display text-base font-bold text-[#0A192F] dark:text-white">
                   {editingLiveId ? 'Edit Live Class' : 'Create / Schedule Live Class'}
                 </h2>
                 {editingLiveId && (
                   <button
                     type="button"
                     onClick={resetLiveForm}
-                    className="text-xs font-semibold text-slate-500 hover:text-[#0A192F]"
+                    className="text-xs font-semibold text-slate-500 dark:text-slate-400 hover:text-[#0A192F] dark:hover:text-white"
                   >
                     Cancel Edit
                   </button>
@@ -2170,7 +3508,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 <select
                   value={lcCourseId}
                   onChange={(e) => setLcCourseId(e.target.value)}
-                  className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 text-sm bg-white"
+                  className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-sm bg-white dark:bg-slate-800 dark:text-white"
                 >
                   <option value="">All Courses / General Live Classes</option>
                   {courses.map((c) => (
@@ -2186,7 +3524,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 value={lcTitle}
                 onChange={(e) => setLcTitle(e.target.value)}
                 placeholder="Live Class Title"
-                className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm"
               />
               <div className="grid sm:grid-cols-2 gap-3">
                 <input
@@ -2195,35 +3533,35 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   value={lcSubject}
                   onChange={(e) => setLcSubject(e.target.value)}
                   placeholder="Subject"
-                  className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                  className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm"
                 />
                 <input
                   type="text"
                   value={lcTeacher}
                   onChange={(e) => setLcTeacher(e.target.value)}
                   placeholder="Educator Name (optional)"
-                  className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                  className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm"
                 />
               </div>
               <div className="grid sm:grid-cols-2 gap-3">
                 <div className="min-w-0">
-                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">Start Date &amp; Time</label>
+                  <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">Start Date &amp; Time</label>
                   <input
                     type="datetime-local"
                     required
                     value={lcStart}
                     onChange={(e) => setLcStart(e.target.value)}
-                    className="w-full min-w-0 max-w-full h-11 px-3 rounded-xl border border-slate-200 text-xs"
+                    className="w-full min-w-0 max-w-full h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-xs"
                   />
                 </div>
                 <div className="min-w-0">
-                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">End Date &amp; Time</label>
+                  <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">End Date &amp; Time</label>
                   <input
                     type="datetime-local"
                     required
                     value={lcEnd}
                     onChange={(e) => setLcEnd(e.target.value)}
-                    className="w-full min-w-0 max-w-full h-11 px-3 rounded-xl border border-slate-200 text-xs"
+                    className="w-full min-w-0 max-w-full h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-xs"
                   />
                 </div>
               </div>
@@ -2232,52 +3570,92 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 value={lcMeetingUrl}
                 onChange={(e) => setLcMeetingUrl(e.target.value)}
                 placeholder="Live Stream / HLS (.m3u8) / YouTube / Meeting Link (optional)"
-                className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm"
               />
               <select
                 value={lcStatus}
                 onChange={(e) => setLcStatus(e.target.value as typeof lcStatus)}
-                className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 text-sm bg-white"
+                className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-sm bg-white dark:bg-slate-800 dark:text-white"
               >
                 <option value="auto">Auto Status by Schedule</option>
                 <option value="live">Start Immediately (Live)</option>
                 <option value="upcoming">Upcoming</option>
                 <option value="completed">Completed</option>
               </select>
+              <div className="min-w-0 space-y-2">
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  Upload Thumbnail (Optional)
+                </label>
+                <input
+                  key={`lc-thumb-${lcThumbFileKey}`}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  onChange={(e) => readImageDataUrl(e, setLcThumbBase64)}
+                  className="w-full max-w-full text-xs text-slate-600 dark:text-slate-300 file:mr-2.5 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-[#0A192F] file:text-white file:text-xs file:font-semibold"
+                />
+                {(lcThumbBase64 || lcThumbUrl) && (
+                  <div className="flex items-center gap-3 p-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                    <img
+                      src={lcThumbBase64 || lcThumbUrl}
+                      alt="Live class thumbnail preview"
+                      className="w-16 h-10 object-cover rounded-lg border border-slate-200 dark:border-slate-700 shrink-0"
+                    />
+                    <span className="text-[11px] text-slate-600 dark:text-slate-300 flex-1 truncate">Thumbnail ready</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLcThumbBase64('');
+                        setLcThumbUrl('');
+                        setLcThumbFileKey((k) => k + 1);
+                      }}
+                      className="text-[11px] font-semibold text-red-600 hover:underline shrink-0"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                )}
+              </div>
               <button
                 type="submit"
                 disabled={isSavingLive}
-                className="w-full h-11 rounded-xl bg-[#0A192F] text-amber-400 text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-60"
+                className="w-full h-11 rounded-xl bg-[#0A192F] dark:bg-amber-400 text-amber-400 dark:text-[#0A192F] text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-60"
               >
                 {isSavingLive && <Loader2 className="w-4 h-4 animate-spin shrink-0" />}
                 <span>{editingLiveId ? 'Save Live Class Changes' : 'Save Live Class'}</span>
               </button>
             </form>
 
-            <div className="min-w-0 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3">
-              <h3 className="font-display text-sm font-bold text-[#0A192F]">
+            <div className="min-w-0 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3">
+              <h3 className="font-display text-sm font-bold text-[#0A192F] dark:text-white">
                 Scheduled &amp; Live Classes ({liveClasses.length})
               </h3>
               {liveClasses.length === 0 ? (
-                <div className="py-8 text-center text-xs text-slate-500">No live classes scheduled yet.</div>
+                <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">No live classes scheduled yet.</div>
               ) : (
                 <div className="space-y-3 max-h-[560px] overflow-y-auto">
                   {liveClasses.map((lc) => (
-                    <div key={lc.id} className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
-                      <div className="flex items-start justify-between gap-2">
+                    <div key={lc.id} className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-2.5">
+                      <div className="flex items-start justify-between gap-2.5">
+                        {lc.thumbnail_url && (
+                          <img
+                            src={lc.thumbnail_url}
+                            alt={lc.title}
+                            className="w-16 h-11 object-cover rounded-lg border border-slate-200 dark:border-slate-700 shrink-0"
+                          />
+                        )}
                         <div className="min-w-0 flex-1">
-                          <div className="text-[11px] font-bold text-amber-600 truncate">
+                          <div className="text-[11px] font-bold text-amber-600 dark:text-amber-400 truncate">
                             {lc.effective_status.toUpperCase()} · {lc.subject}
                           </div>
-                          <div className="text-sm font-semibold text-[#0A192F] break-words">{lc.title}</div>
-                          {lc.teacher_name && <div className="text-xs text-slate-500 truncate">{lc.teacher_name}</div>}
+                          <div className="text-sm font-semibold text-[#0A192F] dark:text-white break-words">{lc.title}</div>
+                          {lc.teacher_name && <div className="text-xs text-slate-500 dark:text-slate-400 truncate">{lc.teacher_name}</div>}
                         </div>
                         <div className="flex items-center gap-1 shrink-0">
                           <button
                             type="button"
                             onClick={() => handleEditLiveClass(lc)}
                             aria-label={`Edit ${lc.title}`}
-                            className="text-[#0A192F] p-1 rounded hover:bg-slate-200/70 shrink-0"
+                            className="text-[#0A192F] dark:text-slate-200 p-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-700 shrink-0"
                           >
                             <Edit3 className="w-4 h-4" />
                           </button>
@@ -2286,7 +3664,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             disabled={busyId === lc.id}
                             onClick={() => handleDeleteLiveClass(lc.id)}
                             aria-label={`Delete ${lc.title}`}
-                            className="text-red-600 p-1 rounded hover:bg-red-50 shrink-0 disabled:opacity-50"
+                            className="text-red-600 p-1 rounded hover:bg-red-50 dark:hover:bg-red-950/50 shrink-0 disabled:opacity-50"
                           >
                             <Trash2 className="w-4 h-4" />
                           </button>
@@ -2314,7 +3692,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           type="button"
                           disabled={busyId === lc.id}
                           onClick={() => updateLiveClassStatus(lc.id, 'auto')}
-                          className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold disabled:opacity-50"
+                          className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 text-xs font-semibold disabled:opacity-50"
                         >
                           Auto Schedule
                         </button>
@@ -2326,7 +3704,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           value={recordingInput[lc.id] ?? lc.recording_url}
                           onChange={(e) => setRecordingInput((p) => ({ ...p, [lc.id]: e.target.value }))}
                           placeholder="YouTube, Google Drive, .m3u8/.mp4/.webm, or website link..."
-                          className="flex-1 min-w-0 h-9 px-3 rounded-lg border border-slate-200 text-xs bg-white"
+                          className="flex-1 min-w-0 h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs bg-white dark:bg-slate-900 dark:text-white"
                         />
                         <button
                           type="button"
@@ -2350,15 +3728,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         {/* 6. NOTIFICATIONS MANAGEMENT */}
         {tab === 'notifications' && (
           <div className="grid lg:grid-cols-2 gap-6">
-            <form onSubmit={handleSendNotification} className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-4">
-              <h2 className="font-display text-base font-bold text-[#0A192F]">Send Notification to All Students</h2>
+            <form onSubmit={handleSendNotification} className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 sm:p-6 space-y-4">
+              <h2 className="font-display text-base font-bold text-[#0A192F] dark:text-white">Send Notification to All Students</h2>
               <div className="grid sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Notification Type</label>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Notification Type</label>
                   <select
                     value={notifType}
                     onChange={(e) => setNotifType(e.target.value)}
-                    className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm bg-white"
+                    className="w-full h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-sm bg-white dark:bg-slate-800 dark:text-white"
                   >
                     <option value="announcement">General Announcement</option>
                     <option value="new_lecture">New Lecture Notification</option>
@@ -2368,11 +3746,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Open Screen on Tap</label>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Open Screen on Tap</label>
                   <select
                     value={notifTarget}
                     onChange={(e) => setNotifTarget(e.target.value)}
-                    className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm bg-white"
+                    className="w-full h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-sm bg-white dark:bg-slate-800 dark:text-white"
                   >
                     <option value="home">Home Dashboard</option>
                     <option value="live_classes">Live Classes</option>
@@ -2387,7 +3765,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 value={notifTitle}
                 onChange={(e) => setNotifTitle(e.target.value)}
                 placeholder="Notification Headline"
-                className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm"
+                className="w-full h-11 px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm"
               />
               <textarea
                 rows={3}
@@ -2395,39 +3773,78 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 value={notifMessage}
                 onChange={(e) => setNotifMessage(e.target.value)}
                 placeholder="Notification details..."
-                className="w-full p-4 rounded-xl border border-slate-200 text-sm"
+                className="w-full p-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm"
               />
+              <div className="min-w-0 space-y-2">
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  Upload Thumbnail (Optional)
+                </label>
+                <input
+                  key={`notif-thumb-${notifThumbFileKey}`}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  onChange={(e) => readImageDataUrl(e, setNotifThumbBase64)}
+                  className="w-full max-w-full text-xs text-slate-600 dark:text-slate-300 file:mr-2.5 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-[#0A192F] file:text-white file:text-xs file:font-semibold"
+                />
+                {notifThumbBase64 && (
+                  <div className="flex items-center gap-3 p-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                    <img
+                      src={notifThumbBase64}
+                      alt="Notification thumbnail preview"
+                      className="w-16 h-10 object-cover rounded-lg border border-slate-200 dark:border-slate-700 shrink-0"
+                    />
+                    <span className="text-[11px] text-slate-600 dark:text-slate-300 flex-1 truncate">Thumbnail ready</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNotifThumbBase64('');
+                        setNotifThumbFileKey((k) => k + 1);
+                      }}
+                      className="text-[11px] font-semibold text-red-600 hover:underline shrink-0"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                )}
+              </div>
               <button
                 type="submit"
                 disabled={isSendingNotif}
-                className="min-h-[44px] px-6 rounded-xl bg-[#0A192F] text-amber-400 text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-60"
+                className="min-h-[44px] px-6 rounded-xl bg-[#0A192F] dark:bg-amber-400 text-amber-400 dark:text-[#0A192F] text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-60"
               >
                 {isSendingNotif && <Loader2 className="w-4 h-4 animate-spin shrink-0" />}
                 <span>Broadcast Notification</span>
               </button>
             </form>
 
-            <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[520px]">
-              <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 font-display text-sm font-bold text-[#0A192F]">
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col max-h-[520px]">
+              <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 font-display text-sm font-bold text-[#0A192F] dark:text-white">
                 Broadcast Notifications ({notifications.length})
               </div>
-              <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
+              <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
                 {notifications.length === 0 ? (
-                  <div className="p-8 text-center text-xs text-slate-500">No broadcast notifications sent yet.</div>
+                  <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">No broadcast notifications sent yet.</div>
                 ) : (
                   notifications.map((n) => (
                     <div key={n.id} className="p-4 flex items-start justify-between gap-3">
+                      {n.thumbnail_url && (
+                        <img
+                          src={n.thumbnail_url}
+                          alt={n.title}
+                          className="w-14 h-10 object-cover rounded-lg border border-slate-200 dark:border-slate-700 shrink-0"
+                        />
+                      )}
                       <div className="min-w-0 flex-1">
-                        <div className="text-[10px] font-bold uppercase tracking-wider text-amber-700">{n.type}</div>
-                        <div className="text-xs font-bold text-[#0A192F] mt-0.5 break-words">{n.title}</div>
-                        <p className="text-xs text-slate-500 mt-1 break-words">{n.message}</p>
+                        <div className="text-[10px] font-bold uppercase tracking-wider text-amber-700 dark:text-amber-400">{n.type}</div>
+                        <div className="text-xs font-bold text-[#0A192F] dark:text-white mt-0.5 break-words">{n.title}</div>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 break-words">{n.message}</p>
                       </div>
                       <button
                         type="button"
                         disabled={busyId === n.id}
                         onClick={() => handleDeleteNotification(n.id)}
                         aria-label={`Delete ${n.title}`}
-                        className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-red-600 hover:bg-red-50 shrink-0 disabled:opacity-50"
+                        className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/50 shrink-0 disabled:opacity-50"
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
@@ -2438,7 +3855,365 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </div>
           </div>
         )}
-      </main>
+
+        {/* 7. APP UPDATE MANAGER (APK & SUPABASE) */}
+        {tab === 'updates' && (
+          <div className="grid lg:grid-cols-3 gap-6">
+            <form
+              onSubmit={handleSaveAppUpdate}
+              className="lg:col-span-2 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 sm:p-6 space-y-5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-base font-bold text-[#0A192F] dark:text-white">
+                    App Update Manager (APK)
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    Publish new Android APK updates so students download directly via Chrome / Android Download Manager.
+                  </p>
+                </div>
+                <span className="px-3 py-1 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-bold text-[#0A192F] dark:text-amber-400">
+                  Installed App Version: v{CURRENT_APP_VERSION}
+                </span>
+              </div>
+
+              {/* APK Upload to Supabase Storage */}
+              <div className="rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-bold text-[#0A192F] dark:text-white">
+                      Upload New .apk File to Supabase Storage
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Uploads to your public Supabase Storage bucket (or paste a direct .apk link below).
+                    </div>
+                  </div>
+                  <label className="min-h-[40px] px-4 rounded-xl bg-[#0A192F] dark:bg-amber-400 text-amber-400 dark:text-[#0A192F] text-xs font-bold flex items-center gap-2 cursor-pointer hover:opacity-90 transition shrink-0">
+                    {uploadingApk ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
+                    <span>{uploadingApk ? 'Uploading APK...' : 'Choose .apk File'}</span>
+                    <input
+                      key={`apk-upload-${apkFileInputKey}`}
+                      type="file"
+                      accept=".apk,application/vnd.android.package-archive"
+                      disabled={uploadingApk}
+                      onChange={handleUploadApkFile}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+                {apkUploadInfo && (
+                  <div className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    <span className="break-all">{apkUploadInfo}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="grid sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    New Version Number
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={appUpdateVersion}
+                    onChange={(e) => setAppUpdateVersion(e.target.value)}
+                    placeholder="e.g. 1.1.0"
+                    className="w-full h-11 px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm"
+                  />
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                    {compareAppVersions(appUpdateVersion, CURRENT_APP_VERSION) > 0 ? (
+                      <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                        Newer than installed v{CURRENT_APP_VERSION} (popup eligible)
+                      </span>
+                    ) : (
+                      <span>Must be higher than v{CURRENT_APP_VERSION} to trigger popup for students</span>
+                    )}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Direct .apk Download URL
+                  </label>
+                  <input
+                    type="text"
+                    value={appUpdateApkUrl}
+                    onChange={(e) => setAppUpdateApkUrl(e.target.value)}
+                    placeholder="https://.../prime-study-v1.1.0.apk"
+                    className="w-full h-11 px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  What&apos;s New / Release Notes
+                </label>
+                <textarea
+                  rows={4}
+                  value={appUpdateNotes}
+                  onChange={(e) => setAppUpdateNotes(e.target.value)}
+                  placeholder="• Faster offline video & PDF loading&#10;• Bug fixes and performance improvements"
+                  className="w-full p-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm"
+                />
+              </div>
+
+              {/* Toggles */}
+              <div className="grid sm:grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={appUpdateEnablePopup}
+                  onClick={() => setAppUpdateEnablePopup((v) => !v)}
+                  className={`p-3.5 rounded-xl border text-left transition flex items-center justify-between gap-3 ${
+                    appUpdateEnablePopup
+                      ? 'bg-emerald-50 dark:bg-emerald-950/35 border-emerald-300 dark:border-emerald-700'
+                      : 'bg-slate-50 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-[#0A192F] dark:text-white">Enable Update Popup</div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Show update alert when students open the app
+                    </div>
+                  </div>
+                  <span
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold shrink-0 ${
+                      appUpdateEnablePopup
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200'
+                    }`}
+                  >
+                    {appUpdateEnablePopup ? 'ON' : 'OFF'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={appUpdateForceUpdate}
+                  onClick={() => setAppUpdateForceUpdate((v) => !v)}
+                  className={`p-3.5 rounded-xl border text-left transition flex items-center justify-between gap-3 ${
+                    appUpdateForceUpdate
+                      ? 'bg-amber-50 dark:bg-amber-950/35 border-amber-300 dark:border-amber-700'
+                      : 'bg-slate-50 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-[#0A192F] dark:text-white">Force Update</div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Lock popup on screen until student updates
+                    </div>
+                  </div>
+                  <span
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold shrink-0 ${
+                      appUpdateForceUpdate
+                        ? 'bg-amber-500 text-[#0A192F]'
+                        : 'bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200'
+                    }`}
+                  >
+                    {appUpdateForceUpdate ? 'ON' : 'OFF'}
+                  </span>
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 pt-1">
+                <button
+                  type="submit"
+                  disabled={savingAppUpdate || uploadingApk}
+                  className="min-h-[44px] px-6 rounded-xl bg-[#0A192F] dark:bg-amber-400 text-amber-400 dark:text-[#0A192F] text-sm font-bold flex items-center justify-center gap-2 disabled:opacity-60"
+                >
+                  {savingAppUpdate && <Loader2 className="w-4 h-4 animate-spin shrink-0" />}
+                  <span>Save Update Settings</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewAppUpdateOpen(true)}
+                  className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-[#0A192F] dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-1.5"
+                >
+                  <Eye className="w-4 h-4" />
+                  <span>Preview Update Popup</span>
+                </button>
+              </div>
+            </form>
+
+            {/* Right Column: Live Status & Supabase Setup Info */}
+            <div className="space-y-4">
+              <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-amber-400/15 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+                    <Download className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <div className="text-xs font-bold text-[#0A192F] dark:text-white">Published Status</div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {appUpdateUpdatedAt ? `Updated ${new Date(appUpdateUpdatedAt).toLocaleString()}` : 'Not published yet'}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="space-y-2 text-xs pt-1">
+                  <div className="flex items-center justify-between py-1.5 border-b border-slate-100 dark:border-slate-800">
+                    <span className="text-slate-500 dark:text-slate-400">Latest Version</span>
+                    <span className="font-bold text-[#0A192F] dark:text-white">v{appUpdateVersion || '—'}</span>
+                  </div>
+                  <div className="flex items-center justify-between py-1.5 border-b border-slate-100 dark:border-slate-800">
+                    <span className="text-slate-500 dark:text-slate-400">Popup Active</span>
+                    <span className={`font-bold ${appUpdateEnablePopup ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500'}`}>
+                      {appUpdateEnablePopup ? 'Enabled' : 'Disabled'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between py-1.5">
+                    <span className="text-slate-500 dark:text-slate-400">Force Update</span>
+                    <span className={`font-bold ${appUpdateForceUpdate ? 'text-amber-600 dark:text-amber-400' : 'text-slate-500'}`}>
+                      {appUpdateForceUpdate ? 'Required (Locked)' : 'Optional (Later)'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+                <button
+                  type="button"
+                  onClick={() => setShowSupabaseSql((v) => !v)}
+                  className="w-full flex items-center justify-between text-left text-xs font-bold text-[#0A192F] dark:text-white"
+                >
+                  <span>Supabase Table &amp; Bucket SQL</span>
+                  <span className="text-amber-600 dark:text-amber-400">{showSupabaseSql ? 'Hide' : 'Show'}</span>
+                </button>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                  Saves automatically to Supabase cloud sync and writes directly to your <code className="font-mono">app_updates</code> table when configured.
+                </p>
+                {showSupabaseSql && (
+                  <pre className="p-3 rounded-xl bg-slate-950 text-slate-100 text-[10px] overflow-x-auto leading-relaxed font-mono select-all">
+{`CREATE TABLE IF NOT EXISTS public.app_updates (
+  id text PRIMARY KEY DEFAULT 'latest',
+  version text NOT NULL,
+  release_notes text DEFAULT '',
+  apk_url text NOT NULL,
+  enable_popup boolean DEFAULT false,
+  force_update boolean DEFAULT false,
+  updated_at timestamptz DEFAULT now()
+);
+ALTER TABLE public.app_updates ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "Public read app_updates"
+  ON public.app_updates FOR SELECT USING (true);
+CREATE POLICY "Write app_updates"
+  ON public.app_updates FOR ALL USING (true) WITH CHECK (true);`}
+                  </pre>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+        </main>
+      </PullToRefresh>
+
+      {/* Admin Preview of Student Update Popup */}
+      <AppUpdateModal
+        open={previewAppUpdateOpen}
+        update={{
+          id: 'latest',
+          version: appUpdateVersion.trim().replace(/^v/i, '') || '1.1.0',
+          release_notes: appUpdateNotes || 'Bug fixes and performance improvements.',
+          apk_url: appUpdateApkUrl,
+          enable_popup: true,
+          force_update: appUpdateForceUpdate,
+          updated_at: appUpdateUpdatedAt || new Date().toISOString(),
+        }}
+        onLater={() => setPreviewAppUpdateOpen(false)}
+      />
+      {previewAppUpdateOpen && appUpdateForceUpdate && (
+        <button
+          type="button"
+          onClick={() => setPreviewAppUpdateOpen(false)}
+          className="fixed bottom-5 right-5 z-[95] px-4 py-2.5 rounded-xl bg-white text-[#0A192F] text-xs font-bold shadow-2xl border border-slate-200 hover:bg-slate-100"
+        >
+          Close Force Preview
+        </button>
+      )}
+
+      {/* In-Place Admin Passcode Re-Verification Modal */}
+      {needsPasscodeReauth && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 animate-fadeIn"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="admin-reverify-title"
+        >
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden animate-scaleIn">
+            <div className="bg-gradient-to-br from-[#0A192F] via-[#112240] to-[#0A192F] text-white p-5 flex items-start justify-between gap-3 border-b border-white/10">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-10 h-10 rounded-xl bg-amber-400 text-[#0A192F] flex items-center justify-center shrink-0">
+                  <ShieldCheck className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[11px] font-bold text-amber-400 uppercase tracking-wider">
+                    In-Place Cloud Verification
+                  </div>
+                  <h2 id="admin-reverify-title" className="font-display text-base font-bold text-white truncate">
+                    Verify Server Admin Passcode
+                  </h2>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNeedsPasscodeReauth(false)}
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-xl text-slate-300 hover:text-white hover:bg-white/10 shrink-0"
+                aria-label="Close passcode dialog"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleReauthAdminPasscode} className="p-5 space-y-4">
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                Your cloud admin passcode needs verification before saving changes. All your unsaved form inputs remain
+                preserved in place.
+              </p>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">Server Admin Passcode</label>
+                <div className="relative">
+                  <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="password"
+                    autoFocus
+                    required
+                    value={reauthPasscode}
+                    onChange={(e) => setReauthPasscode(e.target.value)}
+                    placeholder="Enter ADMIN_PASSCODE"
+                    className="w-full h-11 pl-10 pr-4 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm focus:outline-none focus:ring-2 focus:ring-amber-400"
+                  />
+                </div>
+              </div>
+              <div className="flex items-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setNeedsPasscodeReauth(false)}
+                  className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={reauthing || !reauthPasscode.trim()}
+                  className="flex-1 min-h-[44px] px-5 rounded-xl bg-[#0A192F] dark:bg-amber-400 text-amber-400 dark:text-[#0A192F] text-sm font-bold flex items-center justify-center gap-2 disabled:opacity-50"
+                >
+                  {reauthing ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Verifying...</span>
+                    </>
+                  ) : (
+                    <span>Verify &amp; Continue</span>
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

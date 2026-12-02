@@ -25,7 +25,7 @@ db.exec(`
     role TEXT NOT NULL DEFAULT 'student',
     avatar_url TEXT DEFAULT '',
     class_name TEXT NOT NULL DEFAULT '10th',
-    batch_name TEXT NOT NULL DEFAULT 'Prime Study',
+    batch_name TEXT NOT NULL DEFAULT 'Abhay Batch',
     is_active INTEGER NOT NULL DEFAULT 1,
     batch_unlocked INTEGER NOT NULL DEFAULT 0,
     active_session_token TEXT NOT NULL DEFAULT '',
@@ -192,7 +192,60 @@ db.exec(`
     status TEXT NOT NULL DEFAULT 'Open',
     created_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS course_unlocks (
+    user_id TEXT NOT NULL,
+    course_id TEXT NOT NULL,
+    unlocked_at TEXT NOT NULL,
+    PRIMARY KEY(user_id, course_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS push_subscriptions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    endpoint TEXT UNIQUE NOT NULL,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    user_agent TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS folders (
+    id TEXT PRIMARY KEY,
+    course_id TEXT NOT NULL,
+    category TEXT NOT NULL,
+    parent_folder_id TEXT DEFAULT '',
+    title TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS app_updates (
+    id TEXT PRIMARY KEY,
+    version TEXT NOT NULL,
+    release_notes TEXT NOT NULL DEFAULT '',
+    apk_url TEXT NOT NULL DEFAULT '',
+    enable_popup INTEGER NOT NULL DEFAULT 0,
+    force_update INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+  );
 `);
+
+const materialColumns = (db.prepare('PRAGMA table_info(study_materials)').all() as Array<{ name: string }>).map((c) => c.name);
+if (!materialColumns.includes('attached_note_id')) {
+  db.exec("ALTER TABLE study_materials ADD COLUMN attached_note_id TEXT NOT NULL DEFAULT '';");
+}
+if (!materialColumns.includes('attached_note_title')) {
+  db.exec("ALTER TABLE study_materials ADD COLUMN attached_note_title TEXT NOT NULL DEFAULT '';");
+}
+if (!materialColumns.includes('attached_note_file_url')) {
+  db.exec("ALTER TABLE study_materials ADD COLUMN attached_note_file_url TEXT NOT NULL DEFAULT '';");
+}
+if (!materialColumns.includes('folder_id')) {
+  db.exec("ALTER TABLE study_materials ADD COLUMN folder_id TEXT NOT NULL DEFAULT '';");
+}
+if (!materialColumns.includes('download_folder_id')) {
+  db.exec("ALTER TABLE study_materials ADD COLUMN download_folder_id TEXT NOT NULL DEFAULT '';");
+}
 
 const userColumns = (db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>).map((c) => c.name);
 if (!userColumns.includes('batch_unlocked')) {
@@ -201,6 +254,79 @@ if (!userColumns.includes('batch_unlocked')) {
 if (!userColumns.includes('active_session_token')) {
   db.exec("ALTER TABLE users ADD COLUMN active_session_token TEXT NOT NULL DEFAULT '';");
 }
+
+const courseColumns = (db.prepare('PRAGMA table_info(courses)').all() as Array<{ name: string }>).map((c) => c.name);
+if (!courseColumns.includes('access_key')) {
+  db.exec("ALTER TABLE courses ADD COLUMN access_key TEXT NOT NULL DEFAULT '';");
+}
+
+const testColumns = (db.prepare('PRAGMA table_info(tests)').all() as Array<{ name: string }>).map((c) => c.name);
+if (!testColumns.includes('thumbnail_url')) {
+  db.exec("ALTER TABLE tests ADD COLUMN thumbnail_url TEXT NOT NULL DEFAULT '';");
+}
+if (!testColumns.includes('attachments_json')) {
+  db.exec("ALTER TABLE tests ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]';");
+}
+
+const notificationColumns = (db.prepare('PRAGMA table_info(notifications)').all() as Array<{ name: string }>).map((c) => c.name);
+if (!notificationColumns.includes('thumbnail_url')) {
+  db.exec("ALTER TABLE notifications ADD COLUMN thumbnail_url TEXT NOT NULL DEFAULT '';");
+}
+const supportColumns = (db.prepare('PRAGMA table_info(support_tickets)').all() as Array<{ name: string }>).map((c) => c.name);
+if (!supportColumns.includes('admin_reply')) {
+  db.exec("ALTER TABLE support_tickets ADD COLUMN admin_reply TEXT NOT NULL DEFAULT '';");
+}
+if (!supportColumns.includes('replied_at')) {
+  db.exec("ALTER TABLE support_tickets ADD COLUMN replied_at TEXT NOT NULL DEFAULT '';");
+}
+if (!supportColumns.includes('resolved_at')) {
+  db.exec("ALTER TABLE support_tickets ADD COLUMN resolved_at TEXT NOT NULL DEFAULT '';");
+}
+if (!supportColumns.includes('updated_at')) {
+  db.exec("ALTER TABLE support_tickets ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';");
+  db.prepare("UPDATE support_tickets SET updated_at = created_at WHERE TRIM(updated_at) = ''").run();
+}
+const downloadColumns = (db.prepare('PRAGMA table_info(downloads)').all() as Array<{ name: string }>).map((c) => c.name);
+if (!downloadColumns.includes('item_type')) {
+  db.exec("ALTER TABLE downloads ADD COLUMN item_type TEXT NOT NULL DEFAULT 'material';");
+}
+if (!downloadColumns.includes('category')) {
+  db.exec("ALTER TABLE downloads ADD COLUMN category TEXT NOT NULL DEFAULT '';");
+}
+if (!downloadColumns.includes('course_id')) {
+  db.exec("ALTER TABLE downloads ADD COLUMN course_id TEXT NOT NULL DEFAULT '';");
+}
+if (!downloadColumns.includes('title')) {
+  db.exec("ALTER TABLE downloads ADD COLUMN title TEXT NOT NULL DEFAULT '';");
+}
+if (!downloadColumns.includes('subject')) {
+  db.exec("ALTER TABLE downloads ADD COLUMN subject TEXT NOT NULL DEFAULT '';");
+}
+if (!downloadColumns.includes('file_url')) {
+  db.exec("ALTER TABLE downloads ADD COLUMN file_url TEXT NOT NULL DEFAULT '';");
+}
+if (!downloadColumns.includes('video_url')) {
+  db.exec("ALTER TABLE downloads ADD COLUMN video_url TEXT NOT NULL DEFAULT '';");
+}
+if (!downloadColumns.includes('file_size_label')) {
+  db.exec("ALTER TABLE downloads ADD COLUMN file_size_label TEXT NOT NULL DEFAULT '';");
+}
+if (!downloadColumns.includes('mime_type')) {
+  db.exec("ALTER TABLE downloads ADD COLUMN mime_type TEXT NOT NULL DEFAULT '';");
+}
+if (!downloadColumns.includes('thumbnail_url')) {
+  db.exec("ALTER TABLE downloads ADD COLUMN thumbnail_url TEXT NOT NULL DEFAULT '';");
+}
+if (!downloadColumns.includes('parent_id')) {
+  db.exec("ALTER TABLE downloads ADD COLUMN parent_id TEXT NOT NULL DEFAULT '';");
+}
+if (!downloadColumns.includes('description')) {
+  db.exec("ALTER TABLE downloads ADD COLUMN description TEXT NOT NULL DEFAULT '';");
+}
+if (!downloadColumns.includes('folder_id')) {
+  db.exec("ALTER TABLE downloads ADD COLUMN folder_id TEXT NOT NULL DEFAULT '';");
+}
+db.prepare("UPDATE users SET batch_name = 'Abhay Batch' WHERE batch_name = 'Prime Study' OR TRIM(batch_name) = ''").run();
 
 export function generateId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(8).toString('hex')}`;

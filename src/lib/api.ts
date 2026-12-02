@@ -33,7 +33,7 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
   const contentType = res.headers.get('content-type') || '';
   if (!res.ok) {
     if (contentType.includes('application/json')) {
-      const data = (await res.json()) as { error?: string; code?: string };
+      const data = (await res.json()) as { error?: string; code?: string; courseId?: string };
       if (
         res.status === 401 &&
         (data.code === 'SESSION_REPLACED' ||
@@ -51,10 +51,25 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
           );
         }
       }
-      if (res.status === 403 && data.code === 'BATCH_LOCKED' && typeof window !== 'undefined') {
+      if (
+        (data.code === 'ADMIN_CLOUD_SESSION_EXPIRED' || (res.status === 401 && path.startsWith('/api/admin/'))) &&
+        typeof window !== 'undefined'
+      ) {
+        window.dispatchEvent(
+          new CustomEvent('prime-study-admin-reverify', {
+            detail: {
+              message: data.error || 'Admin session expired. Please verify your Server Admin Passcode to continue.',
+            },
+          })
+        );
+      }
+      if (res.status === 403 && (data.code === 'BATCH_LOCKED' || data.code === 'COURSE_LOCKED') && typeof window !== 'undefined') {
         window.dispatchEvent(
           new CustomEvent('prime-study-batch-locked', {
-            detail: { message: data.error || 'Please enter your Access Key to unlock study resources.' },
+            detail: {
+              message: data.error || 'Please enter your Access Key to unlock study resources.',
+              courseId: data.courseId || '',
+            },
           })
         );
       }

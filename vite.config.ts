@@ -16,6 +16,7 @@ export default defineConfig(() => {
         includeAssets: [
           'manifest.webmanifest',
           'offline.html',
+          'sw-push.js',
           'apple-touch-icon.png',
           'pwa-192x192.png',
           'pwa-512x512.png',
@@ -23,13 +24,20 @@ export default defineConfig(() => {
           'assets/aistudio/IMG_20261130_150159_fd398ca7.jpg',
         ],
         workbox: {
+          importScripts: ['/sw-push.js'],
           globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,woff,woff2,webmanifest}'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           cleanupOutdatedCaches: true,
           clientsClaim: true,
           skipWaiting: true,
           navigateFallback: 'index.html',
-          navigateFallbackDenylist: [/^\/api\//, /^\/uploads\//, /^\/manifest\.(webmanifest|json)$/, /^\/sw\.js$/],
+          navigateFallbackDenylist: [
+            /^\/api\//,
+            /^\/uploads\//,
+            /^\/manifest\.(webmanifest|json)$/,
+            /^\/sw\.js$/,
+            /^\/sw-push\.js$/,
+          ],
           runtimeCaching: [
             {
               urlPattern: ({ url }) => url.pathname.startsWith('/api/') || url.pathname.startsWith('/uploads/'),
@@ -67,7 +75,6 @@ export default defineConfig(() => {
         },
         devOptions: {
           enabled: false,
-          type: 'classic',
         },
       }),
       {

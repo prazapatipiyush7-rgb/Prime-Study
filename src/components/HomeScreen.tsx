@@ -22,6 +22,7 @@ import {
   User,
 } from '../types';
 import { BrandMark, DEFAULT_COURSE_BANNER, DEFAULT_COURSE_TITLE } from './BrandMark';
+import { PullToRefresh } from './PullToRefresh';
 
 interface HomeScreenProps {
   user: User;
@@ -30,8 +31,10 @@ interface HomeScreenProps {
   continueLearning: StudyMaterial[];
   announcements: NotificationItem[];
   unreadCount: number;
+  isAdmin?: boolean;
   isBatchUnlocked?: boolean;
-  onRequestUnlock?: () => void;
+  onRequestUnlock?: (course?: Course | null) => void;
+  onRefresh?: () => Promise<void> | void;
   onOpenNotifications: () => void;
   onOpenDrawer: () => void;
   onNavigate: (screen: ActiveScreen) => void;
@@ -53,8 +56,10 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   continueLearning,
   announcements,
   unreadCount,
+  isAdmin: isAdminProp,
   isBatchUnlocked = false,
   onRequestUnlock,
+  onRefresh,
   onOpenNotifications,
   onOpenDrawer,
   onNavigate,
@@ -63,8 +68,9 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 }) => {
   const [bannerError, setBannerError] = useState(false);
   const greeting = getTimeGreeting();
-  const isAdmin = user.role === 'admin';
-  const hasAccess = isAdmin || isBatchUnlocked;
+  const isAdmin = isAdminProp ?? user.role === 'admin';
+  const isFreeCourse = Boolean(course && !course.has_access_key);
+  const hasAccess = isAdmin || isFreeCourse || (course && course.is_locked !== undefined ? !course.is_locked : isBatchUnlocked);
   const courseTitle = course?.title || DEFAULT_COURSE_TITLE;
   const courseBanner = course?.banner_url || DEFAULT_COURSE_BANNER;
 
@@ -75,14 +81,14 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 
   const guardAction = (fn: () => void) => {
     if (!hasAccess) {
-      onRequestUnlock?.();
+      onRequestUnlock?.(course);
       return;
     }
     fn();
   };
 
   return (
-    <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-slate-50 pb-24">
+    <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-slate-50 dark:bg-slate-950 pb-24 animate-fadeIn">
       {/* Top Header */}
       <header className="sticky top-0 z-30 bg-[#0A192F] text-white border-b border-white/10">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 py-3.5 flex items-center justify-between gap-3">
@@ -122,9 +128,10 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         </div>
       </header>
 
+      <PullToRefresh onRefresh={onRefresh || (() => {})} mode="window">
       <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5 space-y-6">
         {/* Course Dashboard / Featured Batch Card */}
-        <section className="bg-gradient-to-br from-[#0A192F] via-[#112240] to-[#0A192F] text-white rounded-2xl border border-[#1B3358] overflow-hidden grid lg:grid-cols-12 items-center">
+        <section className="bg-gradient-to-br from-[#0A192F] via-[#112240] to-[#0A192F] text-white rounded-2xl border border-[#1B3358] overflow-hidden grid lg:grid-cols-12 items-center animate-slideUp">
           <div className="lg:col-span-6 w-full aspect-video bg-[#061021] overflow-hidden">
             {!bannerError ? (
               <img
@@ -152,10 +159,15 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               ) : (
                 <div className="text-xs font-semibold text-amber-400">Class 10th · Session 2026-27</div>
               )}
+              {isFreeCourse && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 text-[11px] font-extrabold tracking-wide">
+                  <span>Free Course</span>
+                </span>
+              )}
               {!hasAccess && (
                 <button
                   type="button"
-                  onClick={() => onRequestUnlock?.()}
+                  onClick={() => onRequestUnlock?.(course)}
                   className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-amber-400 text-[#0A192F] text-[11px] font-extrabold tracking-wide hover:bg-amber-300 transition"
                 >
                   <Lock className="w-3 h-3 shrink-0" />
@@ -178,7 +190,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               {!hasAccess ? (
                 <button
                   type="button"
-                  onClick={() => onRequestUnlock?.()}
+                  onClick={() => onRequestUnlock?.(course)}
                   className="min-h-[44px] px-5 py-2.5 rounded-xl bg-amber-400 text-[#0A192F] font-bold text-xs sm:text-sm flex items-center gap-2 hover:bg-amber-300 transition shadow-sm"
                 >
                   <KeyRound className="w-4 h-4 shrink-0" />
@@ -221,20 +233,20 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         </section>
 
         {/* Separate Student Learning Progress Card */}
-        <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3.5">
+        <section className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <TrendingUp className="w-5 h-5 text-amber-500 shrink-0" />
-              <h3 className="font-display text-base font-bold text-[#0A192F] truncate">
+              <h3 className="font-display text-base font-bold text-[#0A192F] dark:text-white truncate">
                 Student Learning Progress
               </h3>
             </div>
-            <span className="font-mono text-xs sm:text-sm font-bold text-[#0A192F] tabular-nums shrink-0">
+            <span className="font-mono text-xs sm:text-sm font-bold text-[#0A192F] dark:text-amber-400 tabular-nums shrink-0">
               {lecturePct}%
             </span>
           </div>
 
-          <div className="w-full h-2.5 rounded-full bg-slate-100 overflow-hidden">
+          <div className="w-full h-2.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
             <div
               className="h-full bg-amber-400 rounded-full transition-all"
               style={{ width: `${lecturePct}%` }}
@@ -242,23 +254,23 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           </div>
 
           <div className="grid grid-cols-3 gap-2.5 sm:gap-3 pt-0.5 text-center">
-            <div className="bg-slate-50 border border-slate-100 rounded-xl py-2.5 px-2 min-w-0">
-              <div className="font-display text-sm sm:text-base font-bold text-[#0A192F] tabular-nums truncate">
+            <div className="bg-slate-50 dark:bg-slate-800/80 border border-slate-100 dark:border-slate-700 rounded-xl py-2.5 px-2 min-w-0">
+              <div className="font-display text-sm sm:text-base font-bold text-[#0A192F] dark:text-white tabular-nums truncate">
                 {progress?.completedLectures ?? 0}/{progress?.totalLectures ?? 0}
               </div>
-              <div className="text-[11px] font-medium text-slate-500 truncate mt-0.5">Lectures</div>
+              <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate mt-0.5">Lectures</div>
             </div>
-            <div className="bg-slate-50 border border-slate-100 rounded-xl py-2.5 px-2 min-w-0">
-              <div className="font-display text-sm sm:text-base font-bold text-amber-600 tabular-nums truncate">
+            <div className="bg-slate-50 dark:bg-slate-800/80 border border-slate-100 dark:border-slate-700 rounded-xl py-2.5 px-2 min-w-0">
+              <div className="font-display text-sm sm:text-base font-bold text-amber-600 dark:text-amber-400 tabular-nums truncate">
                 {progress?.completedDpps ?? 0}/{progress?.totalDpps ?? 0}
               </div>
-              <div className="text-[11px] font-medium text-slate-500 truncate mt-0.5">DPPs</div>
+              <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate mt-0.5">DPPs</div>
             </div>
-            <div className="bg-slate-50 border border-slate-100 rounded-xl py-2.5 px-2 min-w-0">
-              <div className="font-display text-sm sm:text-base font-bold text-[#0A192F] tabular-nums truncate">
+            <div className="bg-slate-50 dark:bg-slate-800/80 border border-slate-100 dark:border-slate-700 rounded-xl py-2.5 px-2 min-w-0">
+              <div className="font-display text-sm sm:text-base font-bold text-[#0A192F] dark:text-white tabular-nums truncate">
                 {progress?.avgScorePercent ?? 0}%
               </div>
-              <div className="text-[11px] font-medium text-slate-500 truncate mt-0.5">Test Avg</div>
+              <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate mt-0.5">Test Avg</div>
             </div>
           </div>
         </section>
@@ -266,40 +278,40 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         {/* Continue Learning */}
         <section className="space-y-3">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="font-display text-lg font-bold text-[#0A192F] min-w-0 truncate">Continue Learning</h3>
+            <h3 className="font-display text-lg font-bold text-[#0A192F] dark:text-white min-w-0 truncate">Continue Learning</h3>
             <button
               type="button"
               onClick={() =>
                 guardAction(() => onNavigate({ name: 'study_category', category: 'lectures', title: 'Lectures' }))
               }
-              className="text-xs font-semibold text-[#0A192F] hover:text-amber-600 shrink-0 inline-flex items-center gap-1"
+              className="text-xs font-semibold text-[#0A192F] dark:text-amber-400 hover:text-amber-600 dark:hover:text-amber-300 shrink-0 inline-flex items-center gap-1"
             >
-              {!hasAccess && <Lock className="w-3 h-3 text-amber-600 shrink-0" />}
+              {!hasAccess && <Lock className="w-3 h-3 text-amber-600 dark:text-amber-400 shrink-0" />}
               <span>All Lectures</span>
             </button>
           </div>
           {!hasAccess ? (
-            <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 text-xs sm:text-sm text-slate-600 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 text-xs sm:text-sm text-slate-600 dark:text-slate-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 min-w-0">
-                <Lock className="w-4 h-4 text-amber-600 shrink-0" />
+                <Lock className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
                 <span>Batch study materials are locked. Unlock access with your batch key to start watching lectures.</span>
               </div>
               <button
                 type="button"
-                onClick={() => onRequestUnlock?.()}
-                className="min-h-[40px] px-4 py-2 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-bold shrink-0 self-start sm:self-auto inline-flex items-center gap-1.5"
+                onClick={() => onRequestUnlock?.(course)}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-[#0A192F] dark:bg-amber-400 text-amber-400 dark:text-[#0A192F] text-xs font-bold shrink-0 self-start sm:self-auto inline-flex items-center gap-1.5"
               >
                 <KeyRound className="w-3.5 h-3.5 shrink-0" />
                 <span>Purchase</span>
               </button>
             </div>
           ) : continueLearning.length === 0 ? (
-            <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 text-xs sm:text-sm text-slate-500 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 text-xs sm:text-sm text-slate-500 dark:text-slate-400 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <span>No lectures in progress yet.</span>
               <button
                 type="button"
                 onClick={() => onNavigate({ name: 'study_category', category: 'lectures', title: 'Lectures' })}
-                className="min-h-[40px] px-4 py-2 rounded-xl bg-[#0A192F] text-white text-xs font-semibold shrink-0 self-start sm:self-auto"
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-[#0A192F] dark:bg-amber-400 text-white dark:text-[#0A192F] text-xs font-semibold shrink-0 self-start sm:self-auto"
               >
                 Browse Lectures
               </button>
@@ -315,7 +327,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                     key={lec.id}
                     type="button"
                     onClick={() => guardAction(() => onPlayLecture(lec))}
-                    className="min-w-0 w-full text-left bg-white rounded-2xl border border-slate-200 overflow-hidden hover:border-[#0A192F] transition group"
+                    className="min-w-0 w-full text-left bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden hover:border-[#0A192F] dark:hover:border-amber-400/50 transition group"
                   >
                     <div className="relative aspect-video bg-[#0A192F]">
                       {lec.thumbnail_url ? (
@@ -337,10 +349,10 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                       </div>
                     </div>
                     <div className="p-3.5">
-                      <div className="text-[11px] font-semibold text-amber-600 truncate">{lec.subject}</div>
-                      <div className="font-semibold text-sm text-[#0A192F] line-clamp-2 mt-0.5 break-words">{lec.title}</div>
-                      <div className="mt-2.5 w-full h-1.5 rounded-full bg-slate-100 overflow-hidden">
-                        <div className="h-full bg-[#0A192F] rounded-full" style={{ width: `${pct}%` }} />
+                      <div className="text-[11px] font-semibold text-amber-600 dark:text-amber-400 truncate">{lec.subject}</div>
+                      <div className="font-semibold text-sm text-[#0A192F] dark:text-white line-clamp-2 mt-0.5 break-words">{lec.title}</div>
+                      <div className="mt-2.5 w-full h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                        <div className="h-full bg-[#0A192F] dark:bg-amber-400 rounded-full" style={{ width: `${pct}%` }} />
                       </div>
                     </div>
                   </button>
@@ -351,29 +363,39 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         </section>
 
         {/* Important Announcements */}
-        <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3">
+        <section className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <Megaphone className="w-5 h-5 text-amber-500 shrink-0" />
-              <h3 className="font-display text-base font-bold text-[#0A192F] truncate">Important Announcements</h3>
+              <h3 className="font-display text-base font-bold text-[#0A192F] dark:text-white truncate">Important Announcements</h3>
             </div>
             <button
               type="button"
               onClick={onOpenNotifications}
-              className="text-xs font-semibold text-[#0A192F] hover:text-amber-600 shrink-0"
+              className="text-xs font-semibold text-[#0A192F] dark:text-amber-400 hover:text-amber-600 dark:hover:text-amber-300 shrink-0"
             >
               View History
             </button>
           </div>
           {announcements.length === 0 ? (
-            <p className="text-xs text-slate-500">No announcements yet.</p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">No announcements yet.</p>
           ) : (
             <div className="grid md:grid-cols-2 gap-3">
               {announcements.slice(0, 4).map((ann) => (
-                <div key={ann.id} className="min-w-0 p-3.5 rounded-xl bg-slate-50 border border-slate-200">
-                  <div className="text-xs font-bold text-[#0A192F] break-words">{ann.title}</div>
-                  <p className="text-xs text-slate-600 mt-1 leading-relaxed break-words">{ann.message}</p>
-                  <div className="text-[11px] text-slate-400 mt-1.5 tabular-nums">
+                <div key={ann.id} className="min-w-0 p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 animate-cardEnter">
+                  {ann.thumbnail_url && (
+                    <div className="mb-2.5 rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-900 h-32">
+                      <img
+                        src={ann.thumbnail_url}
+                        alt={ann.title}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                    </div>
+                  )}
+                  <div className="text-xs font-bold text-[#0A192F] dark:text-white break-words">{ann.title}</div>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 mt-1 leading-relaxed break-words">{ann.message}</p>
+                  <div className="text-[11px] text-slate-400 dark:text-slate-500 mt-1.5 tabular-nums">
                     {new Date(ann.created_at).toLocaleDateString()}
                   </div>
                 </div>
@@ -384,10 +406,11 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 
         {/* Warm Footer */}
         <footer className="pt-2 pb-4 text-center space-y-1">
-          <p className="text-xs font-semibold text-slate-600">Made with ❤️ from Prime Study</p>
-          <p className="text-[11px] font-medium text-slate-500">Created by One &amp; Only Piyush❤️❤️</p>
+          <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">Made with ❤️ by Prime Study</p>
+          <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Created by One &amp; Only Piyush❤️❤️</p>
         </footer>
       </main>
+      </PullToRefresh>
     </div>
   );
 };

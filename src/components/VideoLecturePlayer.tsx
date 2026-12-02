@@ -1,6 +1,15 @@
-import React, { useRef, useState } from 'react';
-import { CheckCircle2, FileText, X } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { CheckCircle2, Download, FileText, Loader2, X } from 'lucide-react';
 import { apiRequest } from '../lib/api';
+import {
+  downloadFileWithProgress,
+  DownloadProgress,
+  formatBytesLabel,
+  getOfflineCachedBlobUrl,
+  hasOfflineCachedFile,
+  saveOfflineDownloadRecord,
+} from '../lib/offlineStorage';
+import { resolveVideoSource } from '../lib/videoSource';
 import { StudyMaterial } from '../types';
 import { SmartVideoPlayer } from './SmartVideoPlayer';
 
@@ -23,11 +32,49 @@ export const VideoLecturePlayer: React.FC<VideoLecturePlayerProps> = ({
   const startPos = Math.min(lecture.watched_seconds || 0, Math.max(0, initialDuration - 5));
 
   const [completed, setCompleted] = useState(lecture.is_completed === 1);
+  const [resolvedVideoUrl, setResolvedVideoUrl] = useState<string>(lecture.video_url || '');
+  const [videoDownloaded, setVideoDownloaded] = useState<boolean>(lecture.is_downloaded === 1);
+  const [videoProgress, setVideoProgress] = useState<DownloadProgress | null>(null);
+  const [noteProgress, setNoteProgress] = useState<DownloadProgress | null>(null);
+  const [downloadMsg, setDownloadMsg] = useState<string | null>(null);
+  const [downloadErr, setDownloadErr] = useState<string | null>(null);
+
   const progressStateRef = useRef<{ currentSec: number; durationSec: number; lastSavedAt: number }>({
     currentSec: startPos,
     durationSec: initialDuration,
     lastSavedAt: 0,
   });
+
+  const videoSource = resolveVideoSource(lecture.video_url);
+  const canDownloadVideo = videoSource.kind === 'direct_video';
+
+  useEffect(() => {
+    let active = true;
+    let revokeUrl: string | null = null;
+    const rawUrl = lecture.video_url || '';
+    setResolvedVideoUrl(rawUrl);
+
+    if (rawUrl) {
+      hasOfflineCachedFile(rawUrl).then((cached) => {
+        if (active && cached) setVideoDownloaded(true);
+      });
+      getOfflineCachedBlobUrl(rawUrl).then((blobUrl) => {
+        if (!active) {
+          if (blobUrl) URL.revokeObjectURL(blobUrl);
+          return;
+        }
+        if (blobUrl) {
+          revokeUrl = blobUrl;
+          setResolvedVideoUrl(blobUrl);
+        }
+      });
+    }
+
+    return () => {
+      active = false;
+      if (revokeUrl) URL.revokeObjectURL(revokeUrl);
+    };
+  }, [lecture.id, lecture.video_url]);
 
   const saveProgress = async (pos: number, dur: number, done: boolean) => {
     try {
@@ -80,6 +127,133 @@ export const VideoLecturePlayer: React.FC<VideoLecturePlayerProps> = ({
     await saveProgress(dur, dur, true);
   };
 
+  const handleDownloadLectureOffline = async () => {
+    if (!lecture.video_url || !canDownloadVideo) return;
+    setDownloadErr(null);
+    setDownloadMsg(null);
+    setVideoProgress({ receivedBytes: 0, totalBytes: 0, percent: 0 });
+    const cleanName = lecture.title.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48) || 'lecture';
+    const extMatch = lecture.video_url.split(/[?#]/)[0].match(/\.([a-zA-Z0-9]{2,5})$/);
+    const fileName = `${cleanName}.${extMatch?.[1] || 'mp4'}`;
+
+    try {
+      const res = await downloadFileWithProgress(lecture.video_url, {
+        fallbackMimeType: 'video/mp4',
+        triggerDeviceSave: true,
+        fileName,
+        onProgress: (p) => setVideoProgress(p),
+      });
+
+      if (lecture.attached_note_file_url) {
+        await downloadFileWithProgress(lecture.attached_note_file_url, {
+          fallbackMimeType: 'application/pdf',
+        }).catch(() => {});
+      }
+
+      await saveOfflineDownloadRecord({
+        ...lecture,
+        file_size_label: res.sizeLabel || lecture.file_size_label,
+        is_downloaded: 1,
+        downloaded_at: new Date().toISOString(),
+        mime_type: res.mimeType,
+        item_type: 'lecture_video',
+      });
+
+      await apiRequest('/api/downloads', {
+        method: 'POST',
+        body: JSON.stringify({
+          materialId: lecture.id,
+          courseId: lecture.course_id || 'general',
+          category: 'lectures',
+          subject: lecture.subject,
+          title: lecture.title,
+          description: lecture.description,
+          fileUrl: lecture.video_url,
+          videoUrl: lecture.video_url,
+          fileSizeLabel: res.sizeLabel || lecture.file_size_label,
+          mimeType: res.mimeType,
+          itemType: 'lecture_video',
+          folderId: lecture.download_folder_id || lecture.folder_id || '',
+        }),
+      }).catch(() => {});
+
+      const blobUrl = await getOfflineCachedBlobUrl(lecture.video_url);
+      if (blobUrl) setResolvedVideoUrl(blobUrl);
+
+      setVideoDownloaded(true);
+      setDownloadMsg(`Lecture saved to My Downloads (${res.sizeLabel || formatBytesLabel(res.sizeBytes)}) and your device.`);
+      onProgressUpdated();
+    } catch (err) {
+      setDownloadErr(err instanceof Error ? err.message : 'Unable to download lecture.');
+    } finally {
+      setVideoProgress(null);
+    }
+  };
+
+  const handleDownloadAttachedNotes = async () => {
+    if (!lecture.attached_note_file_url) return;
+    setDownloadErr(null);
+    setDownloadMsg(null);
+    setNoteProgress({ receivedBytes: 0, totalBytes: 0, percent: 0 });
+    const noteTitle = lecture.attached_note_title || `${lecture.title} Notes`;
+    const fileName = `${noteTitle.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48) || 'lecture_notes'}.pdf`;
+
+    try {
+      const res = await downloadFileWithProgress(lecture.attached_note_file_url, {
+        fallbackMimeType: 'application/pdf',
+        triggerDeviceSave: true,
+        fileName,
+        onProgress: (p) => setNoteProgress(p),
+      });
+
+      await saveOfflineDownloadRecord({
+        id: lecture.attached_note_id || `note_${lecture.id}`,
+        course_id: lecture.course_id,
+        category: 'lectures',
+        subject: lecture.subject,
+        title: noteTitle,
+        description: `Attached notes for ${lecture.title}`,
+        teacher_name: lecture.teacher_name,
+        file_url: lecture.attached_note_file_url,
+        video_url: '',
+        thumbnail_url: '',
+        duration_seconds: 0,
+        file_size_label: res.sizeLabel || 'PDF',
+        chapter_number: lecture.chapter_number,
+        content_body: '',
+        created_at: lecture.created_at,
+        is_downloaded: 1,
+        downloaded_at: new Date().toISOString(),
+        mime_type: res.mimeType,
+        item_type: 'attached_note',
+      });
+
+      await apiRequest('/api/downloads', {
+        method: 'POST',
+        body: JSON.stringify({
+          courseId: lecture.course_id || 'general',
+          category: 'lectures',
+          subject: lecture.subject,
+          title: noteTitle,
+          description: `Attached notes for ${lecture.title}`,
+          fileUrl: lecture.attached_note_file_url,
+          fileSizeLabel: res.sizeLabel || 'PDF',
+          mimeType: res.mimeType,
+          itemType: 'attached_note',
+          folderId: lecture.download_folder_id || lecture.folder_id || '',
+          parentId: lecture.id,
+        }),
+      }).catch(() => {});
+
+      setDownloadMsg(`Lecture notes saved offline (${res.sizeLabel || 'PDF'}) and downloaded to your device.`);
+      onProgressUpdated();
+    } catch (err) {
+      setDownloadErr(err instanceof Error ? err.message : 'Unable to download lecture notes.');
+    } finally {
+      setNoteProgress(null);
+    }
+  };
+
   const handleClose = async () => {
     const { currentSec, durationSec } = progressStateRef.current;
     if (currentSec > startPos || completed) {
@@ -96,7 +270,7 @@ export const VideoLecturePlayer: React.FC<VideoLecturePlayerProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-start sm:items-center justify-center p-0 sm:p-4 overflow-y-auto overflow-x-hidden">
-      <div className="w-full max-w-4xl bg-white sm:rounded-2xl overflow-hidden shadow-2xl border-0 sm:border sm:border-slate-200 flex flex-col h-full sm:h-auto sm:max-h-[92vh]">
+      <div className="w-full max-w-4xl bg-white dark:bg-slate-900 sm:rounded-2xl overflow-hidden shadow-2xl border-0 sm:border sm:border-slate-200 dark:sm:border-slate-800 flex flex-col h-full sm:h-auto sm:max-h-[92vh]">
         {/* Player Top Header */}
         <div className="bg-[#0A192F] text-white px-4 py-3 flex items-center justify-between gap-3 shrink-0">
           <div className="min-w-0 flex-1">
@@ -119,7 +293,7 @@ export const VideoLecturePlayer: React.FC<VideoLecturePlayerProps> = ({
         {/* Responsive 16:9 Smart Video Player */}
         <div className="w-full shrink-0">
           <SmartVideoPlayer
-            url={lecture.video_url}
+            url={resolvedVideoUrl}
             title={lecture.title}
             initialPositionSec={startPos}
             onProgressTick={handleProgressTick}
@@ -127,38 +301,152 @@ export const VideoLecturePlayer: React.FC<VideoLecturePlayerProps> = ({
           />
         </div>
 
-        {/* Lecture Details & Related Study Materials */}
-        <div className="p-4 sm:p-6 overflow-y-auto overflow-x-hidden space-y-5 bg-slate-50 flex-1 min-h-0">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white p-4 rounded-xl border border-slate-200">
-            <div className="min-w-0">
-              <h4 className="font-display text-base font-bold text-[#0A192F] break-words">{lecture.title}</h4>
-              {lecture.description && (
-                <p className="text-xs sm:text-sm text-slate-600 mt-1 leading-relaxed break-words">
-                  {lecture.description}
-                </p>
-              )}
+        {/* Lecture Details & Attached Lecture Notes & Related Study Materials */}
+        <div className="p-4 sm:p-6 overflow-y-auto overflow-x-hidden space-y-5 bg-slate-50 dark:bg-slate-950 flex-1 min-h-0">
+          <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h4 className="font-display text-base font-bold text-[#0A192F] dark:text-white break-words">{lecture.title}</h4>
+                {lecture.description && (
+                  <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 mt-1 leading-relaxed break-words">
+                    {lecture.description}
+                  </p>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {canDownloadVideo && (
+                  <button
+                    type="button"
+                    disabled={Boolean(videoProgress)}
+                    onClick={handleDownloadLectureOffline}
+                    className="min-h-[44px] px-4 py-2 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold flex items-center justify-center gap-2 hover:bg-amber-300 transition disabled:opacity-70"
+                  >
+                    {videoProgress ? (
+                      <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                    ) : (
+                      <Download className="w-4 h-4 shrink-0" />
+                    )}
+                    <span>
+                      {videoProgress
+                        ? `Downloading ${videoProgress.percent ?? ''}%`
+                        : videoDownloaded
+                          ? 'Saved Offline (Re-download)'
+                          : 'Download Lecture Offline'}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleMarkCompleted}
+                  disabled={completed}
+                  className={`min-h-[44px] px-4 py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 transition ${
+                    completed
+                      ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
+                      : 'bg-[#0A192F] text-white hover:bg-[#112240]'
+                  }`}
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>{completed ? 'Lecture Completed' : 'Mark Completed'}</span>
+                </button>
+              </div>
             </div>
-            <button
-              type="button"
-              onClick={handleMarkCompleted}
-              disabled={completed}
-              className={`min-h-[44px] px-4 py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 shrink-0 transition ${
-                completed
-                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                  : 'bg-[#0A192F] text-white hover:bg-[#112240]'
-              }`}
-            >
-              <CheckCircle2 className="w-4 h-4 shrink-0" />
-              <span>{completed ? 'Lecture Completed' : 'Mark Completed'}</span>
-            </button>
+
+            {videoProgress && (
+              <div className="space-y-1 bg-slate-50 dark:bg-slate-800 p-2.5 rounded-xl border border-slate-200 dark:border-slate-700">
+                <div className="flex items-center justify-between text-[11px] font-semibold text-[#0A192F] dark:text-slate-200 tabular-nums">
+                  <span>Downloading lecture video for offline viewing...</span>
+                  <span>
+                    {videoProgress.percent !== null ? `${videoProgress.percent}%` : ''}{' '}
+                    {videoProgress.receivedBytes > 0 ? `(${formatBytesLabel(videoProgress.receivedBytes)})` : ''}
+                  </span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
+                  <div
+                    className="h-full bg-amber-400 transition-all duration-150"
+                    style={{ width: `${videoProgress.percent ?? 55}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {downloadMsg && (
+              <div className="text-xs font-medium text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 rounded-xl px-3 py-2">
+                {downloadMsg}
+              </div>
+            )}
+            {downloadErr && (
+              <div className="text-xs font-medium text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-xl px-3 py-2">
+                {downloadErr}
+              </div>
+            )}
           </div>
 
+          {(lecture.attached_note_file_url || lecture.attached_note_title) && (
+            <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 p-4 rounded-xl space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-bold text-amber-800 dark:text-amber-300 uppercase tracking-wide">
+                    Attached Lecture Notes
+                  </div>
+                  <div className="font-display text-sm font-bold text-[#0A192F] dark:text-white truncate mt-0.5">
+                    {lecture.attached_note_title || 'Class Notes PDF'}
+                  </div>
+                </div>
+                {lecture.attached_note_file_url && (
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={Boolean(noteProgress)}
+                      onClick={handleDownloadAttachedNotes}
+                      className="min-h-[38px] px-3.5 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-bold inline-flex items-center gap-1.5"
+                    >
+                      {noteProgress ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+                      <span>{noteProgress ? `${noteProgress.percent ?? 0}%` : 'Download'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onOpenMaterial({
+                        id: lecture.attached_note_id || `note_${lecture.id}`,
+                        course_id: lecture.course_id,
+                        category: 'lectures',
+                        subject: lecture.subject,
+                        title: lecture.attached_note_title || 'Lecture Notes',
+                        description: 'Attached notes for this lecture',
+                        teacher_name: lecture.teacher_name,
+                        file_url: lecture.attached_note_file_url || '',
+                        video_url: '',
+                        thumbnail_url: '',
+                        duration_seconds: 0,
+                        file_size_label: 'PDF',
+                        chapter_number: lecture.chapter_number,
+                        content_body: '',
+                        created_at: lecture.created_at,
+                      })}
+                      className="min-h-[38px] px-4 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold inline-flex items-center gap-1.5"
+                    >
+                      <FileText className="w-4 h-4" />
+                      <span>View Notes</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+              {noteProgress && (
+                <div className="h-1.5 w-full rounded-full bg-amber-200 dark:bg-slate-700 overflow-hidden">
+                  <div
+                    className="h-full bg-[#0A192F] dark:bg-amber-400 transition-all duration-150"
+                    style={{ width: `${noteProgress.percent ?? 55}%` }}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
           {lessonNotes.length > 0 && (
-            <div className="bg-white p-4 rounded-xl border border-slate-200 space-y-1.5">
-              <h5 className="font-display text-xs font-bold uppercase tracking-wide text-slate-500">
-                Lecture Notes & Key Points
+            <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-1.5">
+              <h5 className="font-display text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                Lecture Notes &amp; Key Points
               </h5>
-              <div className="text-xs sm:text-sm text-slate-700 space-y-1 leading-relaxed break-words">
+              <div className="text-xs sm:text-sm text-slate-700 dark:text-slate-300 space-y-1 leading-relaxed break-words">
                 {lessonNotes.map((line, i) => (
                   <p key={i}>{line}</p>
                 ))}
@@ -167,11 +455,11 @@ export const VideoLecturePlayer: React.FC<VideoLecturePlayerProps> = ({
           )}
 
           <div>
-            <h5 className="font-display text-sm font-bold text-[#0A192F] mb-2.5">
+            <h5 className="font-display text-sm font-bold text-[#0A192F] dark:text-white mb-2.5">
               Related Study Materials ({lecture.subject})
             </h5>
             {relatedMaterials.length === 0 ? (
-              <p className="text-xs text-slate-500 bg-white rounded-xl border border-slate-200 p-4">
+              <p className="text-xs text-slate-500 dark:text-slate-400 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4">
                 No additional PDFs linked to this subject yet.
               </p>
             ) : (
@@ -181,14 +469,14 @@ export const VideoLecturePlayer: React.FC<VideoLecturePlayerProps> = ({
                     key={mat.id}
                     type="button"
                     onClick={() => onOpenMaterial(mat)}
-                    className="min-w-0 w-full text-left bg-white p-3.5 rounded-xl border border-slate-200 hover:border-[#0A192F] transition flex items-center gap-3"
+                    className="min-w-0 w-full text-left bg-white dark:bg-slate-900 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 hover:border-[#0A192F] dark:hover:border-amber-400 transition flex items-center gap-3"
                   >
-                    <div className="w-10 h-10 rounded-lg bg-[#0A192F]/5 text-[#0A192F] flex items-center justify-center shrink-0">
+                    <div className="w-10 h-10 rounded-lg bg-[#0A192F]/5 dark:bg-slate-800 text-[#0A192F] dark:text-amber-400 flex items-center justify-center shrink-0">
                       <FileText className="w-5 h-5" />
                     </div>
                     <div className="min-w-0 flex-1">
-                      <div className="text-xs font-semibold text-[#0A192F] truncate">{mat.title}</div>
-                      <div className="text-[11px] text-slate-500 mt-0.5 truncate">
+                      <div className="text-xs font-semibold text-[#0A192F] dark:text-white truncate">{mat.title}</div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
                         {mat.category.toUpperCase()}
                         {mat.file_size_label ? ` · ${mat.file_size_label}` : ''}
                       </div>
@@ -203,3 +491,4 @@ export const VideoLecturePlayer: React.FC<VideoLecturePlayerProps> = ({
     </div>
   );
 };
+
