@@ -434,14 +434,16 @@ export default function App() {
     }
   }, [user?.id]);
 
-  // First-time permissions prompt for new student sessions (Storage + Push Notifications)
+  // First-time permissions prompt on app startup (Storage + Push Notifications)
   useEffect(() => {
-    if (!user || user.role !== 'student' || !isOnline) return;
-    const key = `prime_study_perms_prompted_${user.id}`;
+    const key = user?.id ? `prime_study_perms_prompted_${user.id}` : 'prime_study_perms_prompted_guest';
     if (!localStorage.getItem(key)) {
-      setShowFirstTimePermsModal(true);
+      const timer = window.setTimeout(() => {
+        setShowFirstTimePermsModal(true);
+      }, 600);
+      return () => window.clearTimeout(timer);
     }
-  }, [user?.id, user?.role, isOnline]);
+  }, [user?.id]);
 
   useEffect(() => {
     if (!user || !isOnline) return;
@@ -847,6 +849,7 @@ export default function App() {
         await subscribeToWebPush().catch(() => false);
       }
     } finally {
+      localStorage.setItem('prime_study_perms_prompted_guest', '1');
       if (user?.id) {
         localStorage.setItem(`prime_study_perms_prompted_${user.id}`, '1');
       }
@@ -856,6 +859,7 @@ export default function App() {
   };
 
   const handleDismissFirstTimePerms = () => {
+    localStorage.setItem('prime_study_perms_prompted_guest', '1');
     if (user?.id) {
       localStorage.setItem(`prime_study_perms_prompted_${user.id}`, '1');
     }
