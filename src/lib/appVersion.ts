@@ -43,12 +43,54 @@ export function isSafeApkDownloadUrl(rawUrl: string): boolean {
   }
 }
 
-export function resolveNativeApkDownloadUrl(rawUrl: string): string {
+export function resolveNativeApkDownloadUrl(rawUrl: string, version = ''): string {
   const trimmed = String(rawUrl || '').trim();
   if (!isSafeApkDownloadUrl(trimmed)) return '';
-  if (trimmed.startsWith('/api/files/upload/') && !trimmed.includes('download=1')) {
-    return trimmed.includes('?') ? `${trimmed}&download=1` : `${trimmed}?download=1`;
+
+  const fileName = extractApkFileName(trimmed, version);
+
+  if (trimmed.startsWith('/api/files/upload/')) {
+    const sep = trimmed.includes('?') ? '&' : '?';
+    let next = trimmed;
+    if (!next.includes('download=1')) {
+      next = `${next}${sep}download=1`;
+    }
+    if (!next.includes('name=')) {
+      next = `${next}&name=${encodeURIComponent(fileName)}`;
+    }
+    return next;
   }
+
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+
+    // Supabase Storage public object URLs ignore cross-origin <a download> unless ?download=<filename> is appended
+    if (host.endsWith('.supabase.co') && parsed.pathname.includes('/storage/v1/object/public/')) {
+      if (!parsed.searchParams.has('download')) {
+        parsed.searchParams.set('download', fileName);
+      }
+      return parsed.toString();
+    }
+
+    // Google Drive view/open URLs -> direct download endpoint
+    if (host === 'drive.google.com') {
+      const fileMatch = parsed.pathname.match(/\/file\/d\/([^/]+)/);
+      const fileId = fileMatch?.[1] || parsed.searchParams.get('id');
+      if (fileId) {
+        return `https://drive.google.com/uc?export=download&id=${encodeURIComponent(fileId)}`;
+      }
+    }
+
+    // Dropbox share URLs -> direct download
+    if (host.endsWith('dropbox.com') && parsed.searchParams.get('dl') !== '1') {
+      parsed.searchParams.set('dl', '1');
+      return parsed.toString();
+    }
+  } catch {
+    // keep trimmed URL if parsing fails
+  }
+
   return trimmed;
 }
 
@@ -64,4 +106,17 @@ export function extractApkFileName(apkUrl: string, version: string): string {
     // ignore
   }
   return `Prime-Study-v${cleanVer}.apk`;
+}
+
+export function isNativeAndroidWebView(): boolean {
+  if (typeof window === 'undefined') return false;
+  const w = window as unknown as {
+    AndroidBridge?: unknown;
+    Capacitor?: { isNativePlatform?: () => boolean; getPlatform?: () => string };
+  };
+  if (w.AndroidBridge) return true;
+  if (w.Capacitor?.isNativePlatform?.()) return true;
+  if (w.Capacitor?.getPlatform?.() === 'android') return true;
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+  return /; wv\)/i.test(ua);
 }

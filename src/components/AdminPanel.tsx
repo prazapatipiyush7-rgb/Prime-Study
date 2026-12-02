@@ -3944,6 +3944,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     placeholder="https://.../prime-study-v1.1.0.apk"
                     className="w-full h-11 px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm"
                   />
+                  {(appUpdateApkUrl.trim().startsWith('/') ||
+                    /^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(appUpdateApkUrl.trim())) && (
+                    <div className="text-[11px] text-amber-600 dark:text-amber-400 mt-1 font-medium">
+                      Use a public HTTPS link (e.g. Supabase Storage, GitHub Releases, or Google Drive) so students on installed Android APKs can download it.
+                    </div>
+                  )}
                 </div>
               </div>
 

@@ -1,8 +1,9 @@
-import React from 'react';
-import { AlertTriangle, Download, ShieldAlert, Sparkles, X } from 'lucide-react';
+import React, { useState } from 'react';
+import { AlertTriangle, Check, Copy, Download, ShieldAlert, Sparkles, X } from 'lucide-react';
 import {
   CURRENT_APP_VERSION,
   extractApkFileName,
+  isNativeAndroidWebView,
   isSafeApkDownloadUrl,
   resolveNativeApkDownloadUrl,
 } from '../lib/appVersion';
@@ -14,14 +15,74 @@ interface AppUpdateModalProps {
   onLater: () => void;
 }
 
+interface AndroidBridgeWithDownload {
+  downloadApk?: (url: string, fileName: string) => void;
+  openInBrowser?: (url: string) => void;
+}
+
 export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ open, update, onLater }) => {
+  const [downloadStarted, setDownloadStarted] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
+
   if (!open || !update) return null;
 
   const isForced = Boolean(update.force_update);
   const hasValidApkUrl = isSafeApkDownloadUrl(update.apk_url);
-  const downloadHref = hasValidApkUrl ? resolveNativeApkDownloadUrl(update.apk_url) : '';
+  const downloadHref = hasValidApkUrl ? resolveNativeApkDownloadUrl(update.apk_url, update.version) : '';
   const apkFileName = hasValidApkUrl ? extractApkFileName(update.apk_url, update.version) : 'PrimeStudy.apk';
   const notes = (update.release_notes || '').trim();
+
+  const handleDownloadClick = (e: React.MouseEvent<HTMLAnchorElement>) => {
+    if (!downloadHref) {
+      e.preventDefault();
+      return;
+    }
+    setDownloadStarted(true);
+
+    const w = window as unknown as { AndroidBridge?: AndroidBridgeWithDownload };
+    const absoluteUrl = downloadHref.startsWith('/')
+      ? `${window.location.origin}${downloadHref}`
+      : downloadHref;
+
+    // 1. Updated Android APK: trigger native DownloadManager directly into phone Downloads folder
+    if (w.AndroidBridge?.downloadApk) {
+      e.preventDefault();
+      w.AndroidBridge.downloadApk(absoluteUrl, apkFileName);
+      return;
+    }
+
+    // 2. Older Android APK WebView: hand external HTTPS URL directly to Capacitor ShouldOverrideUrlLoading -> Chrome
+    if (isNativeAndroidWebView() && /^https?:\/\//i.test(downloadHref)) {
+      const targetOrigin = (() => {
+        try {
+          return new URL(downloadHref).origin;
+        } catch {
+          return '';
+        }
+      })();
+      if (targetOrigin && targetOrigin !== window.location.origin) {
+        e.preventDefault();
+        window.location.assign(downloadHref);
+        return;
+      }
+    }
+
+    // 3. Standard mobile/desktop Chrome: default <a href download target="_blank"> handles download natively
+  };
+
+  const handleCopyDownloadLink = async () => {
+    if (!downloadHref) return;
+    const absoluteUrl = downloadHref.startsWith('/')
+      ? `${window.location.origin}${downloadHref}`
+      : downloadHref;
+    try {
+      await navigator.clipboard.writeText(absoluteUrl);
+      setCopiedLink(true);
+      window.setTimeout(() => setCopiedLink(false), 2500);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
 
   return (
     <div
@@ -98,6 +159,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ open, update, on
                 download={apkFileName}
                 target="_blank"
                 rel="noopener noreferrer"
+                onClick={handleDownloadClick}
                 className="w-full min-h-[48px] px-5 rounded-xl bg-amber-400 text-[#0A192F] font-bold text-sm flex items-center justify-center gap-2 hover:bg-amber-300 transition shadow-md"
               >
                 <Download className="w-4 h-4 shrink-0" />
@@ -109,9 +171,35 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ open, update, on
               </div>
             )}
 
+            {downloadStarted && (
+              <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 px-3.5 py-2 text-[11px] font-medium text-emerald-800 dark:text-emerald-200 text-center">
+                Download started! Check your phone&apos;s notification tray or Downloads folder.
+              </div>
+            )}
+
             <p className="text-[11px] text-slate-500 dark:text-slate-400 text-center leading-relaxed">
               Once downloaded, tap the APK file in your notification bar or Downloads folder to install.
             </p>
+
+            {hasValidApkUrl && (
+              <button
+                type="button"
+                onClick={() => void handleCopyDownloadLink()}
+                className="w-full min-h-[36px] rounded-xl text-[11px] font-semibold text-slate-500 dark:text-slate-400 hover:text-[#0A192F] dark:hover:text-amber-400 flex items-center justify-center gap-1.5 transition"
+              >
+                {copiedLink ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-emerald-500" />
+                    <span className="text-emerald-600 dark:text-emerald-400">APK Link Copied — Paste in Chrome if needed</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Copy Direct APK Link</span>
+                  </>
+                )}
+              </button>
+            )}
 
             {!isForced && (
               <button

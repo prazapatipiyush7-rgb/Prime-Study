@@ -1,18 +1,27 @@
 package edu.primestudy.class10;
 
+import android.app.DownloadManager;
+import android.content.Context;
+import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.graphics.Color;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
+import android.webkit.CookieManager;
+import android.webkit.DownloadListener;
 import android.webkit.JavascriptInterface;
+import android.webkit.URLUtil;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.widget.FrameLayout;
+import android.widget.Toast;
 import androidx.activity.OnBackPressedCallback;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
@@ -35,6 +44,86 @@ public class MainActivity extends BridgeActivity {
     public void exitApp() {
       runOnUiThread(() -> finish());
     }
+
+    @JavascriptInterface
+    public void downloadApk(final String rawUrl, final String rawFileName) {
+      runOnUiThread(() -> startNativeDownload(rawUrl, rawFileName, null, "application/vnd.android.package-archive"));
+    }
+
+    @JavascriptInterface
+    public void openInBrowser(final String rawUrl) {
+      runOnUiThread(() -> openExternalUrl(rawUrl));
+    }
+  }
+
+  private boolean isSafeHttpUrl(String rawUrl) {
+    if (rawUrl == null) return false;
+    String trimmed = rawUrl.trim();
+    if (trimmed.isEmpty()) return false;
+    try {
+      Uri uri = Uri.parse(trimmed);
+      String scheme = uri.getScheme();
+      return "https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme);
+    } catch (Exception e) {
+      return false;
+    }
+  }
+
+  private void openExternalUrl(String rawUrl) {
+    if (!isSafeHttpUrl(rawUrl)) return;
+    try {
+      Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(rawUrl.trim()));
+      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+      startActivity(intent);
+    } catch (Exception e) {
+      Toast.makeText(this, "Unable to open browser for download.", Toast.LENGTH_SHORT).show();
+    }
+  }
+
+  private void startNativeDownload(String rawUrl, String suggestedFileName, String contentDisposition, String mimeType) {
+    if (!isSafeHttpUrl(rawUrl)) return;
+    String cleanUrl = rawUrl.trim();
+    String resolvedMime = (mimeType != null && !mimeType.trim().isEmpty())
+      ? mimeType.trim()
+      : "application/vnd.android.package-archive";
+    if (cleanUrl.toLowerCase().contains(".apk")) {
+      resolvedMime = "application/vnd.android.package-archive";
+    }
+
+    String guessedName = (suggestedFileName != null && !suggestedFileName.trim().isEmpty())
+      ? suggestedFileName.trim()
+      : URLUtil.guessFileName(cleanUrl, contentDisposition, resolvedMime);
+    String safeFileName = guessedName.replaceAll("[^a-zA-Z0-9._-]", "_");
+    if (safeFileName.isEmpty()) {
+      safeFileName = "PrimeStudy.apk";
+    }
+    if (resolvedMime.contains("android.package-archive") && !safeFileName.toLowerCase().endsWith(".apk")) {
+      safeFileName = safeFileName + ".apk";
+    }
+
+    try {
+      DownloadManager.Request request = new DownloadManager.Request(Uri.parse(cleanUrl));
+      request.setMimeType(resolvedMime);
+      String cookies = CookieManager.getInstance().getCookie(cleanUrl);
+      if (cookies != null && !cookies.isEmpty()) {
+        request.addRequestHeader("Cookie", cookies);
+      }
+      request.setTitle(safeFileName);
+      request.setDescription("Downloading Prime Study file...");
+      request.allowScanningByMediaScanner();
+      request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+      request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, safeFileName);
+
+      DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+      if (dm != null) {
+        dm.enqueue(request);
+        Toast.makeText(this, "Downloading " + safeFileName + " to Downloads folder...", Toast.LENGTH_LONG).show();
+        return;
+      }
+    } catch (Exception ignored) {
+      // Fall back to external browser / system download handler if DownloadManager rejects request
+    }
+    openExternalUrl(cleanUrl);
   }
 
   @Override
@@ -81,6 +170,18 @@ public class MainActivity extends BridgeActivity {
       settings.setDomStorageEnabled(true);
 
       webView.addJavascriptInterface(new AndroidBridge(), "AndroidBridge");
+      webView.setDownloadListener(new DownloadListener() {
+        @Override
+        public void onDownloadStart(
+          String url,
+          String userAgent,
+          String contentDisposition,
+          String mimetype,
+          long contentLength
+        ) {
+          startNativeDownload(url, null, contentDisposition, mimetype);
+        }
+      });
       webView.setWebChromeClient(new BridgeWebChromeClient(getBridge()) {
         @Override
         public void onShowCustomView(View view, CustomViewCallback callback) {

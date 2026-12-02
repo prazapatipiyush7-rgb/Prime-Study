@@ -2458,7 +2458,7 @@ async function startServer() {
     if (mimeByExt[ext]) {
       res.type(mimeByExt[ext]);
     }
-    if (req.query.download === '1') {
+    if (req.query.download === '1' || ext === '.apk') {
       const requestedName =
         typeof req.query.name === 'string' && req.query.name.trim()
           ? req.query.name.trim().replace(/[^a-zA-Z0-9._ -]/g, '_').slice(0, 120)
@@ -5820,26 +5820,44 @@ async function startServer() {
             .slice(0, 60) || 'Prime-Study';
         const safeFileName = `${baseClean}_${Date.now()}.apk`;
 
-        // 1. Try direct Supabase Storage upload with service role key (supports large APKs)
+        // 1. Try direct Supabase Storage upload (auto-create public 'app-updates' bucket if using service role key)
         const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
-        if (serviceKey) {
-          for (const bucket of ['app-updates', 'batch-files']) {
+        const storageKey = serviceKey || resolveSupabaseAdminKey();
+        if (storageKey) {
+          for (const bucket of ['app-updates', 'batch-files', 'public']) {
             try {
-              const upRes = await fetch(
-                `${SUPABASE_PROJECT_URL}/storage/v1/object/${bucket}/apks/${safeFileName}`,
-                {
+              const uploadToBucket = () =>
+                fetch(`${SUPABASE_PROJECT_URL}/storage/v1/object/${bucket}/apks/${safeFileName}`, {
                   method: 'POST',
                   headers: {
-                    apikey: serviceKey,
-                    Authorization: `Bearer ${serviceKey}`,
+                    apikey: storageKey,
+                    Authorization: `Bearer ${storageKey}`,
                     'Content-Type': 'application/vnd.android.package-archive',
                     'x-upsert': 'true',
                   },
                   body: new Uint8Array(buf),
-                }
-              );
+                });
+
+              let upRes = await uploadToBucket();
+              if (!upRes.ok && serviceKey && bucket === 'app-updates') {
+                await fetch(`${SUPABASE_PROJECT_URL}/storage/v1/bucket`, {
+                  method: 'POST',
+                  headers: {
+                    apikey: serviceKey,
+                    Authorization: `Bearer ${serviceKey}`,
+                    'Content-Type': 'application/json',
+                  },
+                  body: JSON.stringify({
+                    id: 'app-updates',
+                    name: 'app-updates',
+                    public: true,
+                    allowed_mime_types: ['application/vnd.android.package-archive', 'application/octet-stream'],
+                  }),
+                }).catch(() => {});
+                upRes = await uploadToBucket();
+              }
               if (upRes.ok) {
-                const publicUrl = `${SUPABASE_PROJECT_URL}/storage/v1/object/public/${bucket}/apks/${safeFileName}`;
+                const publicUrl = `${SUPABASE_PROJECT_URL}/storage/v1/object/public/${bucket}/apks/${safeFileName}?download=${encodeURIComponent(`${baseClean}.apk`)}`;
                 res.json({ success: true, publicUrl, storageLabel: `Supabase Storage (${bucket})` });
                 return;
               }
@@ -5873,11 +5891,16 @@ async function startServer() {
           return;
         }
         fs.writeFileSync(destPath, buf);
-        const host = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host || '';
+        const appUrlEnv = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+        const forwardedHost = (req.headers['x-forwarded-host'] as string | undefined) || '';
+        const rawHost = forwardedHost || req.headers.host || '';
         const proto = (req.headers['x-forwarded-proto'] as string | undefined) || 'https';
-        const publicUrl = host
-          ? `${proto}://${host}/api/files/upload/${safeFileName}?download=1`
-          : `/api/files/upload/${safeFileName}?download=1`;
+        const isLocalHost = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(rawHost);
+        const baseOrigin = !isLocalHost && rawHost
+          ? `${proto}://${rawHost}`
+          : appUrlEnv || (rawHost ? `${proto}://${rawHost}` : '');
+        const filePath = `/api/files/upload/${safeFileName}?download=1&name=${encodeURIComponent(`${baseClean}.apk`)}`;
+        const publicUrl = baseOrigin ? `${baseOrigin}${filePath}` : filePath;
         res.json({
           success: true,
           publicUrl,

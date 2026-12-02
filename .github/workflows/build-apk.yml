@@ -113,6 +113,12 @@ jobs:
             const manifestPath = path.join(appMain, "AndroidManifest.xml");
             if (fs.existsSync(manifestPath)) {
               let manifest = fs.readFileSync(manifestPath, "utf8");
+              if (!manifest.includes("android.permission.WRITE_EXTERNAL_STORAGE")) {
+                manifest = manifest.replace(
+                  "<application",
+                  "    <uses-permission android:name=\"android.permission.WRITE_EXTERNAL_STORAGE\" android:maxSdkVersion=\"28\" />\n    <application"
+                );
+              }
               if (!manifest.includes("android:hardwareAccelerated")) {
                 manifest = manifest.replace("<application", "<application android:hardwareAccelerated=\"true\"");
               }

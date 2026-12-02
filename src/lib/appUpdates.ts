@@ -1,10 +1,16 @@
 import { AppUpdateConfig } from '../types';
 import { getAuthToken } from './api';
-import { isSafeApkDownloadUrl } from './appVersion';
+import { isSafeApkDownloadUrl, resolveNativeApkDownloadUrl } from './appVersion';
 import { pullBatchContent } from './supabaseBatch';
 import { getSupabaseClient } from './supabaseClient';
 
 const SUPABASE_APK_BUCKETS = ['app-updates', 'batch-files', 'public'];
+
+function isStandaloneCapacitorOrigin(): boolean {
+  if (typeof window === 'undefined') return false;
+  const win = window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } };
+  return Boolean(win.Capacitor?.isNativePlatform?.() || window.location.protocol === 'capacitor:');
+}
 
 function normalizeRemoteAppUpdateRow(raw: Record<string, unknown> | null | undefined): AppUpdateConfig | null {
   if (!raw) return null;
@@ -148,7 +154,7 @@ export async function uploadApkToSupabaseStorageOrServer(
           const { data } = client.storage.from(bucket).getPublicUrl(objectPath);
           if (data?.publicUrl) {
             return {
-              publicUrl: data.publicUrl,
+              publicUrl: resolveNativeApkDownloadUrl(data.publicUrl) || data.publicUrl,
               storageLabel: `Supabase Storage (${bucket})`,
             };
           }
@@ -157,6 +163,12 @@ export async function uploadApkToSupabaseStorageOrServer(
         // try next bucket or server route
       }
     }
+  }
+
+  if (isStandaloneCapacitorOrigin()) {
+    throw new Error(
+      'Direct Supabase Storage upload could not write to "app-updates" bucket. Create a public "app-updates" bucket in Supabase Storage (with upload policy) or upload from the web Admin Portal / paste a direct HTTPS .apk link below.'
+    );
   }
 
   // 2. Fallback to authenticated Admin Server Upload (handles up to 100 MB APKs & server-side Supabase Storage upload)
@@ -177,12 +189,15 @@ export async function uploadApkToSupabaseStorageOrServer(
     body: file,
   });
 
-  const data = (await res.json().catch(() => ({}))) as {
-    error?: string;
-    publicUrl?: string;
-    storageLabel?: string;
-    code?: string;
-  };
+  const contentType = res.headers.get('content-type') || '';
+  const data = contentType.includes('application/json')
+    ? ((await res.json().catch(() => ({}))) as {
+        error?: string;
+        publicUrl?: string;
+        storageLabel?: string;
+        code?: string;
+      })
+    : {};
 
   if (!res.ok || !data.publicUrl) {
     if (res.status === 401 || data.code === 'ADMIN_CLOUD_SESSION_EXPIRED') {
@@ -192,7 +207,7 @@ export async function uploadApkToSupabaseStorageOrServer(
   }
 
   return {
-    publicUrl: data.publicUrl,
+    publicUrl: resolveNativeApkDownloadUrl(data.publicUrl) || data.publicUrl,
     storageLabel: data.storageLabel || 'Cloud Server Storage',
   };
 }
