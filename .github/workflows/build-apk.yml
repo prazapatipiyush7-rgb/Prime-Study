@@ -97,7 +97,7 @@ jobs:
               --splashBackgroundColor '#0A192F' || true
           fi
 
-      - name: Apply native fullscreen & black status bar Android overrides
+      - name: Apply native fullscreen & black status bar Android overrides & SDK/Signing config
         run: |
           APP_MAIN="/tmp/cap-android/android/app/src/main"
           PKG_DIR="$APP_MAIN/java/edu/primestudy/class10"
@@ -107,9 +107,56 @@ jobs:
           node -e '
             const fs = require("node:fs");
             const path = require("node:path");
+            const capAndroid = "/tmp/cap-android/android";
             const appMain = process.argv[1];
 
-            // 1. Patch AndroidManifest.xml for seamless orientation/screenSize handling & hardware acceleration
+            // 1. Set minSdkVersion = 22 in variables.gradle for older Android / Oppo ColorOS support
+            const varFiles = [
+              path.join(capAndroid, "variables.gradle"),
+              path.join(capAndroid, "build.gradle")
+            ];
+            for (const vf of varFiles) {
+              if (fs.existsSync(vf)) {
+                let content = fs.readFileSync(vf, "utf8");
+                if (content.includes("minSdkVersion")) {
+                  content = content.replace(/minSdkVersion\s*=\s*\d+/, "minSdkVersion = 22");
+                  content = content.replace(/minSdkVersion\s*:\s*\d+/, "minSdkVersion: 22");
+                  fs.writeFileSync(vf, content);
+                  console.log("Updated minSdkVersion in", vf);
+                }
+              }
+            }
+            // Also check if variables.gradle doesn’t exist, check app/build.gradle or create variables.gradle
+            const appBuildGradle = path.join(capAndroid, "app", "build.gradle");
+            if (fs.existsSync(appBuildGradle)) {
+              let buildGradle = fs.readFileSync(appBuildGradle, "utf8");
+              // Ensure minSdkVersion is 22
+              if (buildGradle.includes("minSdkVersion")) {
+                buildGradle = buildGradle.replace(/minSdkVersion\s+\d+/, "minSdkVersion 22");
+                buildGradle = buildGradle.replace(/minSdkVersion\s*=\s*\d+/, "minSdkVersion = 22");
+              }
+              // Enable v1 and v2 signing in signingConfigs.debug
+              if (buildGradle.includes("signingConfigs")) {
+                if (!buildGradle.includes("v1SigningEnabled")) {
+                  buildGradle = buildGradle.replace(
+                    /debug\s*\{([^}]*)\}/s,
+                    "debug {\n        $1\n        v1SigningEnabled true\n        v2SigningEnabled true\n    }"
+                  );
+                } else {
+                  buildGradle = buildGradle.replace(/v1SigningEnabled\s+false/g, "v1SigningEnabled true");
+                  buildGradle = buildGradle.replace(/v2SigningEnabled\s+false/g, "v2SigningEnabled true");
+                }
+              } else if (buildGradle.includes("buildTypes")) {
+                buildGradle = buildGradle.replace(
+                  /buildTypes\s*\{/,
+                  "signingConfigs {\n        debug {\n            v1SigningEnabled true\n            v2SigningEnabled true\n        }\n    }\n    buildTypes {"
+                );
+              }
+              fs.writeFileSync(appBuildGradle, buildGradle);
+              console.log("Updated app/build.gradle with v1/v2 signing and minSdkVersion 22");
+            }
+
+            // 2. Patch AndroidManifest.xml for seamless orientation/screenSize handling & hardware acceleration
             const manifestPath = path.join(appMain, "AndroidManifest.xml");
             if (fs.existsSync(manifestPath)) {
               let manifest = fs.readFileSync(manifestPath, "utf8");
@@ -129,7 +176,7 @@ jobs:
               fs.writeFileSync(manifestPath, manifest);
             }
 
-            // 2. Patch styles.xml so statusBarColor and navigationBarColor are #000000 (never bright white)
+            // 3. Patch styles.xml so statusBarColor and navigationBarColor are #000000 (never bright white)
             for (const rel of ["res/values/styles.xml", "res/values-night/styles.xml"]) {
               const stylesPath = path.join(appMain, rel);
               if (!fs.existsSync(stylesPath)) continue;
@@ -146,9 +193,10 @@ jobs:
             }
           ' "$APP_MAIN"
 
-      - name: Create temporary debug keystore
+      - name: Create debug keystore at $HOME/.android/debug.keystore
         run: |
-          KEYSTORE_PATH="/tmp/cap-android/debug.keystore"
+          mkdir -p "$HOME/.android"
+          KEYSTORE_PATH="$HOME/.android/debug.keystore"
           if [ ! -f "$KEYSTORE_PATH" ]; then
             "${JAVA_HOME}/bin/keytool" -genkey -v \
               -keystore "$KEYSTORE_PATH" \
@@ -161,9 +209,10 @@ jobs:
               -validity 10000
           fi
           if [ ! -f "$KEYSTORE_PATH" ]; then
-            echo "ERROR: Failed to create temporary debug keystore."
+            echo "ERROR: Failed to create debug keystore at $KEYSTORE_PATH"
             exit 1
           fi
+          echo "Debug keystore verified at $KEYSTORE_PATH"
 
       - name: Build debug APK
         run: |
