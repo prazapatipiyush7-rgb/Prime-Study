@@ -5769,7 +5769,7 @@ async function startServer() {
     }
   };
 
-  app.get('/api/app-update', requireAuth, async (req, res) => {
+  app.get('/api/app-update', async (req, res) => {
     try {
       const direct = await fetchSupabaseAppUpdatesRest();
       if (direct) {
@@ -6299,8 +6299,8 @@ self.addEventListener('activate', (event) => {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
-        ws: { server: httpServer },
+        hmr: process.env.DISABLE_HMR !== 'true',
+        ...(process.env.DISABLE_HMR === 'true' ? {} : { ws: { server: httpServer } }),
       },
       appType: 'spa',
     });
