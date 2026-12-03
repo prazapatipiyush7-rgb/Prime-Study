@@ -6069,7 +6069,7 @@ async function startServer() {
     const packageJson = JSON.stringify(
       {
         name: 'prime-study-android',
-        version: '1.0.0',
+        version: '1.1.0',
         private: true,
         scripts: {
           sync: 'npx cap sync android',
@@ -6089,7 +6089,7 @@ async function startServer() {
 
     const capacitorConfig = JSON.stringify(
       {
-        appId: 'edu.primestudy.class10',
+        appId: 'edu.primestudy.class10.v2',
         appName: 'Prime Study',
         webDir: 'www',
         server: {
@@ -6192,11 +6192,52 @@ jobs:
           npm install --legacy-peer-deps
           npx cap add android || true
           npx cap sync android
+      - name: Configure SDK 24, Version 1.1 (2), and v1+v2 Signing
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            for (const vf of ["android/variables.gradle", "android/build.gradle"]) {
+              if (fs.existsSync(vf)) {
+                let c = fs.readFileSync(vf, "utf8");
+                c = c.replace(/minSdkVersion\\s*=\\s*\\d+/g, "minSdkVersion = 24");
+                c = c.replace(/minSdkVersion\\s*:\\s*\\d+/g, "minSdkVersion: 24");
+                fs.writeFileSync(vf, c);
+              }
+            }
+            const bgPath = path.join("android", "app", "build.gradle");
+            if (fs.existsSync(bgPath)) {
+              let bg = fs.readFileSync(bgPath, "utf8");
+              bg = bg.replace(/namespace\\s+["\\x27][^"\\x27]+["\\x27]/, "namespace \\"edu.primestudy.class10.v2\\"");
+              bg = bg.replace(/applicationId\\s+["\\x27][^"\\x27]+["\\x27]/, "applicationId \\"edu.primestudy.class10.v2\\"");
+              bg = bg.replace(/minSdkVersion\\s+\\S+/g, "minSdkVersion 24");
+              bg = bg.replace(/\\bversionCode\\s+\\d+/, "versionCode 2");
+              bg = bg.replace(/\\bversionName\\s+["\\x27][^"\\x27]*["\\x27]/, "versionName \\"1.1\\"");
+              const sc = "    signingConfigs {\\n        debug {\\n            storeFile file(System.getProperty(\\"user.home\\") + \\"/.android/debug.keystore\\")\\n            storePassword \\"android\\"\\n            keyAlias \\"androiddebugkey\\"\\n            keyPassword \\"android\\"\\n            v1SigningEnabled true\\n            v2SigningEnabled true\\n        }\\n    }";
+              if (bg.includes("signingConfigs")) {
+                bg = bg.replace(/signingConfigs\\s*\\{[\\s\\S]*?\\n    \\}/, sc.trimStart());
+              } else {
+                bg = bg.replace(/buildTypes\\s*\\{/, sc + "\\n    buildTypes {");
+              }
+              if (!/buildTypes\\s*\\{[\\s\\S]*?\\bdebug\\s*\\{/.test(bg)) {
+                bg = bg.replace(/buildTypes\\s*\\{/, "buildTypes {\\n        debug {\\n            signingConfig signingConfigs.debug\\n        }");
+              }
+              fs.writeFileSync(bgPath, bg);
+            }
+          '
+          mkdir -p "\$HOME/.android"
+          if [ ! -f "\$HOME/.android/debug.keystore" ]; then
+            "\${JAVA_HOME}/bin/keytool" -genkey -v -keystore "\$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey -keypass android -dname "CN=Android Debug,O=Android,C=US" -keyalg RSA -keysize 2048 -validity 10000
+          fi
       - name: Build Debug APK
         run: |
           cd android
           chmod +x gradlew
           ./gradlew :app:assembleDebug --stacktrace --no-daemon
+          BUILD_TOOLS_DIR=\$(ls -d "\$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "\$BUILD_TOOLS_DIR" ] && [ -x "\$BUILD_TOOLS_DIR/apksigner" ]; then
+            "\$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs app/build/outputs/apk/debug/app-debug.apk
+          fi
       - name: Upload debug APK artifact
         uses: actions/upload-artifact@v4
         with:

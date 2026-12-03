@@ -60,7 +60,7 @@ jobs:
             const fs = require("node:fs");
             const pkg = {
               name: "prime-study-android",
-              version: "1.0.0",
+              version: "1.1.0",
               private: true,
               dependencies: {
                 "@capacitor/core": "^6.1.2"
@@ -71,7 +71,7 @@ jobs:
               }
             };
             const cfg = {
-              appId: "edu.primestudy.class10",
+              appId: "edu.primestudy.class10.v2",
               appName: "Prime Study",
               webDir: "www",
               server: {
@@ -100,7 +100,7 @@ jobs:
       - name: Apply native fullscreen & black status bar Android overrides & SDK/Signing config
         run: |
           APP_MAIN="/tmp/cap-android/android/app/src/main"
-          PKG_DIR="$APP_MAIN/java/edu/primestudy/class10"
+          PKG_DIR="$APP_MAIN/java/edu/primestudy/class10/v2"
           mkdir -p "$PKG_DIR"
           cp android-overrides/MainActivity.java "$PKG_DIR/MainActivity.java"
 
@@ -110,7 +110,7 @@ jobs:
             const capAndroid = "/tmp/cap-android/android";
             const appMain = process.argv[1];
 
-            // 1. Set minSdkVersion = 22 in variables.gradle for older Android / Oppo ColorOS support
+            // 1. Set minSdkVersion = 24 in variables.gradle & build.gradle for Android 10 (API 29) & 7.0+ compatibility
             const varFiles = [
               path.join(capAndroid, "variables.gradle"),
               path.join(capAndroid, "build.gradle")
@@ -119,21 +119,46 @@ jobs:
               if (fs.existsSync(vf)) {
                 let content = fs.readFileSync(vf, "utf8");
                 if (content.includes("minSdkVersion")) {
-                  content = content.replace(/minSdkVersion\s*=\s*\d+/g, "minSdkVersion = 22");
-                  content = content.replace(/minSdkVersion\s*:\s*\d+/g, "minSdkVersion: 22");
+                  content = content.replace(/minSdkVersion\s*=\s*\d+/g, "minSdkVersion = 24");
+                  content = content.replace(/minSdkVersion\s*:\s*\d+/g, "minSdkVersion: 24");
                   fs.writeFileSync(vf, content);
-                  console.log("Updated minSdkVersion in", vf);
+                  console.log("Updated minSdkVersion to 24 in", vf);
                 }
               }
             }
 
-            // Configure signingConfigs.debug with explicit keystore, v1+v2 signing, and bind to buildTypes.debug
+            // 2. Patch app/build.gradle: applicationId, minSdkVersion 24, versionCode 2, versionName "1.1", and v1+v2 signingConfigs
             const appBuildGradle = path.join(capAndroid, "app", "build.gradle");
             if (fs.existsSync(appBuildGradle)) {
               let buildGradle = fs.readFileSync(appBuildGradle, "utf8");
+
+              if (/namespace\s+["\x27][^"\x27]+["\x27]/.test(buildGradle)) {
+                buildGradle = buildGradle.replace(/namespace\s+["\x27][^"\x27]+["\x27]/, "namespace \"edu.primestudy.class10.v2\"");
+              }
+
+              if (/applicationId\s+["\x27][^"\x27]+["\x27]/.test(buildGradle)) {
+                buildGradle = buildGradle.replace(/applicationId\s+["\x27][^"\x27]+["\x27]/, "applicationId \"edu.primestudy.class10.v2\"");
+              } else {
+                buildGradle = buildGradle.replace(/defaultConfig\s*\{/, "defaultConfig {\n        applicationId \"edu.primestudy.class10.v2\"");
+              }
+
               if (buildGradle.includes("minSdkVersion")) {
-                buildGradle = buildGradle.replace(/minSdkVersion\s+\d+/g, "minSdkVersion 22");
-                buildGradle = buildGradle.replace(/minSdkVersion\s*=\s*\d+/g, "minSdkVersion = 22");
+                buildGradle = buildGradle.replace(/minSdkVersion\s+\S+/g, "minSdkVersion 24");
+                buildGradle = buildGradle.replace(/minSdkVersion\s*=\s*\S+/g, "minSdkVersion = 24");
+              } else {
+                buildGradle = buildGradle.replace(/defaultConfig\s*\{/, "defaultConfig {\n        minSdkVersion 24");
+              }
+
+              if (/\bversionCode\s+\d+/.test(buildGradle)) {
+                buildGradle = buildGradle.replace(/\bversionCode\s+\d+/, "versionCode 2");
+              } else {
+                buildGradle = buildGradle.replace(/defaultConfig\s*\{/, "defaultConfig {\n        versionCode 2");
+              }
+
+              if (/\bversionName\s+["\x27][^"\x27]*["\x27]/.test(buildGradle)) {
+                buildGradle = buildGradle.replace(/\bversionName\s+["\x27][^"\x27]*["\x27]/, "versionName \"1.1\"");
+              } else {
+                buildGradle = buildGradle.replace(/defaultConfig\s*\{/, "defaultConfig {\n        versionName \"1.1\"");
               }
 
               const debugSigningBlock = [
@@ -168,7 +193,7 @@ jobs:
               }
 
               fs.writeFileSync(appBuildGradle, buildGradle);
-              console.log("Updated app/build.gradle with explicit debug keystore, v1/v2 signing, and minSdkVersion 22");
+              console.log("Updated app/build.gradle with applicationId edu.primestudy.class10.v2, minSdkVersion 24, versionCode 2, versionName 1.1, and v1/v2 debug signing");
             }
 
             // 2. Patch AndroidManifest.xml with Storage/Notification permissions & ColorOS/Android 10 compatibility attributes
