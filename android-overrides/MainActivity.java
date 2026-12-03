@@ -1,14 +1,25 @@
 package edu.primestudy.class10;
 
+import android.Manifest;
 import android.app.DownloadManager;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.provider.MediaStore;
+import android.util.Base64;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -16,6 +27,7 @@ import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
 import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
 import android.webkit.URLUtil;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
@@ -23,13 +35,31 @@ import android.webkit.WebView;
 import android.widget.FrameLayout;
 import android.widget.Toast;
 import androidx.activity.OnBackPressedCallback;
+import androidx.annotation.NonNull;
+import androidx.core.app.ActivityCompat;
+import androidx.core.app.NotificationCompat;
+import androidx.core.content.ContextCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebChromeClient;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
+  private static final int REQ_APP_PERMISSIONS = 4001;
+  private static final String PREFS_NAME = "prime_study_native_prefs";
+  private static final String KEY_INITIAL_PERMS_ASKED = "asked_initial_permissions_v1";
+  private static final String NOTIF_CHANNEL_ID = "prime_study_alerts";
+  private static final String NOTIF_CHANNEL_NAME = "Prime Study Alerts";
+  private static final AtomicInteger NOTIF_ID_SEQ = new AtomicInteger(100);
+
   private View customView;
   private WebChromeClient.CustomViewCallback customViewCallback;
   private boolean isImmersiveFullscreen = false;
@@ -47,12 +77,42 @@ public class MainActivity extends BridgeActivity {
 
     @JavascriptInterface
     public void downloadApk(final String rawUrl, final String rawFileName) {
-      runOnUiThread(() -> startNativeDownload(rawUrl, rawFileName, null, "application/vnd.android.package-archive"));
+      runOnUiThread(() -> startNativeDownload(rawUrl, rawFileName, null, "application/vnd.android.package-archive", false));
+    }
+
+    @JavascriptInterface
+    public void downloadFileToDevice(final String rawUrl, final String rawFileName, final String mimeType) {
+      runOnUiThread(() -> startNativeDownload(rawUrl, rawFileName, null, mimeType, true));
+    }
+
+    @JavascriptInterface
+    public boolean saveFileToDownloads(final String base64Data, final String rawFileName, final String mimeType) {
+      return saveBase64ToDeviceDownloads(base64Data, rawFileName, mimeType);
     }
 
     @JavascriptInterface
     public void openInBrowser(final String rawUrl) {
       runOnUiThread(() -> openExternalUrl(rawUrl));
+    }
+
+    @JavascriptInterface
+    public void requestAppPermissions() {
+      runOnUiThread(() -> requestAllMissingPermissions(true));
+    }
+
+    @JavascriptInterface
+    public String getPermissionStatus() {
+      return buildPermissionStatusJson();
+    }
+
+    @JavascriptInterface
+    public void showNotification(
+      final String title,
+      final String body,
+      final String targetScreen,
+      final String targetId
+    ) {
+      runOnUiThread(() -> postSystemNotification(title, body, targetScreen, targetId));
     }
   }
 
@@ -69,6 +129,262 @@ public class MainActivity extends BridgeActivity {
     }
   }
 
+  private String sanitizeDownloadFileName(String rawName, String fallbackName) {
+    String clean = (rawName != null ? rawName.trim() : "");
+    clean = clean.replaceAll("[^a-zA-Z0-9._-]", "_");
+    while (clean.startsWith(".")) {
+      clean = clean.substring(1);
+    }
+    if (clean.isEmpty()) {
+      return fallbackName;
+    }
+    return clean.length() > 120 ? clean.substring(0, 120) : clean;
+  }
+
+  private void createNotificationChannel() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+      if (nm != null) {
+        NotificationChannel existing = nm.getNotificationChannel(NOTIF_CHANNEL_ID);
+        if (existing == null) {
+          NotificationChannel channel = new NotificationChannel(
+            NOTIF_CHANNEL_ID,
+            NOTIF_CHANNEL_NAME,
+            NotificationManager.IMPORTANCE_HIGH
+          );
+          channel.setDescription("Live classes, test schedules, broadcasts, and study updates from Prime Study.");
+          channel.enableLights(true);
+          channel.enableVibration(true);
+          nm.createNotificationChannel(channel);
+        }
+      }
+    }
+  }
+
+  private boolean hasStoragePermission() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      // Android 10+ writes cleanly to MediaStore.Downloads without legacy WRITE_EXTERNAL_STORAGE
+      if (Build.VERSION.SDK_INT <= 32) {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE)
+          == PackageManager.PERMISSION_GRANTED;
+      }
+      return true;
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+      return ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        == PackageManager.PERMISSION_GRANTED;
+    }
+    return true;
+  }
+
+  private boolean hasNotificationPermission() {
+    if (Build.VERSION.SDK_INT >= 33) {
+      return ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+        == PackageManager.PERMISSION_GRANTED;
+    }
+    return true;
+  }
+
+  private String buildPermissionStatusJson() {
+    try {
+      JSONObject obj = new JSONObject();
+      obj.put("storage", hasStoragePermission() ? "granted" : "denied");
+      obj.put("notifications", hasNotificationPermission() ? "granted" : "denied");
+      return obj.toString();
+    } catch (Exception e) {
+      return "{\"storage\":\"granted\",\"notifications\":\"granted\"}";
+    }
+  }
+
+  private void notifyWebPermissionStatus() {
+    if (getBridge() != null && getBridge().getWebView() != null) {
+      final String json = buildPermissionStatusJson();
+      getBridge().getWebView().evaluateJavascript(
+        "window.dispatchEvent(new CustomEvent('prime-study-android-permissions', { detail: " + json + " }));",
+        null
+      );
+    }
+  }
+
+  private void requestAllMissingPermissions(boolean forcePrompt) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+      notifyWebPermissionStatus();
+      return;
+    }
+
+    SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+    if (!forcePrompt && prefs.getBoolean(KEY_INITIAL_PERMS_ASKED, false)) {
+      return;
+    }
+
+    List<String> needed = new ArrayList<>();
+    if (Build.VERSION.SDK_INT >= 33 && !hasNotificationPermission()) {
+      needed.add(Manifest.permission.POST_NOTIFICATIONS);
+    }
+    if (Build.VERSION.SDK_INT <= 32) {
+      if (
+        ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE)
+          != PackageManager.PERMISSION_GRANTED
+      ) {
+        needed.add(Manifest.permission.READ_EXTERNAL_STORAGE);
+      }
+    }
+    if (Build.VERSION.SDK_INT <= 29) {
+      if (
+        ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+          != PackageManager.PERMISSION_GRANTED
+      ) {
+        needed.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
+      }
+    }
+
+    prefs.edit().putBoolean(KEY_INITIAL_PERMS_ASKED, true).apply();
+
+    if (!needed.isEmpty()) {
+      ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), REQ_APP_PERMISSIONS);
+    } else {
+      notifyWebPermissionStatus();
+    }
+  }
+
+  private void postSystemNotification(String title, String body, String targetScreen, String targetId) {
+    if (Build.VERSION.SDK_INT >= 33 && !hasNotificationPermission()) {
+      return;
+    }
+    createNotificationChannel();
+
+    String safeTitle = (title != null && !title.trim().isEmpty()) ? title.trim() : "Prime Study";
+    String safeBody = (body != null) ? body.trim() : "";
+
+    Intent launchIntent = new Intent(this, MainActivity.class);
+    launchIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+    if (targetScreen != null && !targetScreen.trim().isEmpty()) {
+      launchIntent.putExtra("targetScreen", targetScreen.trim());
+    }
+    if (targetId != null && !targetId.trim().isEmpty()) {
+      launchIntent.putExtra("targetId", targetId.trim());
+    }
+
+    int pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+      pendingFlags |= PendingIntent.FLAG_IMMUTABLE;
+    }
+    int notifId = NOTIF_ID_SEQ.incrementAndGet();
+    PendingIntent contentIntent = PendingIntent.getActivity(this, notifId, launchIntent, pendingFlags);
+
+    int smallIcon = getApplicationInfo().icon != 0 ? getApplicationInfo().icon : android.R.drawable.ic_dialog_info;
+
+    NotificationCompat.Builder builder = new NotificationCompat.Builder(this, NOTIF_CHANNEL_ID)
+      .setSmallIcon(smallIcon)
+      .setContentTitle(safeTitle)
+      .setContentText(safeBody)
+      .setStyle(new NotificationCompat.BigTextStyle().bigText(safeBody))
+      .setPriority(NotificationCompat.PRIORITY_HIGH)
+      .setDefaults(NotificationCompat.DEFAULT_ALL)
+      .setAutoCancel(true)
+      .setContentIntent(contentIntent);
+
+    NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+    if (nm != null) {
+      nm.notify(notifId, builder.build());
+    }
+  }
+
+  private void dispatchIntentNavigation(Intent intent) {
+    if (intent == null) return;
+    String targetScreen = intent.getStringExtra("targetScreen");
+    String targetId = intent.getStringExtra("targetId");
+    if ((targetScreen == null || targetScreen.isEmpty()) && (targetId == null || targetId.isEmpty())) {
+      return;
+    }
+    if (getBridge() != null && getBridge().getWebView() != null) {
+      try {
+        JSONObject payload = new JSONObject();
+        payload.put("targetScreen", targetScreen != null ? targetScreen : "home");
+        payload.put("targetId", targetId != null ? targetId : "");
+        final String js =
+          "window.dispatchEvent(new CustomEvent('prime-study-notification-open', { detail: " +
+          payload.toString() +
+          " }));";
+        getBridge().getWebView().postDelayed(() -> {
+          if (getBridge() != null && getBridge().getWebView() != null) {
+            getBridge().getWebView().evaluateJavascript(js, null);
+          }
+        }, 450);
+      } catch (Exception ignored) {
+        // ignore JSON error
+      }
+    }
+  }
+
+  private boolean saveBase64ToDeviceDownloads(String base64Data, String rawFileName, String mimeType) {
+    if (base64Data == null || base64Data.trim().isEmpty()) {
+      return false;
+    }
+    String safeName = sanitizeDownloadFileName(rawFileName, "PrimeStudy_Material.pdf");
+    String resolvedMime = (mimeType != null && !mimeType.trim().isEmpty()) ? mimeType.trim() : "application/octet-stream";
+
+    try {
+      String pureBase64 = base64Data.trim();
+      int commaIdx = pureBase64.indexOf(',');
+      if (commaIdx >= 0) {
+        pureBase64 = pureBase64.substring(commaIdx + 1);
+      }
+      byte[] bytes = Base64.decode(pureBase64, Base64.DEFAULT);
+      if (bytes == null || bytes.length == 0) {
+        return false;
+      }
+
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        ContentValues values = new ContentValues();
+        values.put(MediaStore.MediaColumns.DISPLAY_NAME, safeName);
+        values.put(MediaStore.MediaColumns.MIME_TYPE, resolvedMime);
+        values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/PrimeStudy");
+
+        ContentResolver resolver = getContentResolver();
+        Uri itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+        if (itemUri == null) {
+          return false;
+        }
+        try (OutputStream out = resolver.openOutputStream(itemUri)) {
+          if (out == null) return false;
+          out.write(bytes);
+          out.flush();
+        }
+      } else {
+        File downloadsRoot = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+        File primeDir = new File(downloadsRoot, "PrimeStudy");
+        if (!primeDir.exists() && !primeDir.mkdirs()) {
+          primeDir = downloadsRoot;
+        }
+        File targetFile = new File(primeDir, safeName);
+        String canonicalDir = primeDir.getCanonicalPath();
+        String canonicalFile = targetFile.getCanonicalPath();
+        if (!canonicalFile.startsWith(canonicalDir + File.separator)) {
+          return false;
+        }
+        try (FileOutputStream fos = new FileOutputStream(targetFile)) {
+          fos.write(bytes);
+          fos.flush();
+        }
+        MediaScannerConnection.scanFile(
+          this,
+          new String[] { targetFile.getAbsolutePath() },
+          new String[] { resolvedMime },
+          null
+        );
+      }
+
+      final String displaySavedName = safeName;
+      runOnUiThread(() ->
+        Toast.makeText(MainActivity.this, "Saved to Downloads/PrimeStudy/" + displaySavedName, Toast.LENGTH_LONG).show()
+      );
+      return true;
+    } catch (Exception e) {
+      return false;
+    }
+  }
+
   private void openExternalUrl(String rawUrl) {
     if (!isSafeHttpUrl(rawUrl)) return;
     try {
@@ -80,7 +396,13 @@ public class MainActivity extends BridgeActivity {
     }
   }
 
-  private void startNativeDownload(String rawUrl, String suggestedFileName, String contentDisposition, String mimeType) {
+  private void startNativeDownload(
+    String rawUrl,
+    String suggestedFileName,
+    String contentDisposition,
+    String mimeType,
+    boolean insidePrimeFolder
+  ) {
     if (!isSafeHttpUrl(rawUrl)) return;
     String cleanUrl = rawUrl.trim();
     String resolvedMime = (mimeType != null && !mimeType.trim().isEmpty())
@@ -93,10 +415,7 @@ public class MainActivity extends BridgeActivity {
     String guessedName = (suggestedFileName != null && !suggestedFileName.trim().isEmpty())
       ? suggestedFileName.trim()
       : URLUtil.guessFileName(cleanUrl, contentDisposition, resolvedMime);
-    String safeFileName = guessedName.replaceAll("[^a-zA-Z0-9._-]", "_");
-    if (safeFileName.isEmpty()) {
-      safeFileName = "PrimeStudy.apk";
-    }
+    String safeFileName = sanitizeDownloadFileName(guessedName, "PrimeStudy_File");
     if (resolvedMime.contains("android.package-archive") && !safeFileName.toLowerCase().endsWith(".apk")) {
       safeFileName = safeFileName + ".apk";
     }
@@ -112,7 +431,8 @@ public class MainActivity extends BridgeActivity {
       request.setDescription("Downloading Prime Study file...");
       request.allowScanningByMediaScanner();
       request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-      request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, safeFileName);
+      String subPath = insidePrimeFolder ? "PrimeStudy/" + safeFileName : safeFileName;
+      request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, subPath);
 
       DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
       if (dm != null) {
@@ -127,10 +447,26 @@ public class MainActivity extends BridgeActivity {
   }
 
   @Override
+  public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
+    super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+    if (requestCode == REQ_APP_PERMISSIONS) {
+      notifyWebPermissionStatus();
+    }
+  }
+
+  @Override
+  protected void onNewIntent(Intent intent) {
+    super.onNewIntent(intent);
+    setIntent(intent);
+    dispatchIntentNavigation(intent);
+  }
+
+  @Override
   protected void onCreate(Bundle savedInstanceState) {
     super.onCreate(savedInstanceState);
     getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
 
+    createNotificationChannel();
     applySystemBarColors();
 
     getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
@@ -179,10 +515,17 @@ public class MainActivity extends BridgeActivity {
           String mimetype,
           long contentLength
         ) {
-          startNativeDownload(url, null, contentDisposition, mimetype);
+          startNativeDownload(url, null, contentDisposition, mimetype, false);
         }
       });
       webView.setWebChromeClient(new BridgeWebChromeClient(getBridge()) {
+        @Override
+        public void onPermissionRequest(final PermissionRequest request) {
+          if (request != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            runOnUiThread(() -> request.grant(request.getResources()));
+          }
+        }
+
         @Override
         public void onShowCustomView(View view, CustomViewCallback callback) {
           if (customView != null) {
@@ -213,6 +556,10 @@ public class MainActivity extends BridgeActivity {
         }
       });
     }
+
+    // Automatically request Storage & Notification permissions on first app open
+    requestAllMissingPermissions(false);
+    dispatchIntentNavigation(getIntent());
   }
 
   private void exitCustomViewFullscreen() {

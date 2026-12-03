@@ -40,7 +40,11 @@ import {
   upsertBatchEntity,
   verifyBatchAdminPasscode,
 } from './supabaseBatch';
-import { fetchLatestAppUpdate, saveAppUpdateDirectToSupabaseTable } from './appUpdates';
+import {
+  deleteAppUpdateDirectFromSupabaseTable,
+  fetchLatestAppUpdate,
+  saveAppUpdateDirectToSupabaseTable,
+} from './appUpdates';
 import { CURRENT_APP_VERSION, isSafeApkDownloadUrl } from './appVersion';
 
 const DEFAULT_COURSE_TITLE = '10th Abhay Batch 2027';
@@ -3318,6 +3322,24 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         force_update: forceUpdate,
         updated_at: nowIso,
       },
+    } as T;
+  }
+
+  if (pathname === '/api/admin/app-update' && method === 'DELETE') {
+    const passcode = requireCloudAdminPasscode(db);
+    const deletedTable = await deleteAppUpdateDirectFromSupabaseTable();
+    let deletedCloud = false;
+    try {
+      await deleteBatchEntity(passcode, 'notification', 'meta_app_update_latest');
+      deletedCloud = true;
+    } catch {
+      deletedCloud = false;
+    }
+    invalidateBatchPullCache();
+    return {
+      success: true,
+      deletedFromSupabaseTable: deletedTable,
+      deletedFromCloudSync: deletedCloud,
     } as T;
   }
 

@@ -249,8 +249,77 @@ export async function unsubscribeFromWebPush(): Promise<void> {
   }
 }
 
+interface AndroidNativeBridge {
+  requestAppPermissions?: () => void;
+  getPermissionStatus?: () => string;
+  showNotification?: (title: string, body: string, targetScreen?: string, targetId?: string) => void;
+}
+
+function getAndroidBridge(): AndroidNativeBridge | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as { AndroidBridge?: AndroidNativeBridge };
+  return w.AndroidBridge || null;
+}
+
+export function getNativeAndroidPermissions(): {
+  storage: 'granted' | 'denied';
+  notifications: 'granted' | 'denied';
+} | null {
+  const bridge = getAndroidBridge();
+  if (!bridge?.getPermissionStatus) return null;
+  try {
+    const raw = bridge.getPermissionStatus();
+    const parsed = JSON.parse(raw) as { storage?: string; notifications?: string };
+    return {
+      storage: parsed.storage === 'granted' ? 'granted' : 'denied',
+      notifications: parsed.notifications === 'granted' ? 'granted' : 'denied',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function requestNativeAndroidPermissions(): Promise<{
+  storage: 'granted' | 'denied';
+  notifications: 'granted' | 'denied';
+} | null> {
+  const bridge = getAndroidBridge();
+  if (!bridge?.requestAppPermissions) return Promise.resolve(null);
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (status: { storage: 'granted' | 'denied'; notifications: 'granted' | 'denied' } | null) => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener('prime-study-android-permissions', onEvent);
+      resolve(status ?? getNativeAndroidPermissions());
+    };
+    const onEvent = (evt: Event) => {
+      const custom = evt as CustomEvent<{ storage?: 'granted' | 'denied'; notifications?: 'granted' | 'denied' }>;
+      finish({
+        storage: custom.detail?.storage === 'granted' ? 'granted' : 'denied',
+        notifications: custom.detail?.notifications === 'granted' ? 'granted' : 'denied',
+      });
+    };
+    window.addEventListener('prime-study-android-permissions', onEvent);
+    bridge.requestAppPermissions?.();
+    window.setTimeout(() => finish(getNativeAndroidPermissions()), 2500);
+  });
+}
+
 export async function requestNotificationPermission(): Promise<NotificationPermission | 'unsupported'> {
-  if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
+  if (typeof window === 'undefined') return 'unsupported';
+
+  const nativeStatus = getNativeAndroidPermissions();
+  if (nativeStatus) {
+    if (nativeStatus.notifications === 'granted') {
+      return 'granted';
+    }
+    const updated = await requestNativeAndroidPermissions();
+    return updated?.notifications === 'granted' ? 'granted' : 'denied';
+  }
+
+  if (!('Notification' in window)) return 'unsupported';
   if (Notification.permission === 'granted') {
     void subscribeToWebPush();
     return 'granted';
@@ -266,8 +335,26 @@ export async function requestNotificationPermission(): Promise<NotificationPermi
   }
 }
 
-export function sendBrowserNotification(title: string, body: string, thumbnailUrl?: string): void {
-  if (typeof window === 'undefined' || !('Notification' in window)) return;
+export function sendBrowserNotification(
+  title: string,
+  body: string,
+  thumbnailUrl?: string,
+  targetScreen?: string,
+  targetId?: string
+): void {
+  if (typeof window === 'undefined') return;
+
+  const bridge = getAndroidBridge();
+  if (bridge?.showNotification) {
+    try {
+      bridge.showNotification(title, body, targetScreen || 'home', targetId || '');
+      return;
+    } catch {
+      // fall back to Web Notification API below
+    }
+  }
+
+  if (!('Notification' in window)) return;
   if (Notification.permission === 'granted') {
     const options: NotificationOptions & { image?: string } = {
       body,
@@ -275,6 +362,11 @@ export function sendBrowserNotification(title: string, body: string, thumbnailUr
       badge: '/pwa-192x192.png',
       tag: `prime-study-local-${Date.now()}`,
       ...(thumbnailUrl ? { image: thumbnailUrl } : {}),
+      data: {
+        targetScreen: targetScreen || 'home',
+        targetId: targetId || '',
+        url: '/',
+      },
     };
     if (navigator.serviceWorker?.controller) {
       navigator.serviceWorker.ready

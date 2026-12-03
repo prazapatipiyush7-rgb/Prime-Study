@@ -9,6 +9,7 @@ import {
   Eye,
   FileText,
   Folder,
+  HardDrive,
   HelpCircle,
   KeyRound,
   Loader2,
@@ -24,18 +25,25 @@ import {
   Trash2,
   WifiOff,
 } from 'lucide-react';
-import { requestNotificationPermission, subscribeToWebPush } from '../hooks/usePWAInstall';
+import {
+  getNativeAndroidPermissions,
+  requestNotificationPermission,
+  sendBrowserNotification,
+  subscribeToWebPush,
+} from '../hooks/usePWAInstall';
 import { apiRequest } from '../lib/api';
 import { CURRENT_APP_VERSION } from '../lib/appVersion';
 import {
   downloadFileWithProgress,
   DownloadProgress,
   formatBytesLabel,
+  getDeviceStoragePermissionStatus,
   hasOfflineCachedFile,
   listOfflineDownloads,
   listOfflineFolders,
   removeOfflineCachedFile,
   removeOfflineDownloadRecord,
+  requestPersistentDeviceStorage,
   saveOfflineDownloadRecord,
   saveOfflineDownloadsSnapshot,
   saveOfflineFoldersSnapshot,
@@ -1406,17 +1414,63 @@ export const SettingsPage: React.FC<{
   onCheckForUpdates,
 }) => {
   const isRealAdmin = isRealAdminProp ?? user.role === 'admin';
-  const [notifPerm, setNotifPerm] = useState<string>(
-    typeof Notification !== 'undefined' ? Notification.permission : 'unsupported'
-  );
+  const [notifPerm, setNotifPerm] = useState<string>(() => {
+    const native = getNativeAndroidPermissions();
+    if (native) return native.notifications;
+    return typeof Notification !== 'undefined' ? Notification.permission : 'unsupported';
+  });
+  const [storagePerm, setStoragePerm] = useState<'granted' | 'denied' | 'unsupported'>(() => {
+    const native = getNativeAndroidPermissions();
+    if (native) return native.storage;
+    return 'denied';
+  });
   const [pushSubscribed, setPushSubscribed] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    const syncPerms = () => {
+      const native = getNativeAndroidPermissions();
+      if (native && active) {
+        setNotifPerm(native.notifications);
+        setStoragePerm(native.storage);
+        return;
+      }
+      if (active) {
+        setNotifPerm(typeof Notification !== 'undefined' ? Notification.permission : 'unsupported');
+      }
+      void getDeviceStoragePermissionStatus().then((st) => {
+        if (active) setStoragePerm(st);
+      });
+    };
+    syncPerms();
+    window.addEventListener('prime-study-android-permissions', syncPerms);
+    return () => {
+      active = false;
+      window.removeEventListener('prime-study-android-permissions', syncPerms);
+    };
+  }, []);
 
   const handleEnableNotifications = async () => {
     const res = await requestNotificationPermission();
     setNotifPerm(res);
+    const st = await getDeviceStoragePermissionStatus();
+    setStoragePerm(st);
     if (res === 'granted') {
       const ok = await subscribeToWebPush();
       setPushSubscribed(ok);
+      sendBrowserNotification(
+        'Prime Study Notifications Active',
+        'Live classes, tests, and batch announcements will appear here in your status bar.'
+      );
+    }
+  };
+
+  const handleEnableStorage = async () => {
+    const res = await requestPersistentDeviceStorage();
+    setStoragePerm(res);
+    const native = getNativeAndroidPermissions();
+    if (native) {
+      setNotifPerm(native.notifications);
     }
   };
 
@@ -1459,6 +1513,33 @@ export const SettingsPage: React.FC<{
           </div>
         </div>
 
+        {/* Device Storage Permission */}
+        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <HardDrive className="w-5 h-5 text-[#0A192F] dark:text-amber-400 shrink-0" />
+            <div className="min-w-0">
+              <div className="font-semibold text-sm text-[#0A192F] dark:text-white">
+                Device Storage &amp; Offline Downloads
+              </div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                Status:{' '}
+                {storagePerm === 'granted'
+                  ? 'Allowed (Saves to phone Downloads/PrimeStudy & offline cache)'
+                  : storagePerm === 'unsupported'
+                    ? 'Browser cache active'
+                    : 'Permission needed to save files to phone storage'}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleEnableStorage()}
+            className="min-h-[40px] px-4 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold shrink-0 self-start sm:self-auto"
+          >
+            {storagePerm === 'granted' ? 'Storage Allowed' : 'Allow Storage'}
+          </button>
+        </div>
+
         {/* Notifications Permission */}
         <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4">
           <div className="flex items-center gap-3 min-w-0">
@@ -1472,19 +1553,19 @@ export const SettingsPage: React.FC<{
                 {notifPerm === 'granted'
                   ? pushSubscribed
                     ? 'Active (Status bar push alerts enabled)'
-                    : 'Enabled'
+                    : 'Enabled (Status bar alerts active)'
                   : notifPerm === 'denied'
-                    ? 'Blocked in browser'
-                    : 'Not enabled'}
+                    ? 'Permission required for status bar alerts'
+                    : 'Not enabled yet'}
               </div>
             </div>
           </div>
           <button
             type="button"
-            onClick={handleEnableNotifications}
+            onClick={() => void handleEnableNotifications()}
             className="min-h-[40px] px-4 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold shrink-0 self-start sm:self-auto"
           >
-            {notifPerm === 'granted' ? 'Sync Push Alerts' : 'Enable Alerts'}
+            {notifPerm === 'granted' ? 'Test Notification' : 'Enable Alerts'}
           </button>
         </div>
 

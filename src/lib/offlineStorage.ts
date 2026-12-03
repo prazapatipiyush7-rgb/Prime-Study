@@ -191,8 +191,46 @@ export async function listOfflineFolders(key: string): Promise<FolderItem[]> {
   });
 }
 
-export function triggerDeviceBlobSave(blob: Blob, fileName: string): void {
+interface AndroidStorageBridge {
+  saveFileToDownloads?: (base64Data: string, fileName: string, mimeType: string) => boolean;
+  downloadFileToDevice?: (url: string, fileName: string, mimeType: string) => void;
+  requestAppPermissions?: () => void;
+  getPermissionStatus?: () => string;
+}
+
+function getAndroidStorageBridge(): AndroidStorageBridge | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as { AndroidBridge?: AndroidStorageBridge };
+  return w.AndroidBridge || null;
+}
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      if (typeof reader.result === 'string') {
+        resolve(reader.result);
+      } else {
+        reject(new Error('Failed to encode downloaded file.'));
+      }
+    };
+    reader.onerror = () => reject(reader.error || new Error('File read error.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function triggerDeviceBlobSave(blob: Blob, fileName: string): Promise<void> {
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  const bridge = getAndroidStorageBridge();
+  if (bridge?.saveFileToDownloads && blob.size > 0 && blob.size <= 14 * 1024 * 1024) {
+    try {
+      const dataUrl = await blobToBase64(blob);
+      const saved = bridge.saveFileToDownloads(dataUrl, fileName, blob.type || 'application/octet-stream');
+      if (saved) return;
+    } catch {
+      // fallback to browser anchor download if bridge fails
+    }
+  }
   const blobUrl = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = blobUrl;
@@ -230,7 +268,7 @@ export async function downloadFileWithProgress(
       );
     }
     if (options?.triggerDeviceSave && options.fileName) {
-      triggerDeviceBlobSave(blob, options.fileName);
+      await triggerDeviceBlobSave(blob, options.fileName);
     }
     return {
       blob,
@@ -321,7 +359,12 @@ export async function downloadFileWithProgress(
   }
 
   if (options?.triggerDeviceSave && options.fileName) {
-    triggerDeviceBlobSave(blob, options.fileName);
+    const bridge = getAndroidStorageBridge();
+    if (bridge?.downloadFileToDevice && blob.size > 14 * 1024 * 1024 && /^https?:\/\//i.test(url)) {
+      bridge.downloadFileToDevice(url, options.fileName, mimeType);
+    } else {
+      await triggerDeviceBlobSave(blob, options.fileName);
+    }
   }
 
   return {
@@ -396,16 +439,53 @@ export async function removeOfflineCachedFile(fileUrl: string): Promise<void> {
   }
 }
 
-export async function requestPersistentDeviceStorage(): Promise<'granted' | 'denied' | 'unsupported'> {
-  if (typeof navigator === 'undefined' || !navigator.storage?.persist) {
+export async function getDeviceStoragePermissionStatus(): Promise<'granted' | 'denied' | 'unsupported'> {
+  const bridge = getAndroidStorageBridge();
+  if (bridge?.getPermissionStatus) {
+    try {
+      const parsed = JSON.parse(bridge.getPermissionStatus()) as { storage?: string };
+      return parsed.storage === 'granted' ? 'granted' : 'denied';
+    } catch {
+      return 'denied';
+    }
+  }
+  if (typeof navigator === 'undefined' || !navigator.storage?.persisted) {
     return 'unsupported';
   }
   try {
-    const already = await navigator.storage.persisted?.();
-    if (already) return 'granted';
-    const granted = await navigator.storage.persist();
-    return granted ? 'granted' : 'denied';
+    const persisted = await navigator.storage.persisted();
+    return persisted ? 'granted' : 'denied';
   } catch {
     return 'denied';
   }
+}
+
+export async function requestPersistentDeviceStorage(): Promise<'granted' | 'denied' | 'unsupported'> {
+  const bridge = getAndroidStorageBridge();
+  if (bridge?.requestAppPermissions) {
+    bridge.requestAppPermissions();
+  }
+  let webRes: 'granted' | 'denied' | 'unsupported' = 'unsupported';
+  if (typeof navigator !== 'undefined' && navigator.storage?.persist) {
+    try {
+      const already = await navigator.storage.persisted?.();
+      if (already) {
+        webRes = 'granted';
+      } else {
+        const granted = await navigator.storage.persist();
+        webRes = granted ? 'granted' : 'denied';
+      }
+    } catch {
+      webRes = 'denied';
+    }
+  }
+  if (bridge?.getPermissionStatus) {
+    try {
+      const parsed = JSON.parse(bridge.getPermissionStatus()) as { storage?: string };
+      return parsed.storage === 'granted' ? 'granted' : 'denied';
+    } catch {
+      return webRes;
+    }
+  }
+  return webRes;
 }

@@ -31,6 +31,8 @@ import { StudySectionScreen } from './components/StudySectionScreen';
 import { TestsView } from './components/TestsView';
 import { VideoLecturePlayer } from './components/VideoLecturePlayer';
 import {
+  getNativeAndroidPermissions,
+  requestNativeAndroidPermissions,
   requestNotificationPermission,
   sendBrowserNotification,
   subscribeToWebPush,
@@ -40,7 +42,7 @@ import {
 import { apiRequest, setAuthToken } from './lib/api';
 import { fetchLatestAppUpdate } from './lib/appUpdates';
 import { compareAppVersions, CURRENT_APP_VERSION } from './lib/appVersion';
-import { requestPersistentDeviceStorage } from './lib/offlineStorage';
+import { getDeviceStoragePermissionStatus, requestPersistentDeviceStorage } from './lib/offlineStorage';
 import {
   clearAuthSessionToken,
   clearDeviceSessionToken,
@@ -49,7 +51,11 @@ import {
   saveAuthSessionToken,
   saveDeviceSessionToken,
 } from './lib/persistentSession';
-import { signOutSupabaseClient, subscribeToSessionTokenChanges } from './lib/supabaseClient';
+import {
+  signOutSupabaseClient,
+  subscribeToRealtimeNotifications,
+  subscribeToSessionTokenChanges,
+} from './lib/supabaseClient';
 import {
   ActiveScreen,
   AdminTab,
@@ -312,7 +318,7 @@ export default function App() {
           if (!seenNotificationIds.current.has(n.id)) {
             seenNotificationIds.current.add(n.id);
             if (n.is_read === 0) {
-              sendBrowserNotification(n.title, n.message, n.thumbnail_url);
+              sendBrowserNotification(n.title, n.message, n.thumbnail_url, n.target_screen, n.target_id);
             }
           }
         }
@@ -398,6 +404,36 @@ export default function App() {
     if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
       void subscribeToWebPush();
     }
+
+    const openTargetFromPayload = (payload: { targetScreen?: string; targetId?: string }) => {
+      const tScreen = payload.targetScreen || '';
+      const tId = payload.targetId || '';
+      if (tScreen === 'live_classes') {
+        setScreen({ name: 'live_classes', initialTab: 0 });
+      } else if (tScreen === 'tests') {
+        setScreen({ name: 'tests', initialTestId: tId || undefined });
+      } else if (tScreen === 'course_dashboard') {
+        setScreen({ name: 'course_dashboard', courseId: tId || undefined });
+      } else if (tScreen === 'course_category') {
+        const cat = (tId || 'lectures') as MaterialCategory;
+        setScreen({ name: 'study_category', category: cat, title: cat === 'dpps' ? 'DPPs' : 'Lectures' });
+      } else if (tScreen === 'help_support') {
+        setScreen({ name: 'help_support', initialTicketId: tId || undefined });
+      } else if (tScreen === 'downloads') {
+        setScreen({ name: 'downloads' });
+      } else {
+        setScreen({ name: 'home' });
+      }
+    };
+
+    const onNativeNotifOpen = (evt: Event) => {
+      const custom = evt as CustomEvent<{ targetScreen?: string; targetId?: string }>;
+      if (custom.detail) {
+        openTargetFromPayload(custom.detail);
+      }
+    };
+    window.addEventListener('prime-study-notification-open', onNativeNotifOpen);
+
     if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
       const onSwMessage = (event: MessageEvent) => {
         const raw = event.data as
@@ -409,41 +445,79 @@ export default function App() {
             }
           | undefined;
         if (raw?.type !== 'PRIME_STUDY_NOTIFICATION_CLICK') return;
-        const payload = raw.data ?? raw;
-        const tScreen = payload.targetScreen || '';
-        const tId = payload.targetId || '';
-        if (tScreen === 'live_classes') {
-          setScreen({ name: 'live_classes', initialTab: 0 });
-        } else if (tScreen === 'tests') {
-          setScreen({ name: 'tests', initialTestId: tId || undefined });
-        } else if (tScreen === 'course_dashboard') {
-          setScreen({ name: 'course_dashboard', courseId: tId || undefined });
-        } else if (tScreen === 'course_category') {
-          const cat = (tId || 'lectures') as MaterialCategory;
-          setScreen({ name: 'study_category', category: cat, title: cat === 'dpps' ? 'DPPs' : 'Lectures' });
-        } else if (tScreen === 'help_support') {
-          setScreen({ name: 'help_support', initialTicketId: tId || undefined });
-        } else if (tScreen === 'downloads') {
-          setScreen({ name: 'downloads' });
-        } else {
-          setScreen({ name: 'home' });
-        }
+        openTargetFromPayload(raw.data ?? raw);
       };
       navigator.serviceWorker.addEventListener('message', onSwMessage);
-      return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
+      return () => {
+        window.removeEventListener('prime-study-notification-open', onNativeNotifOpen);
+        navigator.serviceWorker.removeEventListener('message', onSwMessage);
+      };
     }
+
+    return () => {
+      window.removeEventListener('prime-study-notification-open', onNativeNotifOpen);
+    };
   }, [user?.id]);
 
   // First-time permissions prompt on app startup (Storage + Push Notifications)
   useEffect(() => {
-    const key = user?.id ? `prime_study_perms_prompted_${user.id}` : 'prime_study_perms_prompted_guest';
-    if (!localStorage.getItem(key)) {
-      const timer = window.setTimeout(() => {
+    let cancelled = false;
+    const key = user?.id ? `prime_study_perms_v2_prompted_${user.id}` : 'prime_study_perms_v2_prompted_guest';
+    if (localStorage.getItem(key)) return;
+
+    const timer = window.setTimeout(async () => {
+      const native = getNativeAndroidPermissions();
+      if (native) {
+        if (native.storage === 'granted' && native.notifications === 'granted') {
+          localStorage.setItem(key, '1');
+          return;
+        }
+        if (!cancelled) setShowFirstTimePermsModal(true);
+        return;
+      }
+
+      const notifGranted = typeof Notification !== 'undefined' && Notification.permission === 'granted';
+      const storageStatus = await getDeviceStoragePermissionStatus().catch(() => 'denied' as const);
+      if (notifGranted && storageStatus === 'granted') {
+        localStorage.setItem(key, '1');
+        return;
+      }
+      if (!cancelled) {
         setShowFirstTimePermsModal(true);
-      }, 600);
-      return () => window.clearTimeout(timer);
-    }
+      }
+    }, 350);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [user?.id]);
+
+  // Real-time & background notifications sync so broadcasts appear in the user's status bar tray
+  useEffect(() => {
+    if (!user || !isOnline) return;
+    const unsubRealtime = subscribeToRealtimeNotifications(user.id, (incoming) => {
+      if (seenNotificationIds.current.has(incoming.id)) return;
+      seenNotificationIds.current.add(incoming.id);
+      sendBrowserNotification(
+        incoming.title,
+        incoming.message,
+        incoming.thumbnail_url,
+        incoming.target_screen,
+        incoming.target_id
+      );
+      void loadDashboardData(true);
+    });
+    const pollTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadDashboardData(false);
+      }
+    }, 25000);
+    return () => {
+      unsubRealtime();
+      window.clearInterval(pollTimer);
+    };
+  }, [user?.id, isOnline, loadDashboardData]);
 
   useEffect(() => {
     if (!user || !isOnline) return;
@@ -478,6 +552,7 @@ export default function App() {
             setUpdateModalOpen(true);
           }
         } else {
+          setAvailableUpdate(null);
           setUpdateModalOpen(false);
         }
       } catch {
@@ -843,15 +918,20 @@ export default function App() {
   const handleGrantFirstTimePerms = async () => {
     setGrantingPerms(true);
     try {
-      await requestPersistentDeviceStorage().catch(() => false);
-      const granted = await requestNotificationPermission().catch(() => false);
-      if (granted) {
+      await requestNativeAndroidPermissions().catch(() => null);
+      await requestPersistentDeviceStorage().catch(() => 'denied');
+      const notifPerm = await requestNotificationPermission().catch(() => 'denied' as const);
+      if (notifPerm === 'granted') {
         await subscribeToWebPush().catch(() => false);
+        sendBrowserNotification(
+          'Prime Study Notifications Enabled',
+          'Live classes, tests, and study announcements will appear right here in your status bar.'
+        );
       }
     } finally {
-      localStorage.setItem('prime_study_perms_prompted_guest', '1');
+      localStorage.setItem('prime_study_perms_v2_prompted_guest', '1');
       if (user?.id) {
-        localStorage.setItem(`prime_study_perms_prompted_${user.id}`, '1');
+        localStorage.setItem(`prime_study_perms_v2_prompted_${user.id}`, '1');
       }
       setGrantingPerms(false);
       setShowFirstTimePermsModal(false);
@@ -859,9 +939,9 @@ export default function App() {
   };
 
   const handleDismissFirstTimePerms = () => {
-    localStorage.setItem('prime_study_perms_prompted_guest', '1');
+    localStorage.setItem('prime_study_perms_v2_prompted_guest', '1');
     if (user?.id) {
-      localStorage.setItem(`prime_study_perms_prompted_${user.id}`, '1');
+      localStorage.setItem(`prime_study_perms_v2_prompted_${user.id}`, '1');
     }
     setShowFirstTimePermsModal(false);
   };
@@ -885,6 +965,8 @@ export default function App() {
         setUpdateModalOpen(true);
         setUpdateCheckMessage(`Update v${remote.version} is available!`);
       } else {
+        setAvailableUpdate(null);
+        setUpdateModalOpen(false);
         setUpdateCheckMessage(`You are on the latest version (v${CURRENT_APP_VERSION}).`);
       }
     } catch {
@@ -939,6 +1021,69 @@ export default function App() {
       </div>
     ) : null;
 
+  const firstTimePermsModal = showFirstTimePermsModal ? (
+    <div
+      className="fixed inset-0 z-[110] bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 animate-fadeIn"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="first-time-perms-title"
+    >
+      <div className="w-full max-w-sm bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden animate-scaleIn">
+        <div className="bg-[#0A192F] text-white px-5 py-4 flex items-center gap-3">
+          <div className="w-10 h-10 rounded-xl bg-amber-400/15 border border-amber-400/40 flex items-center justify-center shrink-0">
+            <ShieldCheck className="w-5 h-5 text-amber-400" />
+          </div>
+          <div>
+            <h2 id="first-time-perms-title" className="font-display text-base font-bold">
+              Enable App Permissions
+            </h2>
+            <p className="text-[11px] text-amber-300">Required for saving downloads &amp; status bar alerts</p>
+          </div>
+        </div>
+        <div className="p-5 space-y-4">
+          <div className="space-y-3 text-xs text-slate-600 dark:text-slate-300">
+            <div className="flex items-start gap-2.5 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+              <HardDrive className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-bold text-[#0A192F] dark:text-white">Device Storage Access</div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  Save downloaded lectures, classes, DPPs, and PDFs directly into your phone&apos;s Downloads storage for offline access.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-start gap-2.5 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+              <BellRing className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-bold text-[#0A192F] dark:text-white">Push Notifications</div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  Receive live class, test, and broadcast notifications directly in your phone&apos;s notification tray.
+                </p>
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={handleDismissFirstTimePerms}
+              disabled={grantingPerms}
+              className="flex-1 min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition"
+            >
+              Not Now
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleGrantFirstTimePerms()}
+              disabled={grantingPerms}
+              className="flex-[1.4] min-h-[44px] rounded-xl bg-[#0A192F] dark:bg-amber-400 text-amber-400 dark:text-[#0A192F] text-xs font-bold hover:bg-[#112240] dark:hover:bg-amber-300 transition disabled:opacity-60"
+            >
+              {grantingPerms ? 'Requesting...' : 'Allow Storage & Notifications'}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  ) : null;
+
   if (authChecking) {
     return (
       <>
@@ -958,6 +1103,7 @@ export default function App() {
     return (
       <>
         {offlineOverlay}
+        {firstTimePermsModal}
         <AuthScreen
           sessionNotice={sessionNotice}
           onDismissNotice={() => setSessionNotice(null)}
@@ -1338,68 +1484,7 @@ export default function App() {
       />
 
       {/* First-Time Student Permissions Modal (Device Storage + System Push Notifications) */}
-      {showFirstTimePermsModal && (
-        <div
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 animate-fadeIn"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="first-time-perms-title"
-        >
-          <div className="w-full max-w-sm bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden animate-scaleIn">
-            <div className="bg-[#0A192F] text-white px-5 py-4 flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-amber-400/15 border border-amber-400/40 flex items-center justify-center shrink-0">
-                <ShieldCheck className="w-5 h-5 text-amber-400" />
-              </div>
-              <div>
-                <h2 id="first-time-perms-title" className="font-display text-base font-bold">
-                  Enable App Permissions
-                </h2>
-                <p className="text-[11px] text-amber-300">Recommended for offline study &amp; live alerts</p>
-              </div>
-            </div>
-            <div className="p-5 space-y-4">
-              <div className="space-y-3 text-xs text-slate-600 dark:text-slate-300">
-                <div className="flex items-start gap-2.5 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
-                  <HardDrive className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
-                  <div>
-                    <div className="font-bold text-[#0A192F] dark:text-white">Device Storage Access</div>
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                      Save downloaded lectures, DPPs, and test PDFs to your device so you can study offline anytime.
-                    </p>
-                  </div>
-                </div>
-                <div className="flex items-start gap-2.5 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
-                  <BellRing className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
-                  <div>
-                    <div className="font-bold text-[#0A192F] dark:text-white">Push Notifications</div>
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                      Receive instant alerts for live classes, new tests, and announcements directly in your notification tray.
-                    </p>
-                  </div>
-                </div>
-              </div>
-              <div className="flex items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={handleDismissFirstTimePerms}
-                  disabled={grantingPerms}
-                  className="flex-1 min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition"
-                >
-                  Not Now
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleGrantFirstTimePerms()}
-                  disabled={grantingPerms}
-                  className="flex-[1.4] min-h-[44px] rounded-xl bg-[#0A192F] dark:bg-amber-400 text-amber-400 dark:text-[#0A192F] text-xs font-bold hover:bg-[#112240] dark:hover:bg-amber-300 transition disabled:opacity-60"
-                >
-                  {grantingPerms ? 'Requesting...' : 'Allow Storage & Notifications'}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      {firstTimePermsModal}
 
       {/* Exit App Confirmation Modal */}
       {exitConfirmOpen && (

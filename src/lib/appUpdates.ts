@@ -129,6 +129,17 @@ export async function saveAppUpdateDirectToSupabaseTable(config: {
   }
 }
 
+export async function deleteAppUpdateDirectFromSupabaseTable(): Promise<boolean> {
+  const client = getSupabaseClient();
+  if (!client) return false;
+  try {
+    const { error } = await client.from('app_updates').delete().neq('id', '__nonexistent__');
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
 export async function uploadApkToSupabaseStorageOrServer(
   file: File
 ): Promise<{ publicUrl: string; storageLabel: string }> {

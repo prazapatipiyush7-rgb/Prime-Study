@@ -35,7 +35,11 @@ import {
   X,
 } from 'lucide-react';
 import { apiRequest, setAuthToken } from '../lib/api';
-import { saveAppUpdateDirectToSupabaseTable, uploadApkToSupabaseStorageOrServer } from '../lib/appUpdates';
+import {
+  deleteAppUpdateDirectFromSupabaseTable,
+  saveAppUpdateDirectToSupabaseTable,
+  uploadApkToSupabaseStorageOrServer,
+} from '../lib/appUpdates';
 import { compareAppVersions, CURRENT_APP_VERSION } from '../lib/appVersion';
 import { saveAuthSessionToken } from '../lib/persistentSession';
 import {
@@ -370,6 +374,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [apkUploadInfo, setApkUploadInfo] = useState<string | null>(null);
   const [apkFileInputKey, setApkFileInputKey] = useState(0);
   const [savingAppUpdate, setSavingAppUpdate] = useState(false);
+  const [deletingAppUpdate, setDeletingAppUpdate] = useState(false);
+  const [confirmDeleteAppUpdate, setConfirmDeleteAppUpdate] = useState(false);
   const [previewAppUpdateOpen, setPreviewAppUpdateOpen] = useState(false);
   const [showSupabaseSql, setShowSupabaseSql] = useState(false);
 
@@ -414,6 +420,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         setAppUpdateEnablePopup(Boolean(appUpdRes.update.enable_popup));
         setAppUpdateForceUpdate(Boolean(appUpdRes.update.force_update));
         setAppUpdateUpdatedAt(appUpdRes.update.updated_at || null);
+      } else {
+        setAppUpdateNotes('');
+        setAppUpdateApkUrl('');
+        setAppUpdateEnablePopup(false);
+        setAppUpdateForceUpdate(false);
+        setAppUpdateUpdatedAt(null);
       }
     } catch (err) {
       reportError(err, 'Failed to load admin data from Supabase.');
@@ -1425,6 +1437,33 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       reportError(err, 'Failed to save App Update configuration.');
     } finally {
       setSavingAppUpdate(false);
+    }
+  };
+
+  const handleDeleteAppUpdate = async () => {
+    setError(null);
+    setFeedback(null);
+    setDeletingAppUpdate(true);
+    try {
+      await Promise.all([
+        deleteAppUpdateDirectFromSupabaseTable(),
+        apiRequest('/api/admin/app-update', { method: 'DELETE' }),
+      ]);
+      setAppUpdateVersion('1.1.0');
+      setAppUpdateNotes('');
+      setAppUpdateApkUrl('');
+      setAppUpdateEnablePopup(false);
+      setAppUpdateForceUpdate(false);
+      setAppUpdateUpdatedAt(null);
+      setApkUploadInfo(null);
+      setConfirmDeleteAppUpdate(false);
+      setPreviewAppUpdateOpen(false);
+      setFeedback('Published app update deleted. Students will no longer see this update.');
+      onDataChanged();
+    } catch (err) {
+      reportError(err, 'Failed to delete app update.');
+    } finally {
+      setDeletingAppUpdate(false);
     }
   };
 
@@ -4028,7 +4067,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               <div className="flex flex-wrap items-center gap-3 pt-1">
                 <button
                   type="submit"
-                  disabled={savingAppUpdate || uploadingApk}
+                  disabled={savingAppUpdate || uploadingApk || deletingAppUpdate}
                   className="min-h-[44px] px-6 rounded-xl bg-[#0A192F] dark:bg-amber-400 text-amber-400 dark:text-[#0A192F] text-sm font-bold flex items-center justify-center gap-2 disabled:opacity-60"
                 >
                   {savingAppUpdate && <Loader2 className="w-4 h-4 animate-spin shrink-0" />}
@@ -4037,12 +4076,50 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 <button
                   type="button"
                   onClick={() => setPreviewAppUpdateOpen(true)}
+                  disabled={deletingAppUpdate}
                   className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-[#0A192F] dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-1.5"
                 >
                   <Eye className="w-4 h-4" />
                   <span>Preview Update Popup</span>
                 </button>
+                {(appUpdateUpdatedAt || appUpdateApkUrl || appUpdateEnablePopup) && !confirmDeleteAppUpdate && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteAppUpdate(true)}
+                    disabled={deletingAppUpdate || savingAppUpdate}
+                    className="min-h-[44px] px-4 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 text-xs font-bold text-red-600 dark:text-red-400 hover:bg-red-100 dark:hover:bg-red-950/60 flex items-center gap-1.5 transition"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    <span>Delete Update</span>
+                  </button>
+                )}
               </div>
+              {confirmDeleteAppUpdate && (
+                <div className="rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 p-3.5 flex flex-wrap items-center justify-between gap-3">
+                  <div className="text-xs font-medium text-red-800 dark:text-red-200">
+                    Delete the published app update? It will be completely removed and hidden from students.
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteAppUpdate(false)}
+                      disabled={deletingAppUpdate}
+                      className="min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteAppUpdate()}
+                      disabled={deletingAppUpdate}
+                      className="min-h-[36px] px-3.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60"
+                    >
+                      {deletingAppUpdate ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+                      <span>{deletingAppUpdate ? 'Deleting...' : 'Confirm Delete'}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
             </form>
 
             {/* Right Column: Live Status & Supabase Setup Info */}
@@ -4063,7 +4140,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 <div className="space-y-2 text-xs pt-1">
                   <div className="flex items-center justify-between py-1.5 border-b border-slate-100 dark:border-slate-800">
                     <span className="text-slate-500 dark:text-slate-400">Latest Version</span>
-                    <span className="font-bold text-[#0A192F] dark:text-white">v{appUpdateVersion || '—'}</span>
+                    <span className="font-bold text-[#0A192F] dark:text-white">
+                      {appUpdateUpdatedAt ? `v${appUpdateVersion || '—'}` : 'None'}
+                    </span>
                   </div>
                   <div className="flex items-center justify-between py-1.5 border-b border-slate-100 dark:border-slate-800">
                     <span className="text-slate-500 dark:text-slate-400">Popup Active</span>

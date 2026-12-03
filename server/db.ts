@@ -1,18 +1,83 @@
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { ensureDir } from './security.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-export const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
-ensureDir(DATA_DIR);
-ensureDir(UPLOADS_DIR);
+function isDirWritable(dirPath: string): boolean {
+  try {
+    ensureDir(dirPath);
+    fs.accessSync(dirPath, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
+    const probe = path.join(dirPath, `.write-test-${process.pid}`);
+    fs.writeFileSync(probe, 'ok');
+    fs.unlinkSync(probe);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
-const DB_PATH = path.resolve(DATA_DIR, 'prime_study.db');
-export const db = new DatabaseSync(DB_PATH);
+function resolveWritableDataDir(): { dataDir: string; uploadsDir: string; dbPath: string } {
+  const primaryDir = path.resolve(process.cwd(), 'data');
+  const primaryDb = path.resolve(primaryDir, 'prime_study.db');
+  let primaryDbWritable = true;
+  if (fs.existsSync(primaryDb)) {
+    try {
+      fs.accessSync(primaryDb, fs.constants.R_OK | fs.constants.W_OK);
+    } catch {
+      primaryDbWritable = false;
+    }
+  }
 
-db.exec('PRAGMA journal_mode = WAL;');
-db.exec('PRAGMA foreign_keys = ON;');
+  if (isDirWritable(primaryDir) && primaryDbWritable) {
+    const uploadsDir = path.resolve(primaryDir, 'uploads');
+    ensureDir(uploadsDir);
+    return { dataDir: primaryDir, uploadsDir, dbPath: primaryDb };
+  }
+
+  const fallbackDir = path.resolve(os.tmpdir(), 'prime-study-data');
+  const fallbackUploads = path.resolve(fallbackDir, 'uploads');
+  const fallbackDb = path.resolve(fallbackDir, 'prime_study.db');
+  ensureDir(fallbackDir);
+  ensureDir(fallbackUploads);
+
+  if (fs.existsSync(primaryDb) && !fs.existsSync(fallbackDb)) {
+    try {
+      fs.copyFileSync(primaryDb, fallbackDb);
+    } catch {
+      // start fresh in fallbackDir if seed db cannot be copied
+    }
+  }
+
+  return { dataDir: fallbackDir, uploadsDir: fallbackUploads, dbPath: fallbackDb };
+}
+
+function initDatabase(): { uploadsDir: string; database: DatabaseSync } {
+  const { uploadsDir, dbPath } = resolveWritableDataDir();
+  try {
+    const database = new DatabaseSync(dbPath);
+    try {
+      database.exec('PRAGMA journal_mode = WAL;');
+    } catch {
+      database.exec('PRAGMA journal_mode = DELETE;');
+    }
+    database.exec('PRAGMA foreign_keys = ON;');
+    return { uploadsDir, database };
+  } catch {
+    const emergencyDir = path.resolve(os.tmpdir(), `prime-study-data-${process.pid}`);
+    const emergencyUploads = path.resolve(emergencyDir, 'uploads');
+    ensureDir(emergencyDir);
+    ensureDir(emergencyUploads);
+    const database = new DatabaseSync(path.resolve(emergencyDir, 'prime_study.db'));
+    database.exec('PRAGMA foreign_keys = ON;');
+    return { uploadsDir: emergencyUploads, database };
+  }
+}
+
+const { uploadsDir: RESOLVED_UPLOADS_DIR, database: db } = initDatabase();
+export const UPLOADS_DIR = RESOLVED_UPLOADS_DIR;
+export { db };
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS users (

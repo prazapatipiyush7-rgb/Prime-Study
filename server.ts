@@ -8,7 +8,6 @@ import net from 'node:net';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { generateVAPIDKeys, sendNotification, setVapidDetails } from 'web-push';
-import { createServer as createViteServer } from 'vite';
 import { db, UPLOADS_DIR, generateId, nextStudentCode } from './server/db.ts';
 import {
   buildValidPdfBuffer,
@@ -1184,6 +1183,8 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
           syncedAppUpdate.force_update ? 1 : 0,
           syncedAppUpdate.updated_at
         );
+      } else {
+        db.exec('DELETE FROM app_updates;');
       }
 
       db.exec('COMMIT');
@@ -6016,6 +6017,49 @@ async function startServer() {
     }
   });
 
+  app.delete('/api/admin/app-update', requireAdmin, async (_req, res) => {
+    try {
+      db.exec('DELETE FROM app_updates;');
+
+      let deletedFromSupabaseTable = false;
+      const supaKey = resolveSupabaseAdminKey();
+      if (supaKey) {
+        try {
+          const tableRes = await fetch(`${SUPABASE_PROJECT_URL}/rest/v1/app_updates?id=neq.__nonexistent__`, {
+            method: 'DELETE',
+            headers: {
+              apikey: supaKey,
+              Authorization: `Bearer ${supaKey}`,
+            },
+          });
+          deletedFromSupabaseTable = tableRes.ok;
+        } catch {
+          deletedFromSupabaseTable = false;
+        }
+      }
+
+      const cloudPasscode = getServerCloudAdminPasscode();
+      let deletedFromCloudSync = false;
+      if (cloudPasscode) {
+        try {
+          await deleteBatchEntity(cloudPasscode, 'notification', 'meta_app_update_latest');
+          deletedFromCloudSync = true;
+          invalidateBatchPullCache();
+        } catch {
+          deletedFromCloudSync = false;
+        }
+      }
+
+      res.json({
+        success: true,
+        deletedFromSupabaseTable,
+        deletedFromCloudSync,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to delete app update.' });
+    }
+  });
+
   // ==================== ANDROID APK BUILDER EXPORT ====================
   app.get('/api/export/android-project.zip', requireAuth, (req, res) => {
     const host = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host || 'localhost:3000';
@@ -6296,6 +6340,7 @@ self.addEventListener('activate', (event) => {
 });
 `.trim());
     });
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -6318,12 +6363,16 @@ self.addEventListener('activate', (event) => {
       next();
     });
     app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res) => {
+      if (req.path.startsWith('/api/')) {
+        res.status(404).json({ error: 'API endpoint not found.' });
+        return;
+      }
       res.sendFile(path.resolve(distPath, 'index.html'));
     });
   }
 
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Prime Study server listening on http://0.0.0.0:${PORT}`);
   });

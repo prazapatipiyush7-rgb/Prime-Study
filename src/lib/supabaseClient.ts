@@ -202,3 +202,63 @@ export function subscribeToSessionTokenChanges(
     client.removeChannel(channel).catch(() => {});
   };
 }
+
+export function subscribeToRealtimeNotifications(
+  userId: string,
+  onNotification: (notif: {
+    id: string;
+    title: string;
+    message: string;
+    thumbnail_url?: string;
+    target_screen?: string;
+    target_id?: string;
+  }) => void
+): () => void {
+  const client = getSupabaseClient();
+  if (!client || !userId) return () => {};
+
+  const channel: RealtimeChannel = client
+    .channel(`prime-study-notifs-${userId}`)
+    .on(
+      'postgres_changes',
+      {
+        event: 'INSERT',
+        schema: 'public',
+        table: 'abhay_notifications',
+      },
+      (payload) => {
+        const row = payload.new as
+          | {
+              id?: string;
+              user_id?: string | null;
+              type?: string;
+              title?: string;
+              message?: string;
+              thumbnail_url?: string;
+              target_screen?: string;
+              target_id?: string;
+            }
+          | undefined;
+        if (!row?.id) return;
+        if (row.type === 'entity_meta_sync' || row.user_id === '__entity_meta__' || row.id.startsWith('stu_act_')) {
+          return;
+        }
+        if (row.user_id && row.user_id !== userId) {
+          return;
+        }
+        onNotification({
+          id: row.id,
+          title: row.title || 'Prime Study',
+          message: row.message || '',
+          thumbnail_url: row.thumbnail_url || undefined,
+          target_screen: row.target_screen || 'home',
+          target_id: row.target_id || '',
+        });
+      }
+    )
+    .subscribe();
+
+  return () => {
+    client.removeChannel(channel).catch(() => {});
+  };
+}

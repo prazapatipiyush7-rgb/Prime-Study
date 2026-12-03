@@ -119,55 +119,84 @@ jobs:
               if (fs.existsSync(vf)) {
                 let content = fs.readFileSync(vf, "utf8");
                 if (content.includes("minSdkVersion")) {
-                  content = content.replace(/minSdkVersion\s*=\s*\d+/, "minSdkVersion = 22");
-                  content = content.replace(/minSdkVersion\s*:\s*\d+/, "minSdkVersion: 22");
+                  content = content.replace(/minSdkVersion\s*=\s*\d+/g, "minSdkVersion = 22");
+                  content = content.replace(/minSdkVersion\s*:\s*\d+/g, "minSdkVersion: 22");
                   fs.writeFileSync(vf, content);
                   console.log("Updated minSdkVersion in", vf);
                 }
               }
             }
-            // Also check if variables.gradle doesn’t exist, check app/build.gradle or create variables.gradle
+
+            // Configure signingConfigs.debug with explicit keystore, v1+v2 signing, and bind to buildTypes.debug
             const appBuildGradle = path.join(capAndroid, "app", "build.gradle");
             if (fs.existsSync(appBuildGradle)) {
               let buildGradle = fs.readFileSync(appBuildGradle, "utf8");
-              // Ensure minSdkVersion is 22
               if (buildGradle.includes("minSdkVersion")) {
-                buildGradle = buildGradle.replace(/minSdkVersion\s+\d+/, "minSdkVersion 22");
-                buildGradle = buildGradle.replace(/minSdkVersion\s*=\s*\d+/, "minSdkVersion = 22");
+                buildGradle = buildGradle.replace(/minSdkVersion\s+\d+/g, "minSdkVersion 22");
+                buildGradle = buildGradle.replace(/minSdkVersion\s*=\s*\d+/g, "minSdkVersion = 22");
               }
-              // Enable v1 and v2 signing in signingConfigs.debug
+
+              const debugSigningBlock = [
+                "    signingConfigs {",
+                "        debug {",
+                "            storeFile file(System.getProperty(\"user.home\") + \"/.android/debug.keystore\")",
+                "            storePassword \"android\"",
+                "            keyAlias \"androiddebugkey\"",
+                "            keyPassword \"android\"",
+                "            v1SigningEnabled true",
+                "            v2SigningEnabled true",
+                "        }",
+                "    }"
+              ].join("\n");
+
               if (buildGradle.includes("signingConfigs")) {
-                if (!buildGradle.includes("v1SigningEnabled")) {
-                  buildGradle = buildGradle.replace(
-                    /debug\s*\{([^}]*)\}/s,
-                    "debug {\n        $1\n        v1SigningEnabled true\n        v2SigningEnabled true\n    }"
-                  );
-                } else {
-                  buildGradle = buildGradle.replace(/v1SigningEnabled\s+false/g, "v1SigningEnabled true");
-                  buildGradle = buildGradle.replace(/v2SigningEnabled\s+false/g, "v2SigningEnabled true");
-                }
+                buildGradle = buildGradle.replace(/signingConfigs\s*\{[\s\S]*?\n    \}/, debugSigningBlock.trimStart());
               } else if (buildGradle.includes("buildTypes")) {
+                buildGradle = buildGradle.replace(/buildTypes\s*\{/, debugSigningBlock + "\n    buildTypes {");
+              }
+
+              if (!/buildTypes\s*\{[\s\S]*?\bdebug\s*\{/.test(buildGradle)) {
                 buildGradle = buildGradle.replace(
                   /buildTypes\s*\{/,
-                  "signingConfigs {\n        debug {\n            v1SigningEnabled true\n            v2SigningEnabled true\n        }\n    }\n    buildTypes {"
+                  "buildTypes {\n        debug {\n            signingConfig signingConfigs.debug\n        }"
+                );
+              } else if (!buildGradle.includes("signingConfig signingConfigs.debug")) {
+                buildGradle = buildGradle.replace(
+                  /buildTypes\s*\{([\s\S]*?)\bdebug\s*\{/,
+                  "buildTypes {$1debug {\n            signingConfig signingConfigs.debug"
                 );
               }
+
               fs.writeFileSync(appBuildGradle, buildGradle);
-              console.log("Updated app/build.gradle with v1/v2 signing and minSdkVersion 22");
+              console.log("Updated app/build.gradle with explicit debug keystore, v1/v2 signing, and minSdkVersion 22");
             }
 
-            // 2. Patch AndroidManifest.xml for seamless orientation/screenSize handling & hardware acceleration
+            // 2. Patch AndroidManifest.xml with Storage/Notification permissions & ColorOS/Android 10 compatibility attributes
             const manifestPath = path.join(appMain, "AndroidManifest.xml");
             if (fs.existsSync(manifestPath)) {
               let manifest = fs.readFileSync(manifestPath, "utf8");
-              if (!manifest.includes("android.permission.WRITE_EXTERNAL_STORAGE")) {
-                manifest = manifest.replace(
-                  "<application",
-                  "    <uses-permission android:name=\"android.permission.WRITE_EXTERNAL_STORAGE\" android:maxSdkVersion=\"28\" />\n    <application"
-                );
+              const permissionsToEnsure = [
+                { key: "android.permission.ACCESS_NETWORK_STATE", tag: "    <uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\" />" },
+                { key: "android.permission.POST_NOTIFICATIONS", tag: "    <uses-permission android:name=\"android.permission.POST_NOTIFICATIONS\" />" },
+                { key: "android.permission.VIBRATE", tag: "    <uses-permission android:name=\"android.permission.VIBRATE\" />" },
+                { key: "android.permission.READ_EXTERNAL_STORAGE", tag: "    <uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\" android:maxSdkVersion=\"32\" />" },
+                { key: "android.permission.WRITE_EXTERNAL_STORAGE", tag: "    <uses-permission android:name=\"android.permission.WRITE_EXTERNAL_STORAGE\" android:maxSdkVersion=\"29\" />" }
+              ];
+              const missingTags = permissionsToEnsure
+                .filter((p) => !manifest.includes(p.key))
+                .map((p) => p.tag)
+                .join("\n");
+              if (missingTags) {
+                manifest = manifest.replace("<application", missingTags + "\n    <application");
               }
               if (!manifest.includes("android:hardwareAccelerated")) {
                 manifest = manifest.replace("<application", "<application android:hardwareAccelerated=\"true\"");
+              }
+              if (!manifest.includes("android:requestLegacyExternalStorage")) {
+                manifest = manifest.replace("<application", "<application android:requestLegacyExternalStorage=\"true\"");
+              }
+              if (!manifest.includes("android:extractNativeLibs")) {
+                manifest = manifest.replace("<application", "<application android:extractNativeLibs=\"true\"");
               }
               manifest = manifest.replace(
                 /android:configChanges="[^"]*"/,
@@ -220,7 +249,7 @@ jobs:
           chmod +x gradlew
           ./gradlew :app:assembleDebug --stacktrace --no-daemon
 
-      - name: Verify the APK
+      - name: Align, ensure v1+v2 signature, and verify the APK
         run: |
           APK_SRC="/tmp/cap-android/android/app/build/outputs/apk/debug/app-debug.apk"
           if [ ! -f "$APK_SRC" ] || [ ! -s "$APK_SRC" ]; then
@@ -229,7 +258,26 @@ jobs:
             exit 1
           fi
           mkdir -p /tmp/apk-stage
-          cp "$APK_SRC" /tmp/apk-stage/app-debug.apk
+
+          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$BUILD_TOOLS_DIR" ] && [ -x "$BUILD_TOOLS_DIR/zipalign" ] && [ -x "$BUILD_TOOLS_DIR/apksigner" ]; then
+            echo "Using Android build-tools: $BUILD_TOOLS_DIR"
+            "$BUILD_TOOLS_DIR/zipalign" -p -f 4 "$APK_SRC" /tmp/apk-stage/app-aligned.apk
+            "$BUILD_TOOLS_DIR/apksigner" sign \
+              --ks "$HOME/.android/debug.keystore" \
+              --ks-pass pass:android \
+              --ks-key-alias androiddebugkey \
+              --key-pass pass:android \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled false \
+              --out /tmp/apk-stage/app-debug.apk \
+              /tmp/apk-stage/app-aligned.apk
+            rm -f /tmp/apk-stage/app-aligned.apk
+            "$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs /tmp/apk-stage/app-debug.apk
+          else
+            cp "$APK_SRC" /tmp/apk-stage/app-debug.apk
+          fi
           ls -lh /tmp/apk-stage/app-debug.apk
 
       - name: Upload debug APK artifact
