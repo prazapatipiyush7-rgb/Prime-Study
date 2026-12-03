@@ -26,14 +26,19 @@ function openPersistentDb(): Promise<IDBDatabase> {
 
 async function idbGet<T>(key: string): Promise<T | null> {
   try {
-    const db = await openPersistentDb();
-    return await new Promise<T | null>((resolve) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const store = tx.objectStore(STORE_NAME);
-      const req = store.get(key);
-      req.onsuccess = () => resolve((req.result as T | undefined) ?? null);
-      req.onerror = () => resolve(null);
-    });
+    return await Promise.race([
+      (async () => {
+        const db = await openPersistentDb();
+        return await new Promise<T | null>((resolve) => {
+          const tx = db.transaction(STORE_NAME, 'readonly');
+          const store = tx.objectStore(STORE_NAME);
+          const req = store.get(key);
+          req.onsuccess = () => resolve((req.result as T | undefined) ?? null);
+          req.onerror = () => resolve(null);
+        });
+      })(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 800)),
+    ]);
   } catch {
     return null;
   }
@@ -41,14 +46,19 @@ async function idbGet<T>(key: string): Promise<T | null> {
 
 async function idbSet<T>(key: string, value: T): Promise<void> {
   try {
-    const db = await openPersistentDb();
-    await new Promise<void>((resolve) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      store.put(value, key);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-    });
+    await Promise.race([
+      (async () => {
+        const db = await openPersistentDb();
+        await new Promise<void>((resolve) => {
+          const tx = db.transaction(STORE_NAME, 'readwrite');
+          const store = tx.objectStore(STORE_NAME);
+          store.put(value, key);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        });
+      })(),
+      new Promise<void>((resolve) => setTimeout(resolve, 800)),
+    ]);
   } catch {
     // ignore storage errors
   }
@@ -56,14 +66,19 @@ async function idbSet<T>(key: string, value: T): Promise<void> {
 
 async function idbDelete(key: string): Promise<void> {
   try {
-    const db = await openPersistentDb();
-    await new Promise<void>((resolve) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      store.delete(key);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-    });
+    await Promise.race([
+      (async () => {
+        const db = await openPersistentDb();
+        await new Promise<void>((resolve) => {
+          const tx = db.transaction(STORE_NAME, 'readwrite');
+          const store = tx.objectStore(STORE_NAME);
+          store.delete(key);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        });
+      })(),
+      new Promise<void>((resolve) => setTimeout(resolve, 800)),
+    ]);
   } catch {
     // ignore storage errors
   }

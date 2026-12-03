@@ -264,11 +264,15 @@ export async function upsertBatchEntity(
   entity: BatchEntityType,
   record: Record<string, unknown>
 ): Promise<void> {
+  const sanitizedRecord =
+    entity === 'notification' && 'thumbnail_url' in record
+      ? (({ thumbnail_url: _omitted, ...rest }) => rest)(record)
+      : record;
   await callBatchApi(
     {
       action: 'upsert',
       entity,
-      record,
+      record: sanitizedRecord,
     },
     { adminPasscode: passcode, timeoutMs: 15000 }
   );

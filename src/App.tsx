@@ -797,26 +797,29 @@ export default function App() {
   };
 
   const executeLogout = async () => {
-    if (loggingOut) return;
+    if (loggingOut || loggingOutRef.current) return;
+    loggingOutRef.current = true;
     setLoggingOut(true);
     try {
-      const withTimeout = (promise: Promise<unknown>, ms = 1500) =>
+      const withTimeout = (promise: Promise<unknown>, ms = 800) =>
         Promise.race([
           promise.catch(() => {}),
           new Promise<void>((resolve) => window.setTimeout(resolve, ms)),
         ]);
 
       await Promise.allSettled([
-        withTimeout(unsubscribeFromWebPush(), 1000),
-        withTimeout(apiRequest('/api/auth/logout', { method: 'POST' }), 1500),
-        withTimeout(signOutSupabaseClient(), 1200),
-        clearDeviceSessionToken().catch(() => {}),
-        clearAuthSessionToken().catch(() => {}),
+        withTimeout(unsubscribeFromWebPush(), 600),
+        withTimeout(apiRequest('/api/auth/logout', { method: 'POST' }), 800),
+        withTimeout(signOutSupabaseClient(), 800),
+        withTimeout(clearDeviceSessionToken(), 800),
+        withTimeout(clearAuthSessionToken(), 800),
       ]);
     } finally {
       persistCachedUser(null);
       try {
         localStorage.removeItem(TESTING_MODE_KEY);
+        localStorage.removeItem(TESTING_UNLOCKED_KEY);
+        localStorage.removeItem('prime_study_auth_jwt');
       } catch {
         // ignore
       }
@@ -824,6 +827,9 @@ export default function App() {
       setAuthToken(null);
       setUser(null);
       setSessionNotice(null);
+      setActiveLecture(null);
+      setActivePdf(null);
+      setNotifOpen(false);
       setAccessModalOpen(false);
       setUnlockTargetCourse(null);
       setExitConfirmOpen(false);
@@ -831,6 +837,7 @@ export default function App() {
       setScreen({ name: 'home' });
       setDrawerOpen(false);
       setLoggingOut(false);
+      loggingOutRef.current = false;
     }
   };
 
@@ -1542,7 +1549,7 @@ export default function App() {
       {/* Logout Confirmation Modal */}
       {logoutConfirmOpen && (
         <div
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 animate-fadeIn"
+          className="fixed inset-0 z-[120] bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 animate-fadeIn"
           role="dialog"
           aria-modal="true"
           aria-labelledby="logout-confirm-title"

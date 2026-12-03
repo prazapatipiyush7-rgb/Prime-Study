@@ -53,11 +53,39 @@ export function getSupabaseClient(): SupabaseClient | null {
 
 export async function signOutSupabaseClient(): Promise<void> {
   const client = getSupabaseClient();
-  if (!client) return;
+  if (client) {
+    try {
+      await Promise.race([
+        client.auth.signOut({ scope: 'local' }),
+        new Promise<void>((resolve) => setTimeout(resolve, 500)),
+      ]);
+    } catch {
+      // ignore local signOut failure
+    }
+    try {
+      await Promise.race([
+        client.auth.signOut(),
+        new Promise<void>((resolve) => setTimeout(resolve, 800)),
+      ]);
+    } catch {
+      // ignore signOut failure when not using email/password Supabase session
+    }
+  }
   try {
-    await client.auth.signOut();
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < window.localStorage.length; i += 1) {
+        const key = window.localStorage.key(i);
+        if (key && (key.startsWith('sb-') || key.includes('supabase.auth'))) {
+          keysToRemove.push(key);
+        }
+      }
+      for (const key of keysToRemove) {
+        window.localStorage.removeItem(key);
+      }
+    }
   } catch {
-    // ignore signOut failure when not using email/password Supabase session
+    // ignore storage errors
   }
 }
 
