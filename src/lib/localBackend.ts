@@ -338,6 +338,7 @@ async function ensureHydrated(): Promise<void> {
         reminders?: { user_id: string; live_class_id: string }[];
         tickets?: StoredSupportTicket[];
         otps?: StoredOtp[];
+        cloudAdminPasscode?: string;
       }>(),
       loadDeviceSessionToken(),
     ]);
@@ -347,6 +348,9 @@ async function ensureHydrated(): Promise<void> {
       if (savedState.currentUserId !== undefined) memoryDb.currentUserId = savedState.currentUserId;
       if (typeof savedState.currentDeviceSessionToken === 'string') {
         memoryDb.currentDeviceSessionToken = savedState.currentDeviceSessionToken;
+      }
+      if (typeof savedState.cloudAdminPasscode === 'string' && savedState.cloudAdminPasscode.trim()) {
+        activeAdminPasscodeMemory = savedState.cloudAdminPasscode.trim();
       }
       if (Array.isArray(savedState.progress)) memoryDb.progress = savedState.progress;
       if (Array.isArray(savedState.attempts)) memoryDb.attempts = savedState.attempts;
@@ -372,6 +376,7 @@ async function persistNativeState(): Promise<void> {
     users: memoryDb.users,
     currentUserId: memoryDb.currentUserId,
     currentDeviceSessionToken: memoryDb.currentDeviceSessionToken,
+    cloudAdminPasscode: activeAdminPasscodeMemory,
     progress: memoryDb.progress,
     attempts: memoryDb.attempts,
     downloads: memoryDb.downloads,
@@ -1254,9 +1259,12 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     db.currentUserId = null;
     db.currentDeviceSessionToken = '';
     activeAdminPasscodeMemory = '';
-    await clearDeviceSessionToken();
-    await persistNativeState();
-    await signOutSupabaseClient();
+    await clearDeviceSessionToken().catch(() => {});
+    await persistNativeState().catch(() => {});
+    await Promise.race([
+      signOutSupabaseClient().catch(() => {}),
+      new Promise<void>((resolve) => setTimeout(resolve, 1000)),
+    ]);
     return { success: true } as T;
   }
 
@@ -2417,6 +2425,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     if (st) {
       st.isActive = Boolean(body.isActive);
       st.updatedAt = nowIso;
+      await persistNativeState();
       syncSingleStudentToCloud(db, st.id).catch(() => {});
     }
     return { success: true } as T;
@@ -2864,7 +2873,16 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         created_at: nowIso,
       });
     }
-    await upsertBatchEntity(passcode, 'notification', notif);
+    await upsertBatchEntity(passcode, 'notification', {
+      id: notif.id,
+      user_id: notif.user_id,
+      type: notif.type,
+      title: notif.title,
+      message: notif.message,
+      target_screen: notif.target_screen,
+      target_id: notif.target_id,
+      created_at: notif.created_at,
+    });
 
     db.tests.unshift(test);
     db.notifications.unshift(notif);
@@ -3081,7 +3099,16 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         created_at: nowIso,
       });
     }
-    await upsertBatchEntity(passcode, 'notification', notif);
+    await upsertBatchEntity(passcode, 'notification', {
+      id: notif.id,
+      user_id: notif.user_id,
+      type: notif.type,
+      title: notif.title,
+      message: notif.message,
+      target_screen: notif.target_screen,
+      target_id: notif.target_id,
+      created_at: notif.created_at,
+    });
 
     db.liveClasses.unshift(lc);
     db.notifications.unshift(notif);
@@ -3162,7 +3189,16 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
           created_at: nowIso,
         });
       }
-      await upsertBatchEntity(passcode, 'notification', notif);
+      await upsertBatchEntity(passcode, 'notification', {
+        id: notif.id,
+        user_id: notif.user_id,
+        type: notif.type,
+        title: notif.title,
+        message: notif.message,
+        target_screen: notif.target_screen,
+        target_id: notif.target_id,
+        created_at: notif.created_at,
+      });
       db.notifications.unshift(notif);
     }
 
@@ -3207,13 +3243,22 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         user_id: '__entity_meta__',
         type: 'entity_meta_sync',
         title: `meta:notification:${id}`,
-        message: JSON.stringify({ entityType: 'notification', thumbnail_url: thumbnailUrl }),
+        message: JSON.stringify({ kind: 'notification', entityType: 'notification', thumbnail_url: thumbnailUrl }),
         target_screen: 'admin',
         target_id: id,
         created_at: nowIso,
-      });
+      }).catch(() => {});
     }
-    await upsertBatchEntity(passcode, 'notification', notif);
+    await upsertBatchEntity(passcode, 'notification', {
+      id: notif.id,
+      user_id: notif.user_id,
+      type: notif.type,
+      title: notif.title,
+      message: notif.message,
+      target_screen: notif.target_screen,
+      target_id: notif.target_id,
+      created_at: notif.created_at,
+    });
     db.notifications.unshift(notif);
     invalidateBatchPullCache();
     return { success: true, id: notif.id, notification: notif } as T;

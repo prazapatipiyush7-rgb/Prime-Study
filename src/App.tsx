@@ -150,6 +150,7 @@ export default function App() {
   const [unlockTargetCourse, setUnlockTargetCourse] = useState<Course | null>(null);
   const [exitConfirmOpen, setExitConfirmOpen] = useState(false);
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
   const [showFirstTimePermsModal, setShowFirstTimePermsModal] = useState(false);
   const [grantingPerms, setGrantingPerms] = useState(false);
   const [studentTestingMode, setStudentTestingMode] = useState<boolean>(() => {
@@ -796,31 +797,41 @@ export default function App() {
   };
 
   const executeLogout = async () => {
-    await unsubscribeFromWebPush().catch(() => {});
+    if (loggingOut) return;
+    setLoggingOut(true);
     try {
-      await apiRequest('/api/auth/logout', { method: 'POST' });
-    } catch {
-      // ignore
+      const withTimeout = (promise: Promise<unknown>, ms = 1500) =>
+        Promise.race([
+          promise.catch(() => {}),
+          new Promise<void>((resolve) => window.setTimeout(resolve, ms)),
+        ]);
+
+      await Promise.allSettled([
+        withTimeout(unsubscribeFromWebPush(), 1000),
+        withTimeout(apiRequest('/api/auth/logout', { method: 'POST' }), 1500),
+        withTimeout(signOutSupabaseClient(), 1200),
+        clearDeviceSessionToken().catch(() => {}),
+        clearAuthSessionToken().catch(() => {}),
+      ]);
+    } finally {
+      persistCachedUser(null);
+      try {
+        localStorage.removeItem(TESTING_MODE_KEY);
+      } catch {
+        // ignore
+      }
+      setStudentTestingMode(false);
+      setAuthToken(null);
+      setUser(null);
+      setSessionNotice(null);
+      setAccessModalOpen(false);
+      setUnlockTargetCourse(null);
+      setExitConfirmOpen(false);
+      setLogoutConfirmOpen(false);
+      setScreen({ name: 'home' });
+      setDrawerOpen(false);
+      setLoggingOut(false);
     }
-    await signOutSupabaseClient().catch(() => {});
-    await clearDeviceSessionToken().catch(() => {});
-    await clearAuthSessionToken().catch(() => {});
-    persistCachedUser(null);
-    try {
-      localStorage.removeItem(TESTING_MODE_KEY);
-    } catch {
-      // ignore
-    }
-    setStudentTestingMode(false);
-    setAuthToken(null);
-    setUser(null);
-    setSessionNotice(null);
-    setAccessModalOpen(false);
-    setUnlockTargetCourse(null);
-    setExitConfirmOpen(false);
-    setLogoutConfirmOpen(false);
-    setScreen({ name: 'home' });
-    setDrawerOpen(false);
   };
 
   const handleBottomTab = (tab: MainTab) => {
@@ -1552,17 +1563,19 @@ export default function App() {
               <div className="flex items-center gap-2.5">
                 <button
                   type="button"
+                  disabled={loggingOut}
                   onClick={() => setLogoutConfirmOpen(false)}
-                  className="flex-1 min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition"
+                  className="flex-1 min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="button"
-                  onClick={executeLogout}
-                  className="flex-1 min-h-[44px] rounded-xl bg-[#0A192F] dark:bg-amber-400 text-amber-400 dark:text-[#0A192F] text-xs font-bold hover:bg-[#112240] dark:hover:bg-amber-300 transition"
+                  disabled={loggingOut}
+                  onClick={() => void executeLogout()}
+                  className="flex-1 min-h-[44px] rounded-xl bg-[#0A192F] dark:bg-amber-400 text-amber-400 dark:text-[#0A192F] text-xs font-bold hover:bg-[#112240] dark:hover:bg-amber-300 transition disabled:opacity-60"
                 >
-                  Logout
+                  {loggingOut ? 'Logging out...' : 'Logout'}
                 </button>
               </div>
             </div>

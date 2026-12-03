@@ -170,6 +170,30 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [needsPasscodeReauth, setNeedsPasscodeReauth] = useState(false);
   const [reauthPasscode, setReauthPasscode] = useState('');
   const [reauthing, setReauthing] = useState(false);
+  const [reauthError, setReauthError] = useState<string | null>(null);
+  const [pendingPasscodeAction, setPendingPasscodeAction] = useState<{
+    title: string;
+    description: string;
+    execute: () => Promise<void>;
+  } | null>(null);
+
+  const openPasscodePrompt = (action?: {
+    title: string;
+    description: string;
+    execute: () => Promise<void>;
+  }) => {
+    setPendingPasscodeAction(action ?? null);
+    setReauthPasscode('');
+    setReauthError(null);
+    setNeedsPasscodeReauth(true);
+  };
+
+  const closePasscodePrompt = () => {
+    setNeedsPasscodeReauth(false);
+    setPendingPasscodeAction(null);
+    setReauthPasscode('');
+    setReauthError(null);
+  };
 
   const reportError = (err: unknown, fallback: string) => {
     const msg = err instanceof Error ? err.message : fallback;
@@ -177,7 +201,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       msg.includes('ADMIN_CLOUD_SESSION_EXPIRED') ||
       /admin passcode.*expired|verify your server admin passcode/i.test(msg)
     ) {
-      setNeedsPasscodeReauth(true);
+      openPasscodePrompt();
       return;
     }
     setError(msg);
@@ -185,7 +209,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   useEffect(() => {
     const handleReverifyEvent = () => {
-      setNeedsPasscodeReauth(true);
+      openPasscodePrompt();
     };
     window.addEventListener('prime-study-admin-reverify', handleReverifyEvent);
     return () => window.removeEventListener('prime-study-admin-reverify', handleReverifyEvent);
@@ -196,6 +220,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     if (!reauthPasscode.trim()) return;
     setReauthing(true);
     setError(null);
+    setReauthError(null);
     try {
       const res = await apiRequest<{ success?: boolean; token?: string }>('/api/admin/reverify', {
         method: 'POST',
@@ -205,11 +230,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         setAuthToken(res.token);
         await saveAuthSessionToken(res.token);
       }
-      setNeedsPasscodeReauth(false);
-      setReauthPasscode('');
-      setFeedback('Admin passcode verified! You can now publish or save your changes right here.');
+      const action = pendingPasscodeAction;
+      closePasscodePrompt();
+      if (action) {
+        await action.execute();
+      } else {
+        setFeedback('Admin passcode verified! You can now publish or save your changes right here.');
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Invalid Server Admin Passcode.');
+      setReauthError(err instanceof Error ? err.message : 'Invalid Server Admin Passcode.');
     } finally {
       setReauthing(false);
     }
@@ -498,7 +527,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   };
 
-  const toggleStudentStatus = async (s: AdminStudent) => {
+  const executeToggleStudentStatus = async (s: AdminStudent) => {
     setError(null);
     setFeedback(null);
     setBusyId(s.id);
@@ -507,6 +536,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         method: 'PATCH',
         body: JSON.stringify({ isActive: s.is_active !== 1 }),
       });
+      setFeedback(
+        s.is_active === 1
+          ? `${s.full_name} (${s.student_code}) has been suspended.`
+          : `${s.full_name} (${s.student_code}) has been activated.`
+      );
       await loadAll();
       if (selectedStudentId === s.id) {
         await openStudentActivity(s.id);
@@ -516,6 +550,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     } finally {
       setBusyId(null);
     }
+  };
+
+  const toggleStudentStatus = (s: AdminStudent) => {
+    setError(null);
+    setFeedback(null);
+    const willSuspend = s.is_active === 1;
+    openPasscodePrompt({
+      title: willSuspend ? 'Suspend Student' : 'Activate Student',
+      description: `Enter your Admin Passcode to ${willSuspend ? 'suspend' : 'activate'} ${s.full_name} (${s.student_code}).`,
+      execute: () => executeToggleStudentStatus(s),
+    });
   };
 
   const handleReplySupportTicket = async (
@@ -591,8 +636,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     readImageDataUrl(e, setCourseBannerBase64);
   };
 
-  const handleSaveCourse = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const executeSaveCourse = async () => {
     setError(null);
     setFeedback(null);
     setIsSavingCourse(true);
@@ -626,6 +670,25 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     } finally {
       setIsSavingCourse(false);
     }
+  };
+
+  const handleSaveCourse = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    if (courseTitle.trim().length < 2) {
+      setError('Course title is required.');
+      return;
+    }
+    if (editingCourseId) {
+      await executeSaveCourse();
+      return;
+    }
+    openPasscodePrompt({
+      title: 'Add New Course',
+      description: `Enter your Admin Passcode to add and publish "${courseTitle.trim()}".`,
+      execute: executeSaveCourse,
+    });
   };
 
   const handleEditCourse = (c: Course) => {
@@ -1378,20 +1441,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   };
 
-  const handleSaveAppUpdate = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const executeSaveAppUpdate = async (cleanVersion: string) => {
     setError(null);
     setFeedback(null);
-    const cleanVersion = appUpdateVersion.trim().replace(/^v/i, '');
-    if (!cleanVersion || !/^\d+(\.\d+){0,3}$/.test(cleanVersion)) {
-      setError('Enter a valid version number (for example: 1.1.0).');
-      return;
-    }
-    if (appUpdateEnablePopup && !appUpdateApkUrl.trim()) {
-      setError('Upload an .apk file or paste a direct .apk download link before enabling the update popup.');
-      return;
-    }
-
     setSavingAppUpdate(true);
     try {
       const [directOk, serverRes] = await Promise.all([
@@ -1438,6 +1490,27 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     } finally {
       setSavingAppUpdate(false);
     }
+  };
+
+  const handleSaveAppUpdate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    const cleanVersion = appUpdateVersion.trim().replace(/^v/i, '');
+    if (!cleanVersion || !/^\d+(\.\d+){0,3}$/.test(cleanVersion)) {
+      setError('Enter a valid version number (for example: 1.1.0).');
+      return;
+    }
+    if (appUpdateEnablePopup && !appUpdateApkUrl.trim()) {
+      setError('Upload an .apk file or paste a direct .apk download link before enabling the update popup.');
+      return;
+    }
+
+    openPasscodePrompt({
+      title: 'Add App Update',
+      description: `Enter your Admin Passcode to save and publish App Update v${cleanVersion}.`,
+      execute: () => executeSaveAppUpdate(cleanVersion),
+    });
   };
 
   const handleDeleteAppUpdate = async () => {
@@ -4220,7 +4293,7 @@ CREATE POLICY "Write app_updates"
         </button>
       )}
 
-      {/* In-Place Admin Passcode Re-Verification Modal */}
+      {/* In-Place Admin Passcode Verification Modal */}
       {needsPasscodeReauth && (
         <div
           className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 animate-fadeIn"
@@ -4236,16 +4309,16 @@ CREATE POLICY "Write app_updates"
                 </div>
                 <div className="min-w-0">
                   <div className="text-[11px] font-bold text-amber-400 uppercase tracking-wider">
-                    In-Place Cloud Verification
+                    {pendingPasscodeAction ? 'Admin Passcode Confirmation' : 'In-Place Cloud Verification'}
                   </div>
                   <h2 id="admin-reverify-title" className="font-display text-base font-bold text-white truncate">
-                    Verify Server Admin Passcode
+                    {pendingPasscodeAction?.title || 'Verify Server Admin Passcode'}
                   </h2>
                 </div>
               </div>
               <button
                 type="button"
-                onClick={() => setNeedsPasscodeReauth(false)}
+                onClick={closePasscodePrompt}
                 className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-xl text-slate-300 hover:text-white hover:bg-white/10 shrink-0"
                 aria-label="Close passcode dialog"
               >
@@ -4254,9 +4327,15 @@ CREATE POLICY "Write app_updates"
             </div>
             <form onSubmit={handleReauthAdminPasscode} className="p-5 space-y-4">
               <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                Your cloud admin passcode needs verification before saving changes. All your unsaved form inputs remain
-                preserved in place.
+                {pendingPasscodeAction?.description ||
+                  'Your cloud admin passcode needs verification before saving changes. All your unsaved form inputs remain preserved in place.'}
               </p>
+              {reauthError && (
+                <div className="rounded-xl bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 px-3 py-2.5 flex items-start gap-2 text-xs font-medium text-red-700 dark:text-red-200">
+                  <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                  <div className="flex-1 min-w-0 break-words">{reauthError}</div>
+                </div>
+              )}
               <div>
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">Server Admin Passcode</label>
                 <div className="relative">
@@ -4266,7 +4345,10 @@ CREATE POLICY "Write app_updates"
                     autoFocus
                     required
                     value={reauthPasscode}
-                    onChange={(e) => setReauthPasscode(e.target.value)}
+                    onChange={(e) => {
+                      setReauthPasscode(e.target.value);
+                      if (reauthError) setReauthError(null);
+                    }}
                     placeholder="Enter ADMIN_PASSCODE"
                     className="w-full h-11 pl-10 pr-4 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm focus:outline-none focus:ring-2 focus:ring-amber-400"
                   />
@@ -4275,7 +4357,7 @@ CREATE POLICY "Write app_updates"
               <div className="flex items-center gap-2.5 pt-1">
                 <button
                   type="button"
-                  onClick={() => setNeedsPasscodeReauth(false)}
+                  onClick={closePasscodePrompt}
                   className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
                 >
                   Cancel

@@ -225,9 +225,14 @@ export async function subscribeToWebPush(): Promise<boolean> {
 }
 
 export async function unsubscribeFromWebPush(): Promise<void> {
-  if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
+  if (typeof window === 'undefined' || isNativeStandalone() || !('serviceWorker' in navigator)) return;
   try {
-    const reg = await navigator.serviceWorker.ready;
+    const reg = await Promise.race([
+      navigator.serviceWorker.getRegistration?.().then((r) => r || navigator.serviceWorker.ready) ??
+        navigator.serviceWorker.ready,
+      new Promise<undefined>((resolve) => window.setTimeout(() => resolve(undefined), 1000)),
+    ]);
+    if (!reg || !('pushManager' in reg)) return;
     const sub = await reg.pushManager?.getSubscription();
     if (!sub) return;
     const endpoint = sub.endpoint;
