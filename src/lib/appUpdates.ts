@@ -1,10 +1,39 @@
 import { AppUpdateConfig } from '../types';
 import { getAuthToken } from './api';
 import { isSafeApkDownloadUrl, resolveNativeApkDownloadUrl } from './appVersion';
-import { pullBatchContent } from './supabaseBatch';
+import { loadCloudAdminPasscode } from './persistentSession';
+import { pullBatchContent, uploadBatchFile } from './supabaseBatch';
 import { getSupabaseClient } from './supabaseClient';
 
 const SUPABASE_APK_BUCKETS = ['app-updates', 'batch-files', 'public'];
+const DEFAULT_REMOTE_SERVER_ORIGIN = 'https://ais-pre-56m4nz6vyh3chjsyg2fovo-934600863350.asia-northeast1.run.app';
+
+function resolveRemoteServerOrigin(): string {
+  const metaEnv =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? (import.meta.env as Record<string, string | undefined>)
+      : undefined;
+  const envUrl = String(metaEnv?.VITE_APP_URL || '').trim().replace(/\/+$/, '');
+  if (envUrl && /^https?:\/\//i.test(envUrl)) {
+    return envUrl;
+  }
+  return DEFAULT_REMOTE_SERVER_ORIGIN;
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        resolve(reader.result);
+      } else {
+        reject(new Error('Failed to read APK file.'));
+      }
+    };
+    reader.onerror = () => reject(reader.error || new Error('Failed to read APK file.'));
+    reader.readAsDataURL(file);
+  });
+}
 
 function isStandaloneCapacitorOrigin(): boolean {
   if (typeof window === 'undefined') return false;
@@ -176,29 +205,58 @@ export async function uploadApkToSupabaseStorageOrServer(
     }
   }
 
-  if (isStandaloneCapacitorOrigin()) {
-    throw new Error(
-      'Direct Supabase Storage upload could not write to "app-updates" bucket. Create a public "app-updates" bucket in Supabase Storage (with upload policy) or upload from the web Admin Portal / paste a direct HTTPS .apk link below.'
-    );
+  // 2. Try Supabase Cloud Edge Function (batch-api upload_file) for <= 4.5 MB APKs using verified Admin Passcode
+  const cloudPasscode = await loadCloudAdminPasscode().catch(() => '');
+  if (cloudPasscode && file.size <= 4.5 * 1024 * 1024) {
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      const uploaded = await uploadBatchFile(cloudPasscode, dataUrl, safeOriginal, `${safeOriginal}.apk`);
+      return {
+        publicUrl: resolveNativeApkDownloadUrl(uploaded.publicUrl) || uploaded.publicUrl,
+        storageLabel: 'Supabase Storage (Cloud)',
+      };
+    } catch {
+      // fall through to authenticated server upload route
+    }
   }
 
-  // 2. Fallback to authenticated Admin Server Upload (handles up to 100 MB APKs & server-side Supabase Storage upload)
+  // 3. Fallback to authenticated Admin Server Upload (handles up to 120 MB APKs & server-side Supabase Storage upload)
+  const nativeOrigin = isStandaloneCapacitorOrigin();
+  const uploadEndpoint = nativeOrigin
+    ? `${resolveRemoteServerOrigin()}/api/admin/app-update/upload-apk`
+    : '/api/admin/app-update/upload-apk';
+
   const token = getAuthToken();
   const headers: Record<string, string> = {
     'Content-Type': 'application/vnd.android.package-archive',
     'X-Requested-With': 'PRIME-STUDY-APP',
     'X-Apk-Filename': `${safeOriginal}.apk`,
   };
-  if (token) {
+  if (token && !token.startsWith('mem_')) {
     headers.Authorization = `Bearer ${token}`;
   }
+  if (cloudPasscode) {
+    headers['X-Admin-Passcode'] = cloudPasscode;
+  }
 
-  const res = await fetch('/api/admin/app-update/upload-apk', {
-    method: 'POST',
-    credentials: 'include',
-    headers,
-    body: file,
-  });
+  if (nativeOrigin && !cloudPasscode && (!token || token.startsWith('mem_'))) {
+    window.dispatchEvent(new CustomEvent('prime-study-admin-reverify'));
+    throw new Error('ADMIN_CLOUD_SESSION_EXPIRED: Please verify your Server Admin Passcode to upload the APK.');
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(uploadEndpoint, {
+      method: 'POST',
+      credentials: nativeOrigin ? 'omit' : 'include',
+      headers,
+      body: file,
+    });
+  } catch {
+    throw new Error(
+      'Unable to upload the APK file right now. Check your internet connection or paste a direct HTTPS .apk link below.'
+    );
+  }
 
   const contentType = res.headers.get('content-type') || '';
   const data = contentType.includes('application/json')

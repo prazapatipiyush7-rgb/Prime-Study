@@ -150,3 +150,21 @@ export async function loadNativeDbState<T>(): Promise<T | null> {
 export async function clearNativeDbState(): Promise<void> {
   await idbDelete(NATIVE_STATE_KEY);
 }
+
+let cachedCloudAdminPasscode = '';
+
+export function setCloudAdminPasscodeCache(passcode: string): void {
+  cachedCloudAdminPasscode = passcode.trim();
+}
+
+export async function loadCloudAdminPasscode(): Promise<string> {
+  if (cachedCloudAdminPasscode) {
+    return cachedCloudAdminPasscode;
+  }
+  const saved = await loadNativeDbState<{ cloudAdminPasscode?: string }>();
+  const passcode = typeof saved?.cloudAdminPasscode === 'string' ? saved.cloudAdminPasscode.trim() : '';
+  if (passcode) {
+    cachedCloudAdminPasscode = passcode;
+  }
+  return passcode;
+}

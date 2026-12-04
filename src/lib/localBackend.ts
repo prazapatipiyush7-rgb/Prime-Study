@@ -25,6 +25,7 @@ import {
   loadNativeDbState,
   saveDeviceSessionToken,
   saveNativeDbState,
+  setCloudAdminPasscodeCache,
 } from './persistentSession';
 import {
   fetchUserProfileFromSupabase,
@@ -351,6 +352,7 @@ async function ensureHydrated(): Promise<void> {
       }
       if (typeof savedState.cloudAdminPasscode === 'string' && savedState.cloudAdminPasscode.trim()) {
         activeAdminPasscodeMemory = savedState.cloudAdminPasscode.trim();
+        setCloudAdminPasscodeCache(activeAdminPasscodeMemory);
       }
       if (Array.isArray(savedState.progress)) memoryDb.progress = savedState.progress;
       if (Array.isArray(savedState.attempts)) memoryDb.attempts = savedState.attempts;
@@ -1259,6 +1261,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     db.currentUserId = null;
     db.currentDeviceSessionToken = '';
     activeAdminPasscodeMemory = '';
+    setCloudAdminPasscodeCache('');
     await clearDeviceSessionToken().catch(() => {});
     await persistNativeState().catch(() => {});
     await Promise.race([
@@ -1450,6 +1453,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     if (!passcode) throw new Error('Enter the Server Admin Passcode.');
     await verifyBatchAdminPasscode(passcode);
     activeAdminPasscodeMemory = passcode;
+    setCloudAdminPasscodeCache(passcode);
     admin.updatedAt = nowIso;
     await persistNativeState();
     return {
@@ -1467,6 +1471,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     }
     await verifyBatchAdminPasscode(passcode);
     activeAdminPasscodeMemory = passcode;
+    setCloudAdminPasscodeCache(passcode);
 
     let admin = db.users.find((u) => u.role === 'admin');
     if (!admin) {

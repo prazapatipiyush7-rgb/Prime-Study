@@ -5799,14 +5799,91 @@ async function startServer() {
     }
   });
 
+  function applyCapacitorApkCors(req: express.Request, res: express.Response): void {
+    const origin = String(req.headers.origin || '').trim();
+    if (!origin) return;
+    if (
+      origin === 'capacitor://localhost' ||
+      origin === 'ionic://localhost' ||
+      /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)
+    ) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-Requested-With, X-Apk-Filename, X-Admin-Passcode'
+      );
+    }
+  }
+
+  async function requireAdminForApkUpload(
+    req: AuthenticatedRequest,
+    res: express.Response,
+    next: express.NextFunction
+  ): Promise<void> {
+    applyCapacitorApkCors(req, res);
+    const session = extractSession(req);
+    if (session) {
+      const user = db.prepare('SELECT * FROM users WHERE id = ?').get(session.userId) as
+        | AuthenticatedRequest['authUser']
+        | undefined;
+      if (user && user.is_active === 1 && user.role === 'admin') {
+        req.sessionToken = session.sessionToken;
+        req.authUser = user;
+        next();
+        return;
+      }
+    }
+
+    const headerPasscode = String(req.headers['x-admin-passcode'] || '').trim();
+    if (!headerPasscode) {
+      res.status(401).json({
+        error: 'Admin session expired. Please verify your Server Admin Passcode to upload the APK.',
+        code: 'ADMIN_CLOUD_SESSION_EXPIRED',
+      });
+      return;
+    }
+
+    try {
+      const envPasscode = process.env.ADMIN_PASSCODE?.trim();
+      if (envPasscode) {
+        const a = Buffer.from(headerPasscode);
+        const b = Buffer.from(envPasscode);
+        if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+          res.status(401).json({
+            error: 'Invalid Server Admin Passcode.',
+            code: 'ADMIN_CLOUD_SESSION_EXPIRED',
+          });
+          return;
+        }
+      } else {
+        await verifyBatchAdminPasscode(headerPasscode);
+      }
+      activeCloudAdminPasscode = headerPasscode;
+      next();
+    } catch {
+      res.status(401).json({
+        error: 'Invalid Server Admin Passcode.',
+        code: 'ADMIN_CLOUD_SESSION_EXPIRED',
+      });
+    }
+  }
+
+  app.options('/api/admin/app-update/upload-apk', (req, res) => {
+    applyCapacitorApkCors(req, res);
+    res.status(204).end();
+  });
+
   app.post(
     '/api/admin/app-update/upload-apk',
-    requireAdmin,
+    requireAdminForApkUpload,
     express.raw({
       type: ['application/vnd.android.package-archive', 'application/octet-stream'],
       limit: '120mb',
     }),
     async (req, res) => {
+      applyCapacitorApkCors(req, res);
       try {
         const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
         if (buf.length === 0) {
@@ -5869,7 +5946,7 @@ async function startServer() {
         }
 
         // 2. Try Supabase Edge Function storage upload for <= 4.5 MB APKs
-        const cloudPasscode = getServerCloudAdminPasscode();
+        const cloudPasscode = getServerCloudAdminPasscode() || String(req.headers['x-admin-passcode'] || '').trim();
         if (cloudPasscode && buf.length <= 4.5 * 1024 * 1024) {
           try {
             const dataUrl = `data:application/vnd.android.package-archive;base64,${buf.toString('base64')}`;
