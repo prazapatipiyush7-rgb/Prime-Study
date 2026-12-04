@@ -293,6 +293,12 @@ db.exec(`
     force_update INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
 `);
 
 const materialColumns = (db.prepare('PRAGMA table_info(study_materials)').all() as Array<{ name: string }>).map((c) => c.name);

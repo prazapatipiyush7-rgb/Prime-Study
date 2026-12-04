@@ -32,9 +32,11 @@ import { TestsView } from './components/TestsView';
 import { VideoLecturePlayer } from './components/VideoLecturePlayer';
 import {
   getNativeAndroidPermissions,
+  markAndroidNotificationSeen,
   requestNativeAndroidPermissions,
   requestNotificationPermission,
   sendBrowserNotification,
+  setAndroidActiveUserId,
   subscribeToWebPush,
   unsubscribeFromWebPush,
   useOnlineStatus,
@@ -75,6 +77,28 @@ import { AlertCircle, ArrowLeft, BellRing, Download, Eye, HardDrive, LogOut, Plu
 const CACHED_USER_KEY = 'prime_study_cached_user';
 const TESTING_MODE_KEY = 'prime_study_admin_testing_mode';
 const TESTING_UNLOCKED_KEY = 'prime_study_admin_testing_unlocked';
+const SHOWN_TRAY_NOTIFS_KEY = 'prime_study_shown_tray_notifs_v1';
+
+function loadShownTrayNotifIds(): Set<string> {
+  try {
+    const raw = localStorage.getItem(SHOWN_TRAY_NOTIFS_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? new Set(parsed.filter((x): x is string => typeof x === 'string')) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function persistShownTrayNotifIds(ids: Set<string>): void {
+  try {
+    const arr = Array.from(ids);
+    const trimmed = arr.length > 250 ? arr.slice(arr.length - 200) : arr;
+    localStorage.setItem(SHOWN_TRAY_NOTIFS_KEY, JSON.stringify(trimmed));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function persistCachedUser(u: User | null) {
   try {
@@ -190,8 +214,9 @@ export default function App() {
 
   const loggingOutRef = useRef(false);
   const isExitingRef = useRef(false);
+  const permsPromptedThisLaunchRef = useRef(false);
   const isInitialNotifLoad = useRef(true);
-  const seenNotificationIds = useRef<Set<string>>(new Set());
+  const seenNotificationIds = useRef<Set<string>>(loadShownTrayNotifIds());
   const screenRef = useRef<ActiveScreen>(screen);
   const coursesRef = useRef<Course[]>(courses);
   const dismissedUpdateVersionRef = useRef<string | null>(dismissedUpdateVersion);
@@ -309,21 +334,24 @@ export default function App() {
       setContinueLearning(progRes.continueLearning);
 
       const newNotifs = notifRes.notifications || [];
-      if (isInitialNotifLoad.current) {
-        for (const n of newNotifs) {
+      const unseenUnread = newNotifs.filter((n) => n.is_read === 0 && !seenNotificationIds.current.has(n.id));
+      const maxBurst = isInitialNotifLoad.current ? 3 : unseenUnread.length;
+      let sentCount = 0;
+
+      for (const n of newNotifs) {
+        if (!seenNotificationIds.current.has(n.id)) {
           seenNotificationIds.current.add(n.id);
-        }
-        isInitialNotifLoad.current = false;
-      } else {
-        for (const n of newNotifs) {
-          if (!seenNotificationIds.current.has(n.id)) {
-            seenNotificationIds.current.add(n.id);
-            if (n.is_read === 0) {
-              sendBrowserNotification(n.title, n.message, n.thumbnail_url, n.target_screen, n.target_id);
-            }
+          markAndroidNotificationSeen(n.id);
+          if (n.is_read === 0 && sentCount < maxBurst) {
+            sendBrowserNotification(n.title, n.message, n.thumbnail_url, n.target_screen, n.target_id);
+            sentCount += 1;
           }
         }
       }
+      if (unseenUnread.length > 0 || isInitialNotifLoad.current) {
+        persistShownTrayNotifIds(seenNotificationIds.current);
+      }
+      isInitialNotifLoad.current = false;
 
       setSyncError(null);
     } catch (err) {
@@ -354,7 +382,7 @@ export default function App() {
         persistCachedUser(res.user);
       } catch (err) {
         const msg = err instanceof Error ? err.message : '';
-        if (msg.toLowerCase().includes('signed in on another device')) {
+        if (msg.toLowerCase().includes('signed in on another device') || /suspended|disabled|unavailable/i.test(msg)) {
           await signOutSupabaseClient().catch(() => {});
           await clearDeviceSessionToken().catch(() => {});
           await clearAuthSessionToken().catch(() => {});
@@ -362,7 +390,7 @@ export default function App() {
           setAuthToken(null);
           setSessionNotice(msg);
           setUser(null);
-        } else if (/unauthorized|invalid.*token|session expired|not authenticated/i.test(msg)) {
+        } else if (/unauthorized|invalid.*token|session expired|not authenticated|authentication required/i.test(msg)) {
           await clearAuthSessionToken().catch(() => {});
           persistCachedUser(null);
           setAuthToken(null);
@@ -384,6 +412,12 @@ export default function App() {
       const custom = evt as CustomEvent<{ message?: string }>;
       void forceRemoteSessionLogout(custom.detail?.message);
     };
+    const handleAccountSuspendedEvent = (evt: Event) => {
+      const custom = evt as CustomEvent<{ message?: string }>;
+      void forceRemoteSessionLogout(
+        custom.detail?.message || 'Your account has been suspended by an administrator.'
+      );
+    };
     const handleBatchLockedEvent = (evt: Event) => {
       const custom = evt as CustomEvent<{ courseId?: string }>;
       const courseId = custom.detail?.courseId;
@@ -393,12 +427,18 @@ export default function App() {
       openUnlockModal(target);
     };
     window.addEventListener('prime-study-session-replaced', handleSessionReplacedEvent);
+    window.addEventListener('prime-study-account-suspended', handleAccountSuspendedEvent);
     window.addEventListener('prime-study-batch-locked', handleBatchLockedEvent);
     return () => {
       window.removeEventListener('prime-study-session-replaced', handleSessionReplacedEvent);
+      window.removeEventListener('prime-study-account-suspended', handleAccountSuspendedEvent);
       window.removeEventListener('prime-study-batch-locked', handleBatchLockedEvent);
     };
   }, [forceRemoteSessionLogout, openUnlockModal]);
+
+  useEffect(() => {
+    setAndroidActiveUserId(user?.id || '');
+  }, [user?.id]);
 
   useEffect(() => {
     if (!user) return;
@@ -460,17 +500,15 @@ export default function App() {
     };
   }, [user?.id]);
 
-  // First-time permissions prompt on app startup (Storage + Push Notifications)
+  // Permissions prompt on app startup: re-asks on EVERY launch if Storage or Notification permission was denied
   useEffect(() => {
+    if (authChecking || permsPromptedThisLaunchRef.current) return;
     let cancelled = false;
-    const key = user?.id ? `prime_study_perms_v2_prompted_${user.id}` : 'prime_study_perms_v2_prompted_guest';
-    if (localStorage.getItem(key)) return;
 
     const timer = window.setTimeout(async () => {
       const native = getNativeAndroidPermissions();
       if (native) {
         if (native.storage === 'granted' && native.notifications === 'granted') {
-          localStorage.setItem(key, '1');
           return;
         }
         if (!cancelled) setShowFirstTimePermsModal(true);
@@ -480,7 +518,6 @@ export default function App() {
       const notifGranted = typeof Notification !== 'undefined' && Notification.permission === 'granted';
       const storageStatus = await getDeviceStoragePermissionStatus().catch(() => 'denied' as const);
       if (notifGranted && storageStatus === 'granted') {
-        localStorage.setItem(key, '1');
         return;
       }
       if (!cancelled) {
@@ -492,7 +529,7 @@ export default function App() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [user?.id]);
+  }, [authChecking, user?.id]);
 
   // Real-time & background notifications sync so broadcasts appear in the user's status bar tray
   useEffect(() => {
@@ -500,6 +537,8 @@ export default function App() {
     const unsubRealtime = subscribeToRealtimeNotifications(user.id, (incoming) => {
       if (seenNotificationIds.current.has(incoming.id)) return;
       seenNotificationIds.current.add(incoming.id);
+      persistShownTrayNotifIds(seenNotificationIds.current);
+      markAndroidNotificationSeen(incoming.id);
       sendBrowserNotification(
         incoming.title,
         incoming.message,
@@ -513,7 +552,7 @@ export default function App() {
       if (document.visibilityState === 'visible') {
         void loadDashboardData(false);
       }
-    }, 25000);
+    }, 10000);
     return () => {
       unsubRealtime();
       window.clearInterval(pollTimer);
@@ -586,6 +625,10 @@ export default function App() {
           return;
         }
         if (res.user) {
+          if (res.user.isActive === false) {
+            await forceRemoteSessionLogout('Your account has been suspended by an administrator.');
+            return;
+          }
           if (
             localToken &&
             res.user.activeSessionToken &&
@@ -598,7 +641,8 @@ export default function App() {
             if (!prev) return prev;
             if (
               prev.batchUnlocked !== res.user!.batchUnlocked ||
-              prev.activeSessionToken !== res.user!.activeSessionToken
+              prev.activeSessionToken !== res.user!.activeSessionToken ||
+              prev.isActive !== res.user!.isActive
             ) {
               persistCachedUser(res.user!);
               return res.user!;
@@ -609,7 +653,7 @@ export default function App() {
       } catch (err) {
         if (cancelled) return;
         const msg = err instanceof Error ? err.message : '';
-        if (msg.toLowerCase().includes('signed in on another device')) {
+        if (/signed in on another device|suspended|disabled|unavailable/i.test(msg)) {
           await forceRemoteSessionLogout(msg);
         }
       }
@@ -936,9 +980,15 @@ export default function App() {
   const handleGrantFirstTimePerms = async () => {
     setGrantingPerms(true);
     try {
-      await requestNativeAndroidPermissions().catch(() => null);
-      await requestPersistentDeviceStorage().catch(() => 'denied');
-      const notifPerm = await requestNotificationPermission().catch(() => 'denied' as const);
+      const nativeBefore = getNativeAndroidPermissions();
+      let notifPerm: NotificationPermission | 'unsupported' = 'denied';
+      if (nativeBefore) {
+        const nativeAfter = await requestNativeAndroidPermissions().catch(() => null);
+        notifPerm = nativeAfter?.notifications === 'granted' ? 'granted' : 'denied';
+      } else {
+        await requestPersistentDeviceStorage().catch(() => 'denied');
+        notifPerm = await requestNotificationPermission().catch(() => 'denied' as const);
+      }
       if (notifPerm === 'granted') {
         await subscribeToWebPush().catch(() => false);
         sendBrowserNotification(
@@ -947,20 +997,14 @@ export default function App() {
         );
       }
     } finally {
-      localStorage.setItem('prime_study_perms_v2_prompted_guest', '1');
-      if (user?.id) {
-        localStorage.setItem(`prime_study_perms_v2_prompted_${user.id}`, '1');
-      }
+      permsPromptedThisLaunchRef.current = true;
       setGrantingPerms(false);
       setShowFirstTimePermsModal(false);
     }
   };
 
   const handleDismissFirstTimePerms = () => {
-    localStorage.setItem('prime_study_perms_v2_prompted_guest', '1');
-    if (user?.id) {
-      localStorage.setItem(`prime_study_perms_v2_prompted_${user.id}`, '1');
-    }
+    permsPromptedThisLaunchRef.current = true;
     setShowFirstTimePermsModal(false);
   };
 

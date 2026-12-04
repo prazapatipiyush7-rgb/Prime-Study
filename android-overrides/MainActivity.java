@@ -19,6 +19,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.util.Base64;
 import android.view.View;
 import android.view.ViewGroup;
@@ -55,7 +56,7 @@ import org.json.JSONObject;
 public class MainActivity extends BridgeActivity {
   private static final int REQ_APP_PERMISSIONS = 4001;
   private static final String PREFS_NAME = "prime_study_native_prefs";
-  private static final String KEY_INITIAL_PERMS_ASKED = "asked_initial_permissions_v1";
+  private static final String KEY_HAS_PROMPTED_OS_BEFORE = "has_prompted_os_permissions_v2";
   private static final String NOTIF_CHANNEL_ID = "prime_study_alerts";
   private static final String NOTIF_CHANNEL_NAME = "Prime Study Alerts";
   private static final AtomicInteger NOTIF_ID_SEQ = new AtomicInteger(100);
@@ -63,6 +64,7 @@ public class MainActivity extends BridgeActivity {
   private View customView;
   private WebChromeClient.CustomViewCallback customViewCallback;
   private boolean isImmersiveFullscreen = false;
+  private boolean promptedThisLaunch = false;
 
   public class AndroidBridge {
     @JavascriptInterface
@@ -114,6 +116,20 @@ public class MainActivity extends BridgeActivity {
     ) {
       runOnUiThread(() -> postSystemNotification(title, body, targetScreen, targetId));
     }
+
+    @JavascriptInterface
+    public void setActiveUserId(final String userId) {
+      SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+      prefs.edit().putString(NotificationSyncJobService.KEY_ACTIVE_USER_ID, userId != null ? userId.trim() : "").apply();
+      if (userId != null && !userId.trim().isEmpty()) {
+        NotificationSyncJobService.syncNowInBackground(MainActivity.this);
+      }
+    }
+
+    @JavascriptInterface
+    public void markNotificationSeen(final String notifId) {
+      NotificationSyncJobService.markNotificationIdSeen(MainActivity.this, notifId);
+    }
   }
 
   private boolean isSafeHttpUrl(String rawUrl) {
@@ -162,17 +178,18 @@ public class MainActivity extends BridgeActivity {
   }
 
   private boolean hasStoragePermission() {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      // Android 10+ writes cleanly to MediaStore.Downloads without legacy WRITE_EXTERNAL_STORAGE
-      if (Build.VERSION.SDK_INT <= 32) {
-        return ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE)
-          == PackageManager.PERMISSION_GRANTED;
-      }
+    if (Build.VERSION.SDK_INT >= 33) {
       return true;
     }
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-      return ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+      boolean readGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE)
         == PackageManager.PERMISSION_GRANTED;
+      if (Build.VERSION.SDK_INT <= 29) {
+        boolean writeGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+          == PackageManager.PERMISSION_GRANTED;
+        return readGranted && writeGranted;
+      }
+      return readGranted;
     }
     return true;
   }
@@ -206,14 +223,29 @@ public class MainActivity extends BridgeActivity {
     }
   }
 
+  private void openAppPermissionSettings() {
+    try {
+      Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+      intent.setData(Uri.fromParts("package", getPackageName(), null));
+      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+      startActivity(intent);
+      Toast.makeText(
+        this,
+        "Please enable Notifications and Storage permissions for Prime Study.",
+        Toast.LENGTH_LONG
+      ).show();
+    } catch (Exception ignored) {
+      // ignore fallback failure
+    }
+  }
+
   private void requestAllMissingPermissions(boolean forcePrompt) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
       notifyWebPermissionStatus();
       return;
     }
 
-    SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-    if (!forcePrompt && prefs.getBoolean(KEY_INITIAL_PERMS_ASKED, false)) {
+    if (!forcePrompt && promptedThisLaunch) {
       return;
     }
 
@@ -238,9 +270,26 @@ public class MainActivity extends BridgeActivity {
       }
     }
 
-    prefs.edit().putBoolean(KEY_INITIAL_PERMS_ASKED, true).apply();
+    promptedThisLaunch = true;
 
     if (!needed.isEmpty()) {
+      SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+      boolean askedBefore = prefs.getBoolean(KEY_HAS_PROMPTED_OS_BEFORE, false);
+      boolean canShowSystemDialog = false;
+      for (String perm : needed) {
+        if (!askedBefore || ActivityCompat.shouldShowRequestPermissionRationale(this, perm)) {
+          canShowSystemDialog = true;
+          break;
+        }
+      }
+
+      if (forcePrompt && askedBefore && !canShowSystemDialog) {
+        openAppPermissionSettings();
+        notifyWebPermissionStatus();
+        return;
+      }
+
+      prefs.edit().putBoolean(KEY_HAS_PROMPTED_OS_BEFORE, true).apply();
       ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), REQ_APP_PERMISSIONS);
     } else {
       notifyWebPermissionStatus();
@@ -451,7 +500,19 @@ public class MainActivity extends BridgeActivity {
     super.onRequestPermissionsResult(requestCode, permissions, grantResults);
     if (requestCode == REQ_APP_PERMISSIONS) {
       notifyWebPermissionStatus();
+      if (hasNotificationPermission()) {
+        NotificationSyncJobService.schedulePeriodicSync(this);
+        NotificationSyncJobService.syncNowInBackground(this);
+      }
     }
+  }
+
+  @Override
+  public void onResume() {
+    super.onResume();
+    notifyWebPermissionStatus();
+    NotificationSyncJobService.schedulePeriodicSync(this);
+    NotificationSyncJobService.syncNowInBackground(this);
   }
 
   @Override
@@ -557,8 +618,10 @@ public class MainActivity extends BridgeActivity {
       });
     }
 
-    // Automatically request Storage & Notification permissions on first app open
+    // Automatically request Storage & Notification permissions on every launch until granted
     requestAllMissingPermissions(false);
+    NotificationSyncJobService.schedulePeriodicSync(this);
+    NotificationSyncJobService.syncNowInBackground(this);
     dispatchIntentNavigation(getIntent());
   }
 

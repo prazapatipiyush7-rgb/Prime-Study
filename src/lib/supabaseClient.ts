@@ -176,6 +176,81 @@ export async function fetchUserProfileFromSupabase(
   return null;
 }
 
+export async function fetchAllUserProfilesFromSupabase(): Promise<
+  Array<{
+    id: string;
+    student_code?: string;
+    full_name?: string;
+    mobile: string;
+    email?: string;
+    avatar_url?: string;
+    role?: string;
+    class_name?: string;
+    batch_name?: string;
+    is_active?: boolean;
+    batch_unlocked?: boolean;
+    active_session_token?: string;
+    created_at?: string;
+    updated_at?: string;
+  }>
+> {
+  const client = getSupabaseClient();
+  if (!client) return [];
+  try {
+    const { data, error } = await client
+      .from('abhay_users')
+      .select('id, student_code, full_name, mobile, email, avatar_url, role, class_name, batch_name, batch_unlocked, active_session_token, created_at, updated_at')
+      .limit(500);
+    if (!error && Array.isArray(data)) {
+      return data as Array<{
+        id: string;
+        student_code?: string;
+        full_name?: string;
+        mobile: string;
+        email?: string;
+        avatar_url?: string;
+        role?: string;
+        class_name?: string;
+        batch_name?: string;
+        is_active?: boolean;
+        batch_unlocked?: boolean;
+        active_session_token?: string;
+        created_at?: string;
+        updated_at?: string;
+      }>;
+    }
+  } catch {
+    // ignore if abhay_users table or RLS isn't open
+  }
+  return [];
+}
+
+export async function syncStudentActivityDirectToSupabase(snapshot: {
+  student: { id: string; full_name?: string };
+  syncedAt: string;
+}): Promise<boolean> {
+  const client = getSupabaseClient();
+  if (!client || !snapshot?.student?.id) return false;
+  try {
+    const { error } = await client.from('abhay_notifications').upsert(
+      {
+        id: `stu_act_${snapshot.student.id}`,
+        user_id: '__student_activity__',
+        type: 'student_activity_sync',
+        title: snapshot.student.full_name || 'Student',
+        message: JSON.stringify(snapshot),
+        target_screen: 'admin',
+        target_id: snapshot.student.id,
+        created_at: snapshot.syncedAt,
+      },
+      { onConflict: 'id' }
+    );
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
 export function subscribeToSessionTokenChanges(
   userId: string,
   mobile: string,

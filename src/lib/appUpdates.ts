@@ -5,20 +5,9 @@ import { loadCloudAdminPasscode } from './persistentSession';
 import { pullBatchContent, uploadBatchFile } from './supabaseBatch';
 import { getSupabaseClient } from './supabaseClient';
 
-const SUPABASE_APK_BUCKETS = ['app-updates', 'batch-files', 'public'];
-const DEFAULT_REMOTE_SERVER_ORIGIN = 'https://ais-pre-56m4nz6vyh3chjsyg2fovo-934600863350.asia-northeast1.run.app';
+import { resolveRemoteServerOrigin } from './remoteOrigin';
 
-function resolveRemoteServerOrigin(): string {
-  const metaEnv =
-    typeof import.meta !== 'undefined' && import.meta.env
-      ? (import.meta.env as Record<string, string | undefined>)
-      : undefined;
-  const envUrl = String(metaEnv?.VITE_APP_URL || '').trim().replace(/\/+$/, '');
-  if (envUrl && /^https?:\/\//i.test(envUrl)) {
-    return envUrl;
-  }
-  return DEFAULT_REMOTE_SERVER_ORIGIN;
-}
+const SUPABASE_APK_BUCKETS = ['app-updates', 'batch-files', 'public'];
 
 function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {

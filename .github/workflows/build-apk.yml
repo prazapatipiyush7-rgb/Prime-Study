@@ -41,6 +41,13 @@ jobs:
           node-version: '22'
 
       - name: Build web assets & prepare standalone Capacitor Android project
+        env:
+          VITE_APP_URL: ${{ vars.VITE_APP_URL || secrets.VITE_APP_URL || vars.APP_URL || secrets.APP_URL || '' }}
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL || secrets.VITE_SUPABASE_URL || 'https://hpcjpczhqjsmygjuexzq.supabase.co' }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY || vars.VITE_SUPABASE_ANON_KEY || secrets.SUPABASE_ANON_KEY || vars.SUPABASE_ANON_KEY || '' }}
+          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.VITE_SUPABASE_PUBLISHABLE_KEY || vars.VITE_SUPABASE_PUBLISHABLE_KEY || secrets.SUPABASE_PUBLISHABLE_KEY || vars.SUPABASE_PUBLISHABLE_KEY || '' }}
+          VITE_SUPABASE_BATCH_API_URL: ${{ vars.VITE_SUPABASE_BATCH_API_URL || secrets.VITE_SUPABASE_BATCH_API_URL || 'https://hpcjpczhqjsmygjuexzq.supabase.co/functions/v1/batch-api' }}
+          VITE_SUPABASE_OTP_FUNCTION_URL: ${{ vars.VITE_SUPABASE_OTP_FUNCTION_URL || secrets.VITE_SUPABASE_OTP_FUNCTION_URL || 'https://hpcjpczhqjsmygjuexzq.supabase.co/functions/v1/hyper-function' }}
         run: |
           npm install --legacy-peer-deps
           npm run build
@@ -103,6 +110,7 @@ jobs:
           PKG_DIR="$APP_MAIN/java/edu/primestudy/class10/v2"
           mkdir -p "$PKG_DIR"
           cp android-overrides/MainActivity.java "$PKG_DIR/MainActivity.java"
+          cp android-overrides/NotificationSyncJobService.java "$PKG_DIR/NotificationSyncJobService.java"
 
           node -e '
             const fs = require("node:fs");
@@ -204,6 +212,8 @@ jobs:
                 { key: "android.permission.ACCESS_NETWORK_STATE", tag: "    <uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\" />" },
                 { key: "android.permission.POST_NOTIFICATIONS", tag: "    <uses-permission android:name=\"android.permission.POST_NOTIFICATIONS\" />" },
                 { key: "android.permission.VIBRATE", tag: "    <uses-permission android:name=\"android.permission.VIBRATE\" />" },
+                { key: "android.permission.RECEIVE_BOOT_COMPLETED", tag: "    <uses-permission android:name=\"android.permission.RECEIVE_BOOT_COMPLETED\" />" },
+                { key: "android.permission.WAKE_LOCK", tag: "    <uses-permission android:name=\"android.permission.WAKE_LOCK\" />" },
                 { key: "android.permission.READ_EXTERNAL_STORAGE", tag: "    <uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\" android:maxSdkVersion=\"32\" />" },
                 { key: "android.permission.WRITE_EXTERNAL_STORAGE", tag: "    <uses-permission android:name=\"android.permission.WRITE_EXTERNAL_STORAGE\" android:maxSdkVersion=\"29\" />" }
               ];
@@ -213,6 +223,12 @@ jobs:
                 .join("\n");
               if (missingTags) {
                 manifest = manifest.replace("<application", missingTags + "\n    <application");
+              }
+              if (!manifest.includes("NotificationSyncJobService")) {
+                manifest = manifest.replace(
+                  "</application>",
+                  "        <service\n            android:name=\".NotificationSyncJobService\"\n            android:permission=\"android.permission.BIND_JOB_SERVICE\"\n            android:exported=\"true\" />\n    </application>"
+                );
               }
               if (!manifest.includes("android:hardwareAccelerated")) {
                 manifest = manifest.replace("<application", "<application android:hardwareAccelerated=\"true\"");

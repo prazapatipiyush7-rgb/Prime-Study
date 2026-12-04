@@ -258,12 +258,31 @@ interface AndroidNativeBridge {
   requestAppPermissions?: () => void;
   getPermissionStatus?: () => string;
   showNotification?: (title: string, body: string, targetScreen?: string, targetId?: string) => void;
+  setActiveUserId?: (userId: string) => void;
+  markNotificationSeen?: (notifId: string) => void;
 }
 
 function getAndroidBridge(): AndroidNativeBridge | null {
   if (typeof window === 'undefined') return null;
   const w = window as unknown as { AndroidBridge?: AndroidNativeBridge };
   return w.AndroidBridge || null;
+}
+
+export function setAndroidActiveUserId(userId: string): void {
+  try {
+    getAndroidBridge()?.setActiveUserId?.(userId);
+  } catch {
+    // ignore native bridge error
+  }
+}
+
+export function markAndroidNotificationSeen(notifId: string): void {
+  if (!notifId) return;
+  try {
+    getAndroidBridge()?.markNotificationSeen?.(notifId);
+  } catch {
+    // ignore native bridge error
+  }
 }
 
 export function getNativeAndroidPermissions(): {

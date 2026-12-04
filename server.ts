@@ -39,11 +39,40 @@ import {
 } from './src/lib/supabaseClient.ts';
 import { CURRENT_APP_VERSION } from './src/lib/appVersion.ts';
 
-let activeCloudAdminPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
+function readStoredCloudAdminPasscode(): string {
+  try {
+    const row = db
+      .prepare("SELECT value FROM app_settings WHERE key = 'cloud_admin_passcode'")
+      .get() as { value: string } | undefined;
+    return row?.value ? String(row.value).trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+let activeCloudAdminPasscode = process.env.ADMIN_PASSCODE?.trim() || readStoredCloudAdminPasscode();
 let inflightSqliteSync: Promise<void> | null = null;
 
 function getServerCloudAdminPasscode(): string {
+  if (!activeCloudAdminPasscode) {
+    activeCloudAdminPasscode = readStoredCloudAdminPasscode();
+  }
   return process.env.ADMIN_PASSCODE?.trim() || activeCloudAdminPasscode;
+}
+
+function setServerCloudAdminPasscode(passcode: string): void {
+  const clean = String(passcode || '').trim();
+  if (!clean) return;
+  activeCloudAdminPasscode = clean;
+  try {
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('cloud_admin_passcode', ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    ).run(clean, new Date().toISOString());
+  } catch {
+    // ignore non-fatal SQLite settings write failure
+  }
 }
 
 function resolveVapidSubject(rawSubject?: string): string {
@@ -545,20 +574,27 @@ async function syncSingleStudentToSupabase(userId: string): Promise<boolean> {
   return true;
 }
 
+async function syncStudentWithTimeout(userId: string, timeoutMs = 2500): Promise<void> {
+  await Promise.race([
+    syncSingleStudentToSupabase(userId).catch(() => false),
+    new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+  ]);
+}
+
 function mergeRemoteStudentSnapshotIntoSqlite(snapshot: StudentActivitySnapshot): void {
   if (!snapshot?.student?.id || !snapshot?.student?.mobile) return;
   const st = snapshot.student;
   const nowIso = new Date().toISOString();
 
   const existingById = db
-    .prepare('SELECT id, updated_at, batch_unlocked, active_session_token, avatar_url FROM users WHERE id = ?')
+    .prepare('SELECT id, updated_at, is_active, batch_unlocked, active_session_token, avatar_url FROM users WHERE id = ?')
     .get(st.id) as
-    | { id: string; updated_at: string; batch_unlocked: number; active_session_token: string; avatar_url: string }
+    | { id: string; updated_at: string; is_active: number; batch_unlocked: number; active_session_token: string; avatar_url: string }
     | undefined;
   const existingByMobile = db
-    .prepare("SELECT id, updated_at, batch_unlocked, active_session_token, avatar_url FROM users WHERE mobile = ? AND role = 'student'")
+    .prepare("SELECT id, updated_at, is_active, batch_unlocked, active_session_token, avatar_url FROM users WHERE mobile = ? AND role = 'student'")
     .get(st.mobile) as
-    | { id: string; updated_at: string; batch_unlocked: number; active_session_token: string; avatar_url: string }
+    | { id: string; updated_at: string; is_active: number; batch_unlocked: number; active_session_token: string; avatar_url: string }
     | undefined;
 
   const existingRecord = existingById || existingByMobile;
@@ -587,16 +623,20 @@ function mergeRemoteStudentSnapshotIntoSqlite(snapshot: StudentActivitySnapshot)
   } else {
     const nextUnlocked = existingRecord.batch_unlocked === 1 || st.batch_unlocked === 1 ? 1 : 0;
     const remoteNewer = Boolean(snapshot.syncedAt && snapshot.syncedAt > (existingRecord.updated_at || ''));
+    const nextIsActive =
+      remoteNewer && st.is_active !== undefined ? (st.is_active === 0 ? 0 : 1) : existingRecord.is_active;
     const nextSessionToken =
       remoteNewer && st.active_session_token ? st.active_session_token : existingRecord.active_session_token || '';
     const nextAvatar =
       st.avatar_url && (!existingRecord.avatar_url || remoteNewer) ? st.avatar_url : existingRecord.avatar_url || '';
     if (
       nextUnlocked !== existingRecord.batch_unlocked ||
+      nextIsActive !== existingRecord.is_active ||
       nextSessionToken !== existingRecord.active_session_token ||
       nextAvatar !== (existingRecord.avatar_url || '')
     ) {
-      db.prepare('UPDATE users SET batch_unlocked = ?, active_session_token = ?, avatar_url = ?, updated_at = ? WHERE id = ?').run(
+      db.prepare('UPDATE users SET is_active = ?, batch_unlocked = ?, active_session_token = ?, avatar_url = ?, updated_at = ? WHERE id = ?').run(
+        nextIsActive,
         nextUnlocked,
         nextSessionToken,
         nextAvatar,
@@ -1340,7 +1380,10 @@ function requireAuth(req: AuthenticatedRequest, res: express.Response, next: exp
     | undefined;
   if (!user || user.is_active !== 1) {
     clearSessionCookie(res);
-    res.status(401).json({ error: 'Account unavailable or disabled.' });
+    res.status(401).json({
+      error: user ? 'Your account has been suspended by an administrator.' : 'Account unavailable or disabled.',
+      code: 'ACCOUNT_SUSPENDED',
+    });
     return;
   }
   if (
@@ -1371,11 +1414,55 @@ function requireAdmin(req: AuthenticatedRequest, res: express.Response, next: ex
   });
 }
 
+function isAllowedNativeOrAppOrigin(origin: string): boolean {
+  if (!origin) return false;
+  if (
+    origin === 'capacitor://localhost' ||
+    origin === 'ionic://localhost' ||
+    /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)
+  ) {
+    return true;
+  }
+  const appUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (appUrl) {
+    try {
+      if (new URL(origin).origin === new URL(appUrl).origin) return true;
+    } catch {
+      // ignore invalid APP_URL
+    }
+  }
+  return false;
+}
+
+function applyApiCorsHeaders(req: express.Request, res: express.Response): void {
+  const origin = String(req.headers.origin || '').trim();
+  if (!origin || !isAllowedNativeOrAppOrigin(origin)) return;
+  res.setHeader('Access-Control-Allow-Origin', origin);
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Credentials', 'true');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Authorization, X-Requested-With, X-Apk-Filename, X-Admin-Passcode'
+  );
+}
+
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '60mb' }));
+  app.use('/api', (req, res, next) => {
+    applyApiCorsHeaders(req, res);
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
   app.use('/api', verifyCsrfIfCookieAuth);
+
+  // Hydrate SQLite from Supabase cloud right on boot so fresh deployments immediately have content & student records
+  syncAllStudentsWithSupabase(false).catch(() => {});
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, timestamp: Date.now() });
@@ -1735,7 +1822,7 @@ async function startServer() {
       );
     }
 
-    syncSingleStudentToSupabase(userId).catch(() => {});
+    await syncStudentWithTimeout(userId);
 
     const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as AuthenticatedRequest['authUser'];
     const token = signSessionToken({ userId, role: user!.role, sessionToken: deviceSessionToken });
@@ -1757,6 +1844,13 @@ async function startServer() {
     let user = db.prepare('SELECT * FROM users WHERE mobile = ?').get(mobile) as
       | (AuthenticatedRequest['authUser'] & { password_hash: string })
       | undefined;
+
+    if (!user) {
+      await syncAllStudentsWithSupabase(false).catch(() => {});
+      user = db.prepare('SELECT * FROM users WHERE mobile = ?').get(mobile) as
+        | (AuthenticatedRequest['authUser'] & { password_hash: string })
+        | undefined;
+    }
 
     if (mode === 'otp') {
       const otpCheck = await verifyAndConsumeOtp(mobile, 'login', otp, sessionId);
@@ -1829,7 +1923,7 @@ async function startServer() {
     const refreshedUser = db.prepare('SELECT * FROM users WHERE id = ?').get(user!.id) as AuthenticatedRequest['authUser'];
 
     if (refreshedUser?.role === 'student') {
-      syncSingleStudentToSupabase(refreshedUser.id).catch(() => {});
+      await syncStudentWithTimeout(refreshedUser.id);
     }
 
     const token = signSessionToken({ userId: refreshedUser!.id, role: refreshedUser!.role, sessionToken: deviceSessionToken });
@@ -1851,7 +1945,11 @@ async function startServer() {
       res.status(400).json({ error: 'New password must be at least 6 characters.' });
       return;
     }
-    const user = db.prepare('SELECT id FROM users WHERE mobile = ?').get(mobile) as { id: string } | undefined;
+    let user = db.prepare('SELECT id FROM users WHERE mobile = ?').get(mobile) as { id: string } | undefined;
+    if (!user) {
+      await syncAllStudentsWithSupabase(false).catch(() => {});
+      user = db.prepare('SELECT id FROM users WHERE mobile = ?').get(mobile) as { id: string } | undefined;
+    }
     if (!user) {
       res.status(404).json({ error: 'Account not found.' });
       return;
@@ -2913,7 +3011,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/tests/:id/submit', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/tests/:id/submit', requireAuth, async (req: AuthenticatedRequest, res) => {
     const row = db.prepare('SELECT * FROM tests WHERE id = ?').get(req.params.id) as
       | {
           id: string;
@@ -3046,7 +3144,7 @@ async function startServer() {
     }
 
     if (req.authUser!.role === 'student') {
-      syncSingleStudentToSupabase(req.authUser!.id).catch(() => {});
+      await syncStudentWithTimeout(req.authUser!.id);
     }
 
     res.json({
@@ -3293,7 +3391,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/progress/lecture', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/progress/lecture', requireAuth, async (req: AuthenticatedRequest, res) => {
     const materialId = String(req.body?.materialId || '');
     const watchedSeconds = Math.max(0, Math.floor(Number(req.body?.watchedSeconds || 0)));
     const durationSeconds = Math.max(0, Math.floor(Number(req.body?.durationSeconds || 0)));
@@ -3336,13 +3434,13 @@ async function startServer() {
     }
 
     if (req.authUser!.role === 'student') {
-      syncSingleStudentToSupabase(req.authUser!.id).catch(() => {});
+      await syncStudentWithTimeout(req.authUser!.id);
     }
 
     res.json({ success: true });
   });
 
-  app.post('/api/progress/dpp', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/progress/dpp', requireAuth, async (req: AuthenticatedRequest, res) => {
     const materialId = String(req.body?.materialId || '');
     const completed = Boolean(req.body?.completed);
 
@@ -3382,7 +3480,7 @@ async function startServer() {
     }
 
     if (req.authUser!.role === 'student') {
-      syncSingleStudentToSupabase(req.authUser!.id).catch(() => {});
+      await syncStudentWithTimeout(req.authUser!.id);
     }
 
     res.json({ success: true, dppCompleted: completed });
@@ -3576,7 +3674,7 @@ async function startServer() {
     res.json({ tickets });
   });
 
-  app.post('/api/support', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/support', requireAuth, async (req: AuthenticatedRequest, res) => {
     const subject = String(req.body?.subject || '').trim();
     const message = String(req.body?.message || '').trim();
     if (subject.length < 3 || message.length < 5) {
@@ -3599,19 +3697,22 @@ async function startServer() {
       )
       .get(id);
 
-    syncSingleStudentToSupabase(req.authUser!.id).catch(() => {});
+    await syncStudentWithTimeout(req.authUser!.id);
     const cloudPasscode = getServerCloudAdminPasscode();
     if (cloudPasscode && ticket) {
-      upsertBatchEntity(cloudPasscode, 'notification', {
-        id: `tkt_sync_${id}`,
-        user_id: '__student_activity__',
-        type: 'support_ticket_sync',
-        title: safeSubject,
-        message: JSON.stringify(ticket),
-        target_screen: 'admin',
-        target_id: req.authUser!.id,
-        created_at: nowIso,
-      }).catch(() => {});
+      await Promise.race([
+        upsertBatchEntity(cloudPasscode, 'notification', {
+          id: `tkt_sync_${id}`,
+          user_id: '__student_activity__',
+          type: 'support_ticket_sync',
+          title: safeSubject,
+          message: JSON.stringify(ticket),
+          target_screen: 'admin',
+          target_id: req.authUser!.id,
+          created_at: nowIso,
+        }).catch(() => {}),
+        new Promise<void>((resolve) => setTimeout(resolve, 2000)),
+      ]);
     }
 
     res.status(201).json({ success: true, id, ticket });
@@ -3705,7 +3806,7 @@ async function startServer() {
           }
         }
 
-        activeCloudAdminPasscode = passcode;
+        setServerCloudAdminPasscode(passcode);
         let adminUser = db.prepare("SELECT * FROM users WHERE role = 'admin' LIMIT 1").get() as
           | AuthenticatedRequest['authUser']
           | undefined;
@@ -3793,7 +3894,7 @@ async function startServer() {
         await verifyBatchAdminPasscode(passcode);
       }
 
-      activeCloudAdminPasscode = passcode;
+      setServerCloudAdminPasscode(passcode);
       const freshToken = signSessionToken({ userId: req.authUser!.id, role: 'admin' });
       setSessionCookie(res, freshToken);
       res.json({
@@ -4068,6 +4169,16 @@ async function startServer() {
 
       const passcode = getServerCloudAdminPasscode();
       if (passcode) {
+        upsertBatchEntity(passcode, 'notification', {
+          id: notifId,
+          user_id: existing.user_id,
+          type: 'support_reply',
+          title: notifTitle,
+          message: notifMsg.slice(0, 500),
+          target_screen: 'help_support',
+          target_id: existing.id,
+          created_at: nowIso,
+        }).catch(() => {});
         upsertBatchEntity(passcode, 'notification', {
           id: `tkt_sync_${existing.id}`,
           user_id: '__student_activity__',
@@ -5860,7 +5971,7 @@ async function startServer() {
       } else {
         await verifyBatchAdminPasscode(headerPasscode);
       }
-      activeCloudAdminPasscode = headerPasscode;
+      setServerCloudAdminPasscode(headerPasscode);
       next();
     } catch {
       res.status(401).json({

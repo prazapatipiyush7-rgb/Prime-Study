@@ -28,8 +28,10 @@ import {
   setCloudAdminPasscodeCache,
 } from './persistentSession';
 import {
+  fetchAllUserProfilesFromSupabase,
   fetchUserProfileFromSupabase,
   signOutSupabaseClient,
+  syncStudentActivityDirectToSupabase,
   syncUserProfileToSupabase,
 } from './supabaseClient';
 import { sendOtpViaSupabase, verifyOtpViaSupabase } from './supabaseOtp';
@@ -597,7 +599,9 @@ async function syncSingleStudentToCloud(db: MemoryDatabase, userId: string): Pro
   }).catch(() => {});
 
   const passcode = activeAdminPasscodeMemory.trim();
-  if (!passcode) return false;
+  if (!passcode) {
+    return syncStudentActivityDirectToSupabase(snapshot).catch(() => false);
+  }
   await upsertBatchEntity(passcode, 'notification', {
     id: `stu_act_${userId}`,
     user_id: '__student_activity__',
@@ -609,6 +613,17 @@ async function syncSingleStudentToCloud(db: MemoryDatabase, userId: string): Pro
     created_at: snapshot.syncedAt,
   });
   return true;
+}
+
+async function syncLocalStudentWithTimeout(
+  db: MemoryDatabase,
+  userId: string,
+  timeoutMs = 2500
+): Promise<void> {
+  await Promise.race([
+    syncSingleStudentToCloud(db, userId).catch(() => false),
+    new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+  ]);
 }
 
 function mergeRemoteSnapshotIntoMemory(db: MemoryDatabase, snapshot: LocalStudentActivitySnapshot): void {
@@ -642,8 +657,15 @@ function mergeRemoteSnapshotIntoMemory(db: MemoryDatabase, snapshot: LocalStuden
       const merged = new Set([...(user.unlockedCourseIds || []), ...st.unlocked_course_ids]);
       user.unlockedCourseIds = Array.from(merged);
     }
-    if (st.active_session_token && snapshot.syncedAt > (user.updatedAt || '')) {
+    const remoteNewer = Boolean(snapshot.syncedAt && snapshot.syncedAt > (user.updatedAt || ''));
+    if (remoteNewer && st.is_active !== undefined) {
+      user.isActive = st.is_active !== 0;
+    }
+    if (st.active_session_token && remoteNewer) {
       user.activeSessionToken = st.active_session_token;
+    }
+    if (remoteNewer && snapshot.syncedAt) {
+      user.updatedAt = snapshot.syncedAt;
     }
   }
   const targetUserId = user.id;
@@ -778,6 +800,31 @@ async function syncAllStudentsWithCloud(
       } catch {
         // skip invalid entry
       }
+    }
+    const remoteUsers = await fetchAllUserProfilesFromSupabase().catch(() => []);
+    for (const ru of remoteUsers) {
+      if (!ru?.mobile || (ru.role && ru.role !== 'student')) continue;
+      mergeRemoteSnapshotIntoMemory(db, {
+        student: {
+          id: ru.id,
+          student_code: ru.student_code || `PRM-10-${String(db.users.length + 1).padStart(4, '0')}`,
+          full_name: ru.full_name || `Student ${ru.mobile.slice(-4)}`,
+          mobile: ru.mobile,
+          email: ru.email || '',
+          avatar_url: ru.avatar_url || '',
+          class_name: ru.class_name || '10th',
+          batch_name: normalizeStudentBatchName(ru.batch_name),
+          is_active: ru.is_active === false ? 0 : 1,
+          batch_unlocked: ru.batch_unlocked ? 1 : 0,
+          unlocked_course_ids: [],
+          active_session_token: ru.active_session_token || '',
+          created_at: ru.created_at || new Date().toISOString(),
+        },
+        watchedLectures: [],
+        testAttempts: [],
+        completedDpps: [],
+        syncedAt: ru.updated_at || ru.created_at || new Date().toISOString(),
+      });
     }
     const passcode = activeAdminPasscodeMemory.trim();
     if (pushLocal && passcode) {
@@ -1174,7 +1221,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       });
     }
     await persistNativeState();
-    syncSingleStudentToCloud(db, user.id).catch(() => {});
+    await syncLocalStudentWithTimeout(db, user.id);
     return { user: sanitizeUser(user), token: `mem_${user.id}`, sessionToken: deviceSessionToken } as T;
   }
 
@@ -1182,6 +1229,10 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     const mobile = normalizeMobile(String(body.mobile || ''));
     const mode = String(body.mode || 'password');
     let user = db.users.find((u) => u.mobile === mobile);
+    if (!user) {
+      await syncAllStudentsWithCloud(db, false).catch(() => {});
+      user = db.users.find((u) => u.mobile === mobile);
+    }
 
     if (mode === 'otp') {
       const sessionId = typeof body.sessionId === 'string' ? body.sessionId : '';
@@ -1237,7 +1288,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     await saveDeviceSessionToken(deviceSessionToken);
     await persistNativeState();
     if (user.role === 'student') {
-      syncSingleStudentToCloud(db, user.id).catch(() => {});
+      await syncLocalStudentWithTimeout(db, user.id);
     }
     return { user: sanitizeUser(user), token: `mem_${user.id}`, sessionToken: deviceSessionToken } as T;
   }
@@ -1248,7 +1299,11 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     const sessionId = typeof body.sessionId === 'string' ? body.sessionId : '';
     const newPassword = String(body.newPassword || '');
     if (newPassword.length < 6) throw new Error('Password must be at least 6 characters.');
-    const user = db.users.find((u) => u.mobile === mobile);
+    let user = db.users.find((u) => u.mobile === mobile);
+    if (!user) {
+      await syncAllStudentsWithCloud(db, false).catch(() => {});
+      user = db.users.find((u) => u.mobile === mobile);
+    }
     if (!user) throw new Error('Account not found.');
     await verifyAndConsumeOtp(mobile, 'reset', otp, sessionId);
     user.password = newPassword;
@@ -1400,7 +1455,21 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         user.unlockedCourseIds = Array.from(unlockedSet);
         user.updatedAt = nowIso;
         await persistNativeState();
-        if (user.role === 'student') syncSingleStudentToCloud(db, user.id).catch(() => {});
+        await syncUserProfileToSupabase({
+          id: user.id,
+          student_code: user.studentCode,
+          full_name: user.fullName,
+          mobile: user.mobile,
+          email: user.email,
+          avatar_url: user.avatarUrl || '',
+          role: user.role,
+          class_name: user.className,
+          batch_name: normalizeStudentBatchName(user.batchName),
+          batch_unlocked: Boolean(user.batchUnlocked),
+          active_session_token: user.activeSessionToken || db.currentDeviceSessionToken || '',
+          updated_at: nowIso,
+        }).catch(() => {});
+        if (user.role === 'student') await syncLocalStudentWithTimeout(db, user.id);
         return {
           success: true,
           message: `${course.title} unlocked! All study resources are now available.`,
@@ -1434,7 +1503,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       updated_at: nowIso,
     }).catch(() => {});
     if (user.role === 'student') {
-      syncSingleStudentToCloud(db, user.id).catch(() => {});
+      await syncLocalStudentWithTimeout(db, user.id);
     }
     return {
       success: true,
@@ -1549,7 +1618,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     user.updatedAt = nowIso;
     await persistNativeState();
     if (user.role === 'student') {
-      syncSingleStudentToCloud(db, user.id).catch(() => {});
+      await syncLocalStudentWithTimeout(db, user.id);
     }
     return { user: sanitizeUser(user) } as T;
   }
@@ -1825,7 +1894,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
 
     await persistNativeState();
     if (user.role === 'student') {
-      syncSingleStudentToCloud(db, user.id).catch(() => {});
+      await syncLocalStudentWithTimeout(db, user.id);
     }
 
     return {
@@ -2004,7 +2073,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     }
     await persistNativeState();
     if (user.role === 'student') {
-      syncSingleStudentToCloud(db, user.id).catch(() => {});
+      await syncLocalStudentWithTimeout(db, user.id);
     }
     return { success: true } as T;
   }
@@ -2032,7 +2101,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     }
     await persistNativeState();
     if (user.role === 'student') {
-      syncSingleStudentToCloud(db, user.id).catch(() => {});
+      await syncLocalStudentWithTimeout(db, user.id);
     }
     return { success: true } as T;
   }
@@ -2097,6 +2166,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         db.notificationReads.push({ user_id: user.id, notification_id: n.id });
       }
     }
+    await persistNativeState();
     return { success: true } as T;
   }
 
@@ -2105,6 +2175,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     const notifId = pathname.split('/')[3];
     if (!db.notificationReads.some((r) => r.user_id === user.id && r.notification_id === notifId)) {
       db.notificationReads.push({ user_id: user.id, notification_id: notifId });
+      await persistNativeState();
     }
     return { success: true } as T;
   }
@@ -2167,7 +2238,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     };
     db.tickets.unshift(ticket);
     await persistNativeState();
-    syncSingleStudentToCloud(db, user.id).catch(() => {});
+    await syncLocalStudentWithTimeout(db, user.id);
     const passcode = activeAdminPasscodeMemory.trim();
     if (passcode) {
       upsertBatchEntity(passcode, 'notification', {
@@ -2388,13 +2459,14 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       student_avatar_url: student?.avatarUrl || '',
     };
 
+    const notifId = genId('notif');
     const notifTitle =
       nextStatus === 'Resolved'
         ? `Ticket Solved: ${existing.subject}`
         : `Support Reply: ${existing.subject}`;
     const notifMsg = incomingReply || 'Your support ticket has been marked as solved by the Admin.';
     db.notifications.unshift({
-      id: genId('notif'),
+      id: notifId,
       user_id: existing.user_id,
       type: 'support_reply',
       title: notifTitle,
@@ -2407,6 +2479,16 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     await persistNativeState();
     const passcode = activeAdminPasscodeMemory.trim();
     if (passcode) {
+      upsertBatchEntity(passcode, 'notification', {
+        id: notifId,
+        user_id: existing.user_id,
+        type: 'support_reply',
+        title: notifTitle,
+        message: notifMsg.slice(0, 500),
+        target_screen: 'help_support',
+        target_id: existing.id,
+        created_at: nowIso,
+      }).catch(() => {});
       upsertBatchEntity(passcode, 'notification', {
         id: `tkt_sync_${existing.id}`,
         user_id: '__student_activity__',
