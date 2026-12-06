@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { Request, Response, NextFunction } from 'express';
 
@@ -8,24 +9,30 @@ const SESSION_SECRET_KEY = (() => {
   if (envSecret && envSecret.length >= 16) {
     return envSecret;
   }
-  try {
-    const dataDir = path.resolve(process.cwd(), 'data');
-    if (!fs.existsSync(dataDir)) {
-      fs.mkdirSync(dataDir, { recursive: true });
-    }
-    const secretFile = path.resolve(dataDir, '.session_secret');
-    if (fs.existsSync(secretFile)) {
-      const saved = fs.readFileSync(secretFile, 'utf8').trim();
-      if (saved.length >= 32) {
-        return saved;
+  const candidateDirs = [
+    path.resolve(process.cwd(), 'data'),
+    path.resolve(os.tmpdir(), 'prime-study-data'),
+  ];
+  for (const dir of candidateDirs) {
+    try {
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
       }
+      const secretFile = path.resolve(dir, '.session_secret');
+      if (fs.existsSync(secretFile)) {
+        const saved = fs.readFileSync(secretFile, 'utf8').trim();
+        if (saved.length >= 32) {
+          return saved;
+        }
+      }
+      const generated = crypto.randomBytes(32).toString('hex');
+      fs.writeFileSync(secretFile, generated, { mode: 0o600 });
+      return generated;
+    } catch {
+      // try next candidate directory
     }
-    const generated = crypto.randomBytes(32).toString('hex');
-    fs.writeFileSync(secretFile, generated, { mode: 0o600 });
-    return generated;
-  } catch {
-    return crypto.randomBytes(32).toString('hex');
   }
+  return crypto.randomBytes(32).toString('hex');
 })();
 
 export const COOKIE_NAME = 'prime_study_session';

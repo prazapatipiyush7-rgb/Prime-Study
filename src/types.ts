@@ -16,6 +16,29 @@ export interface User {
   updatedAt: string;
 }
 
+export type CourseModuleIconKey =
+  | 'video'
+  | 'file_text'
+  | 'file_check'
+  | 'book_marked'
+  | 'clipboard_list'
+  | 'file_question'
+  | 'layers'
+  | 'file_spreadsheet'
+  | 'book_open'
+  | 'folder'
+  | 'sparkles'
+  | 'graduation_cap';
+
+export interface CourseModuleConfig {
+  id: string;
+  title: string;
+  subtitle: string;
+  category: string;
+  kind: 'category' | 'tests';
+  iconKey?: CourseModuleIconKey | string;
+}
+
 export interface Course {
   id: string;
   title: string;
@@ -29,6 +52,7 @@ export interface Course {
   has_access_key?: boolean;
   is_locked?: boolean;
   is_active?: number | boolean;
+  modules?: CourseModuleConfig[];
   created_at?: string;
   updated_at?: string;
 }
@@ -44,7 +68,8 @@ export type MaterialCategory =
   | 'sample_papers'
   | 'syllabus'
   | 'ebooks'
-  | 'downloads';
+  | 'downloads'
+  | (string & {});
 
 export interface FolderItem {
   id: string;
@@ -137,6 +162,7 @@ export interface TestSummary {
   duration_minutes: number;
   total_marks: number;
   scheduled_date: string;
+  created_at?: string;
   question_count: number;
   attachments?: TestAttachment[];
   latest_score: number | null;
@@ -328,6 +354,10 @@ export interface AdminStudent {
   cloud_synced?: boolean;
   open_tickets_count?: number;
   total_tickets_count?: number;
+  is_online?: boolean;
+  presence_status?: string;
+  presence_activity?: string;
+  presence_updated_at?: string | null;
 }
 
 export interface SupportTicket {

@@ -18,6 +18,7 @@ export const PullToRefresh: React.FC<PullToRefreshProps> = ({
   className = '',
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const startXRef = useRef<number | null>(null);
   const startYRef = useRef<number | null>(null);
   const pullingRef = useRef(false);
 
@@ -35,10 +36,12 @@ export const PullToRefresh: React.FC<PullToRefreshProps> = ({
     if (refreshing) return;
     if (e.touches.length !== 1) return;
     if (!isAtTop()) {
+      startXRef.current = null;
       startYRef.current = null;
       pullingRef.current = false;
       return;
     }
+    startXRef.current = e.touches[0].clientX;
     startYRef.current = e.touches[0].clientY;
     pullingRef.current = true;
   };
@@ -50,11 +53,17 @@ export const PullToRefresh: React.FC<PullToRefreshProps> = ({
       setPullDistance(0);
       return;
     }
-    const delta = e.touches[0].clientY - startYRef.current;
-    if (delta > 6) {
-      const damped = Math.min(MAX_PULL, Math.round(delta * 0.52));
+    const deltaY = e.touches[0].clientY - startYRef.current;
+    const deltaX = startXRef.current !== null ? Math.abs(e.touches[0].clientX - startXRef.current) : 0;
+    if (deltaX > 10 && deltaX > Math.abs(deltaY)) {
+      pullingRef.current = false;
+      setPullDistance(0);
+      return;
+    }
+    if (deltaY > 6) {
+      const damped = Math.min(MAX_PULL, Math.round(deltaY * 0.52));
       setPullDistance(damped);
-    } else if (delta < 0) {
+    } else if (deltaY < 0) {
       setPullDistance(0);
     }
   };

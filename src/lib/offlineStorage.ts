@@ -1,6 +1,7 @@
 import { FolderItem, StudyMaterial } from '../types';
 import { getAuthToken } from './api';
 import { generateLocalPdfBlob, isNativeStandalone } from './localBackend';
+import { getGoogleDriveDownloadUrl } from './videoSource';
 
 const OFFLINE_CACHE_NAME = 'prime-study-offline-files-v1';
 const IDB_NAME = 'prime-study-offline-db';
@@ -293,13 +294,15 @@ export async function downloadFileWithProgress(
     return res;
   };
 
+  const downloadTargetUrl = getGoogleDriveDownloadUrl(url) || url;
   let response: Response;
-  const isExternal = /^https?:\/\//i.test(url) && !url.startsWith(window.location.origin);
+  const isExternal =
+    /^https?:\/\//i.test(downloadTargetUrl) && !downloadTargetUrl.startsWith(window.location.origin);
   try {
-    response = await fetchTarget(url, !isExternal);
+    response = await fetchTarget(downloadTargetUrl, !isExternal);
   } catch (err) {
     if (isExternal) {
-      const proxyUrl = `/api/files/proxy-download?url=${encodeURIComponent(url)}`;
+      const proxyUrl = `/api/files/proxy-download?url=${encodeURIComponent(downloadTargetUrl)}`;
       response = await fetchTarget(proxyUrl, true);
     } else {
       throw err instanceof Error ? err : new Error('Network error while downloading file.');
@@ -360,8 +363,8 @@ export async function downloadFileWithProgress(
 
   if (options?.triggerDeviceSave && options.fileName) {
     const bridge = getAndroidStorageBridge();
-    if (bridge?.downloadFileToDevice && blob.size > 14 * 1024 * 1024 && /^https?:\/\//i.test(url)) {
-      bridge.downloadFileToDevice(url, options.fileName, mimeType);
+    if (bridge?.downloadFileToDevice && blob.size > 14 * 1024 * 1024 && /^https?:\/\//i.test(downloadTargetUrl)) {
+      bridge.downloadFileToDevice(downloadTargetUrl, options.fileName, mimeType);
     } else {
       await triggerDeviceBlobSave(blob, options.fileName);
     }
@@ -369,6 +372,126 @@ export async function downloadFileWithProgress(
 
   return {
     blob,
+    sizeBytes: blob.size,
+    sizeLabel: formatBytesLabel(blob.size),
+    mimeType,
+  };
+}
+
+function escapePdfString(text: string): string {
+  return text
+    .replace(/[^\x20-\x7E]/g, ' ')
+    .replace(/\\/g, '\\\\')
+    .replace(/\(/g, '\\(')
+    .replace(/\)/g, '\\)');
+}
+
+function wrapPdfTextLine(line: string, maxChars = 84): string[] {
+  const cleaned = String(line || '').replace(/\r/g, '').trim();
+  if (!cleaned) return [''];
+  const words = cleaned.split(/\s+/);
+  const out: string[] = [];
+  let cur = '';
+  for (const w of words) {
+    if (!cur) {
+      cur = w;
+    } else if (cur.length + 1 + w.length <= maxChars) {
+      cur = `${cur} ${w}`;
+    } else {
+      out.push(cur);
+      cur = w;
+    }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+export function createStudySummaryPdfBlob(title: string, rawLines: string[]): Blob {
+  const safeLines: string[] = [title || 'Prime Study Document', ''];
+  for (const l of rawLines) {
+    safeLines.push(...wrapPdfTextLine(l));
+  }
+  const maxLinesPerPage = 44;
+  const pages: string[][] = [];
+  for (let i = 0; i < safeLines.length; i += maxLinesPerPage) {
+    pages.push(safeLines.slice(i, i + maxLinesPerPage));
+  }
+  if (pages.length === 0) pages.push(['Prime Study']);
+
+  // Build valid multi-page PDF
+  const objects: string[] = [];
+  const pageCount = pages.length;
+  // Obj 1: Catalog, Obj 2: Pages, Obj 3: Font
+  const fontObjNum = 3;
+  const firstPageObjNum = 4;
+  const pageObjNums: number[] = [];
+  const contentObjNums: number[] = [];
+
+  for (let i = 0; i < pageCount; i++) {
+    pageObjNums.push(firstPageObjNum + i * 2);
+    contentObjNums.push(firstPageObjNum + i * 2 + 1);
+  }
+
+  objects[1] = '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj';
+  objects[2] = `2 0 obj\n<< /Type /Pages /Kids [${pageObjNums.map((n) => `${n} 0 R`).join(' ')}] /Count ${pageCount} >>\nendobj`;
+  objects[3] = '3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj';
+
+  for (let i = 0; i < pageCount; i++) {
+    const pObj = pageObjNums[i];
+    const cObj = contentObjNums[i];
+    const lines = pages[i];
+    const ops: string[] = ['BT', '/F1 11 Tf', '50 760 Td', '15 TL'];
+    lines.forEach((ln, idx) => {
+      const prefix = idx === 0 ? '' : 'T* ';
+      ops.push(`${prefix}(${escapePdfString(ln)}) Tj`);
+    });
+    ops.push('ET');
+    const stream = ops.join('\n');
+    objects[pObj] = `${pObj} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${fontObjNum} 0 R >> >> /Contents ${cObj} 0 R >>\nendobj`;
+    objects[cObj] = `${cObj} 0 obj\n<< /Length ${stream.length} >>\nstream\n${stream}\nendstream\nendobj`;
+  }
+
+  let pdf = '%PDF-1.4\n';
+  const offsets: number[] = [0];
+  for (let i = 1; i < objects.length; i++) {
+    offsets[i] = pdf.length;
+    pdf += `${objects[i]}\n`;
+  }
+  const xrefOffset = pdf.length;
+  pdf += `xref\n0 ${objects.length}\n0000000000 65535 f \n`;
+  for (let i = 1; i < objects.length; i++) {
+    pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  pdf += `trailer\n<< /Size ${objects.length} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF`;
+
+  return new Blob([pdf], { type: 'application/pdf' });
+}
+
+export async function cacheGeneratedBlobOffline(
+  virtualUrl: string,
+  blob: Blob,
+  options?: { triggerDeviceSave?: boolean; fileName?: string }
+): Promise<{ sizeBytes: number; sizeLabel: string; mimeType: string }> {
+  const mimeType = blob.type || 'application/pdf';
+  await putIdbFile(virtualUrl, blob, mimeType);
+  if (typeof window !== 'undefined' && 'caches' in window) {
+    try {
+      const cache = await window.caches.open(OFFLINE_CACHE_NAME);
+      await cache.put(
+        virtualUrl,
+        new Response(blob, {
+          status: 200,
+          headers: { 'Content-Type': mimeType, 'Content-Length': String(blob.size) },
+        })
+      );
+    } catch {
+      // ignore Cache API errors
+    }
+  }
+  if (options?.triggerDeviceSave && options.fileName) {
+    await triggerDeviceBlobSave(blob, options.fileName);
+  }
+  return {
     sizeBytes: blob.size,
     sizeLabel: formatBytesLabel(blob.size),
     mimeType,

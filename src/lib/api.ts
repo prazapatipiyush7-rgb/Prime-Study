@@ -85,9 +85,7 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
         }
       }
       if (
-        (data.code === 'ACCOUNT_SUSPENDED' ||
-          ((res.status === 401 || res.status === 403) &&
-            (lowerErr.includes('suspended') || lowerErr.includes('disabled')))) &&
+        (data.code === 'ACCOUNT_SUSPENDED' || (res.status === 403 && lowerErr.includes('suspended'))) &&
         !path.startsWith('/api/auth/login') &&
         !path.startsWith('/api/auth/signup')
       ) {

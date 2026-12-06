@@ -72,7 +72,7 @@ import {
   TestSummary,
   User,
 } from './types';
-import { AlertCircle, ArrowLeft, BellRing, Download, Eye, HardDrive, LogOut, Plus, RefreshCw, ShieldCheck, X } from 'lucide-react';
+import { AlertCircle, ArrowLeft, BellRing, Download, Eye, HardDrive, Lock, LogOut, Plus, RefreshCw, ShieldCheck, X } from 'lucide-react';
 
 const CACHED_USER_KEY = 'prime_study_cached_user';
 const TESTING_MODE_KEY = 'prime_study_admin_testing_mode';
@@ -135,7 +135,13 @@ export default function App() {
   const { isOnline, isChecking, retryConnection } = useOnlineStatus();
   const [authChecking, setAuthChecking] = useState(true);
   const [user, setUser] = useState<User | null>(null);
+  const userRoleRef = useRef<'student' | 'admin' | null>(null);
+  userRoleRef.current = user?.role ?? null;
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
+  const [suspendedNotice, setSuspendedNotice] = useState<string | null>(null);
+  const [suspendedMobile, setSuspendedMobile] = useState<string | null>(null);
+  const [checkingSuspension, setCheckingSuspension] = useState(false);
+  const [suspensionCheckFeedback, setSuspensionCheckFeedback] = useState<string | null>(null);
 
   const [theme, setTheme] = useState<'light' | 'dark' | 'system'>(() => {
     return (localStorage.getItem('prime_study_theme') as 'light' | 'dark' | 'system') || 'system';
@@ -230,6 +236,7 @@ export default function App() {
     hasActivePdf: false,
     updateModalOpen: false,
     isForceUpdateLocked: false,
+    isAccountSuspended: false,
   });
 
   screenRef.current = screen;
@@ -245,6 +252,7 @@ export default function App() {
     hasActivePdf: Boolean(activePdf),
     updateModalOpen,
     isForceUpdateLocked: Boolean(updateModalOpen && availableUpdate?.force_update),
+    isAccountSuspended: Boolean(suspendedNotice),
   };
 
   const isRealAdmin = Boolean(user && user.role === 'admin');
@@ -380,9 +388,18 @@ export default function App() {
         }
         setUser(res.user);
         persistCachedUser(res.user);
+        if (res.user.role === 'admin') {
+          setSuspendedNotice(null);
+          setSuspendedMobile(null);
+          setSuspensionCheckFeedback(null);
+        } else if (res.user.isActive === false) {
+          setSuspendedMobile(res.user.mobile || null);
+          setSuspendedNotice('Your account has been suspended by an administrator.');
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : '';
-        if (msg.toLowerCase().includes('signed in on another device') || /suspended|disabled|unavailable/i.test(msg)) {
+        const cached = loadCachedUser();
+        if (msg.toLowerCase().includes('signed in on another device')) {
           await signOutSupabaseClient().catch(() => {});
           await clearDeviceSessionToken().catch(() => {});
           await clearAuthSessionToken().catch(() => {});
@@ -390,13 +407,23 @@ export default function App() {
           setAuthToken(null);
           setSessionNotice(msg);
           setUser(null);
-        } else if (/unauthorized|invalid.*token|session expired|not authenticated|authentication required/i.test(msg)) {
+        } else if (/suspended/i.test(msg) && cached?.role !== 'admin') {
+          if (cached?.mobile) {
+            setSuspendedMobile(cached.mobile);
+          }
+          setUser(cached);
+          setSuspendedNotice(msg);
+        } else if (
+          /unauthorized|invalid.*token|session expired|not authenticated|authentication required|account unavailable|disabled/i.test(
+            msg
+          )
+        ) {
           await clearAuthSessionToken().catch(() => {});
           persistCachedUser(null);
           setAuthToken(null);
+          setSuspendedNotice(null);
           setUser(null);
         } else if (!navigator.onLine || err instanceof TypeError || /failed to fetch|network/i.test(msg)) {
-          const cached = loadCachedUser();
           setUser(cached);
         } else {
           setUser(null);
@@ -413,10 +440,20 @@ export default function App() {
       void forceRemoteSessionLogout(custom.detail?.message);
     };
     const handleAccountSuspendedEvent = (evt: Event) => {
+      if (userRoleRef.current === 'admin' || loadCachedUser()?.role === 'admin') {
+        setSuspendedNotice(null);
+        return;
+      }
       const custom = evt as CustomEvent<{ message?: string }>;
-      void forceRemoteSessionLogout(
+      setSuspendedNotice(
         custom.detail?.message || 'Your account has been suspended by an administrator.'
       );
+      setSuspensionCheckFeedback(null);
+      setActiveLecture(null);
+      setActivePdf(null);
+      setDrawerOpen(false);
+      setNotifOpen(false);
+      setAccessModalOpen(false);
     };
     const handleBatchLockedEvent = (evt: Event) => {
       const custom = evt as CustomEvent<{ courseId?: string }>;
@@ -457,7 +494,8 @@ export default function App() {
         setScreen({ name: 'course_dashboard', courseId: tId || undefined });
       } else if (tScreen === 'course_category') {
         const cat = (tId || 'lectures') as MaterialCategory;
-        setScreen({ name: 'study_category', category: cat, title: cat === 'dpps' ? 'DPPs' : 'Lectures' });
+        const catTitle = cat === 'dpps' ? 'DPPs' : cat === 'notes' ? 'Notes' : 'Lectures';
+        setScreen({ name: 'study_category', category: cat, title: catTitle });
       } else if (tScreen === 'help_support') {
         setScreen({ name: 'help_support', initialTicketId: tId || undefined });
       } else if (tScreen === 'downloads') {
@@ -502,32 +540,49 @@ export default function App() {
 
   // Permissions prompt on app startup: re-asks on EVERY launch if Storage or Notification permission was denied
   useEffect(() => {
-    if (authChecking || permsPromptedThisLaunchRef.current) return;
-    let cancelled = false;
+    const onNativePermChange = (evt: Event) => {
+      const custom = evt as CustomEvent<{ storage?: string; notifications?: string }>;
+      if (custom.detail?.storage === 'granted' && custom.detail?.notifications === 'granted') {
+        setShowFirstTimePermsModal(false);
+      }
+    };
+    window.addEventListener('prime-study-android-permissions', onNativePermChange);
 
-    const timer = window.setTimeout(async () => {
-      const native = getNativeAndroidPermissions();
-      if (native) {
-        if (native.storage === 'granted' && native.notifications === 'granted') {
+    if (authChecking || permsPromptedThisLaunchRef.current) {
+      return () => {
+        window.removeEventListener('prime-study-android-permissions', onNativePermChange);
+      };
+    }
+    let cancelled = false;
+    const isNative = Boolean(getNativeAndroidPermissions());
+
+    const timer = window.setTimeout(
+      async () => {
+        const native = getNativeAndroidPermissions();
+        if (native) {
+          if (native.storage === 'granted' && native.notifications === 'granted') {
+            return;
+          }
+          if (!cancelled) setShowFirstTimePermsModal(true);
           return;
         }
-        if (!cancelled) setShowFirstTimePermsModal(true);
-        return;
-      }
 
-      const notifGranted = typeof Notification !== 'undefined' && Notification.permission === 'granted';
-      const storageStatus = await getDeviceStoragePermissionStatus().catch(() => 'denied' as const);
-      if (notifGranted && storageStatus === 'granted') {
-        return;
-      }
-      if (!cancelled) {
-        setShowFirstTimePermsModal(true);
-      }
-    }, 350);
+        const notifGranted = typeof Notification !== 'undefined' && Notification.permission === 'granted';
+        const storageStatus = await getDeviceStoragePermissionStatus().catch(() => 'denied' as const);
+        if (notifGranted && storageStatus === 'granted') {
+          return;
+        }
+        if (!cancelled) {
+          setShowFirstTimePermsModal(true);
+        }
+      },
+      isNative ? 1500 : 350
+    );
 
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+      window.removeEventListener('prime-study-android-permissions', onNativePermChange);
     };
   }, [authChecking, user?.id]);
 
@@ -626,9 +681,18 @@ export default function App() {
         }
         if (res.user) {
           if (res.user.isActive === false) {
-            await forceRemoteSessionLogout('Your account has been suspended by an administrator.');
+            setSuspendedMobile(res.user.mobile || null);
+            setSuspendedNotice('Your account has been suspended by an administrator.');
+            setUser((prev) => {
+              if (!prev) return prev;
+              const nextUser = { ...prev, ...res.user!, isActive: false };
+              persistCachedUser(nextUser);
+              return nextUser;
+            });
             return;
           }
+          setSuspendedNotice(null);
+          setSuspensionCheckFeedback(null);
           if (
             localToken &&
             res.user.activeSessionToken &&
@@ -653,7 +717,11 @@ export default function App() {
       } catch (err) {
         if (cancelled) return;
         const msg = err instanceof Error ? err.message : '';
-        if (/signed in on another device|suspended|disabled|unavailable/i.test(msg)) {
+        if (/suspended|disabled/i.test(msg)) {
+          setSuspendedNotice(msg);
+          return;
+        }
+        if (/signed in on another device/i.test(msg)) {
           await forceRemoteSessionLogout(msg);
         }
       }
@@ -662,11 +730,25 @@ export default function App() {
     const unsubscribeRealtime = subscribeToSessionTokenChanges(
       user.id,
       user.mobile,
-      async (remoteToken) => {
-        if (cancelled || !remoteToken) return;
-        const localToken = await loadDeviceSessionToken();
-        if (localToken && remoteToken !== localToken) {
-          await forceRemoteSessionLogout();
+      async (update) => {
+        if (cancelled) return;
+        if (update.isActive === false) {
+          setSuspendedNotice('Your account has been suspended by an administrator.');
+          setSuspensionCheckFeedback(null);
+          setActiveLecture(null);
+          setActivePdf(null);
+          return;
+        }
+        if (update.isActive === true) {
+          setSuspendedNotice(null);
+          setSuspensionCheckFeedback(null);
+          void verifyActiveSession();
+        }
+        if (update.activeSessionToken) {
+          const localToken = await loadDeviceSessionToken();
+          if (localToken && update.activeSessionToken !== localToken) {
+            await forceRemoteSessionLogout();
+          }
         }
       }
     );
@@ -689,10 +771,124 @@ export default function App() {
     };
   }, [user?.id, user?.role, user?.mobile, forceRemoteSessionLogout]);
 
+  // Foreground student presence tracker: Active only while app is visible in foreground, Inactive when backgrounded/closed
+  const currentPresenceActivity = React.useMemo(() => {
+    if (activeLecture) {
+      return `Watching: ${activeLecture.title}`;
+    }
+    if (activePdf) {
+      return `Viewing: ${activePdf.title}`;
+    }
+    switch (screen.name) {
+      case 'home':
+        return 'Browsing Home';
+      case 'my_library':
+        return 'Viewing My Courses';
+      case 'course_dashboard':
+        return 'Viewing Course Modules';
+      case 'study_category':
+        return screen.title ? `Exploring ${screen.title}` : 'Exploring Study Materials';
+      case 'tests':
+        return 'Taking / Viewing Tests';
+      case 'live_classes':
+        return 'Viewing Live Classes';
+      case 'downloads':
+        return 'Viewing Downloads';
+      case 'profile':
+      case 'edit_profile':
+        return 'Viewing Profile';
+      case 'help_support':
+        return 'Using Help & Support';
+      default:
+        return 'Using App';
+    }
+  }, [activeLecture, activePdf, screen]);
+
+  const presenceActivityRef = useRef(currentPresenceActivity);
+  presenceActivityRef.current = currentPresenceActivity;
+
+  useEffect(() => {
+    if (!user || user.role !== 'student' || suspendedNotice) return;
+    let disposed = false;
+
+    const sendPresence = (status: 'active' | 'inactive', keepalive = false) => {
+      if (disposed && status === 'active') return;
+      if (status === 'active' && (!isOnline || document.visibilityState !== 'visible')) return;
+      void apiRequest('/api/student/presence', {
+        method: 'POST',
+        keepalive,
+        body: JSON.stringify({
+          status,
+          activity: status === 'active' ? presenceActivityRef.current : '',
+        }),
+      }).catch(() => {});
+    };
+
+    if (document.visibilityState === 'visible' && isOnline) {
+      sendPresence('active');
+    }
+
+    const heartbeatTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && isOnline) {
+        sendPresence('active');
+      }
+    }, 10_000);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        sendPresence('active');
+      } else {
+        sendPresence('inactive', true);
+      }
+    };
+
+    const handleAppPause = () => {
+      sendPresence('inactive', true);
+    };
+
+    const handleAppResume = () => {
+      if (document.visibilityState === 'visible') {
+        sendPresence('active');
+      }
+    };
+
+    const handlePageHide = () => {
+      sendPresence('inactive', true);
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    document.addEventListener('pause', handleAppPause);
+    document.addEventListener('resume', handleAppResume);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handlePageHide);
+
+    return () => {
+      disposed = true;
+      window.clearInterval(heartbeatTimer);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      document.removeEventListener('pause', handleAppPause);
+      document.removeEventListener('resume', handleAppResume);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handlePageHide);
+    };
+  }, [user?.id, user?.role, isOnline, suspendedNotice]);
+
+  useEffect(() => {
+    if (!user || user.role !== 'student' || suspendedNotice) return;
+    if (!isOnline || document.visibilityState !== 'visible') return;
+    void apiRequest('/api/student/presence', {
+      method: 'POST',
+      body: JSON.stringify({
+        status: 'active',
+        activity: currentPresenceActivity,
+      }),
+    }).catch(() => {});
+  }, [user?.id, user?.role, isOnline, suspendedNotice, currentPresenceActivity]);
+
   // Smart back button navigation & exit confirmation (Browser Popstate + Android Hardware Back)
   const handleBackNavigation = useCallback(() => {
     const overlays = overlayStateRef.current;
-    if (overlays.isForceUpdateLocked) {
+    if (overlays.isAccountSuspended || overlays.isForceUpdateLocked) {
       return;
     }
     if (overlays.updateModalOpen) {
@@ -871,6 +1067,9 @@ export default function App() {
       setAuthToken(null);
       setUser(null);
       setSessionNotice(null);
+      setSuspendedNotice(null);
+      setSuspendedMobile(null);
+      setSuspensionCheckFeedback(null);
       setActiveLecture(null);
       setActivePdf(null);
       setNotifOpen(false);
@@ -969,12 +1168,88 @@ export default function App() {
     }
   };
 
-  const openAdmin = (initialTab: AdminTab = 'content') => {
+  const [adminInitialMaterialId, setAdminInitialMaterialId] = useState<string | undefined>(undefined);
+  const [adminInitialTestId, setAdminInitialTestId] = useState<string | undefined>(undefined);
+  const [adminInitialLiveClassId, setAdminInitialLiveClassId] = useState<string | undefined>(undefined);
+  const [adminInitialCategory, setAdminInitialCategory] = useState<MaterialCategory | undefined>(undefined);
+  const [adminInitialCourseId, setAdminInitialCourseId] = useState<string | undefined>(undefined);
+
+  const openAdmin = (
+    initialTab: AdminTab = 'content',
+    options?: { category?: MaterialCategory; courseId?: string }
+  ) => {
     if (!isRealAdmin) return;
+    setAdminInitialMaterialId(undefined);
+    setAdminInitialTestId(undefined);
+    setAdminInitialLiveClassId(undefined);
+    setAdminInitialCategory(options?.category);
+    setAdminInitialCourseId(options?.courseId);
     if (studentTestingMode) {
       handleToggleStudentTestingMode(false);
     }
     setScreen({ name: 'admin', initialTab });
+  };
+
+  const openAdminContentWithMaterial = (mat: StudyMaterial) => {
+    if (!isRealAdmin) return;
+    setAdminInitialMaterialId(mat.id);
+    setAdminInitialTestId(undefined);
+    setAdminInitialLiveClassId(undefined);
+    setAdminInitialCategory(undefined);
+    setAdminInitialCourseId(undefined);
+    if (studentTestingMode) {
+      handleToggleStudentTestingMode(false);
+    }
+    setScreen({ name: 'admin', initialTab: 'content' });
+  };
+
+  const handleDeleteMaterialFromSection = async (id: string) => {
+    try {
+      await apiRequest(`/api/admin/materials/${id}`, { method: 'DELETE' });
+      await loadDashboardData(true);
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  const openAdminTestWithTest = (test: TestSummary) => {
+    if (!isRealAdmin) return;
+    setAdminInitialTestId(test.id);
+    setAdminInitialMaterialId(undefined);
+    setAdminInitialLiveClassId(undefined);
+    if (studentTestingMode) {
+      handleToggleStudentTestingMode(false);
+    }
+    setScreen({ name: 'admin', initialTab: 'tests' });
+  };
+
+  const handleDeleteTestFromView = async (testId: string) => {
+    try {
+      await apiRequest(`/api/admin/tests/${testId}`, { method: 'DELETE' });
+      await loadDashboardData(true);
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  const openAdminLiveClassWithClass = (lc: LiveClassItem) => {
+    if (!isRealAdmin) return;
+    setAdminInitialLiveClassId(lc.id);
+    setAdminInitialMaterialId(undefined);
+    setAdminInitialTestId(undefined);
+    if (studentTestingMode) {
+      handleToggleStudentTestingMode(false);
+    }
+    setScreen({ name: 'admin', initialTab: 'live' });
+  };
+
+  const handleDeleteLiveClassFromView = async (lcId: string) => {
+    try {
+      await apiRequest(`/api/admin/live-classes/${lcId}`, { method: 'DELETE' });
+      await loadDashboardData(true);
+    } catch (err) {
+      console.error(err);
+    }
   };
 
   const handleGrantFirstTimePerms = async () => {
@@ -1146,6 +1421,130 @@ export default function App() {
     </div>
   ) : null;
 
+  const handleCheckSuspensionStatus = async () => {
+    setCheckingSuspension(true);
+    setSuspensionCheckFeedback(null);
+    try {
+      const targetMobile = user?.mobile || suspendedMobile || '';
+      if (user) {
+        const res = await apiRequest<{ ok?: boolean; valid?: boolean; user?: User }>('/api/auth/session-check');
+        if (res.user && res.user.isActive !== false) {
+          setSuspendedNotice(null);
+          setSuspendedMobile(null);
+          setSuspensionCheckFeedback(null);
+          setUser(res.user);
+          persistCachedUser(res.user);
+          void loadDashboardData(true);
+          return;
+        }
+        setSuspensionCheckFeedback('Your account is still suspended. Please contact your administrator.');
+      } else if (targetMobile) {
+        const res = await apiRequest<{ isActive: boolean }>('/api/auth/check-suspension', {
+          method: 'POST',
+          body: JSON.stringify({ mobile: targetMobile }),
+        });
+        if (res.isActive) {
+          setSuspendedNotice(null);
+          setSuspendedMobile(null);
+          setSuspensionCheckFeedback(null);
+          try {
+            const meRes = await apiRequest<{ user: User; token?: string }>('/api/auth/me');
+            if (meRes.token) {
+              setAuthToken(meRes.token);
+              await saveAuthSessionToken(meRes.token).catch(() => {});
+            }
+            if (meRes.user.activeSessionToken) {
+              await saveDeviceSessionToken(meRes.user.activeSessionToken).catch(() => {});
+            }
+            setUser(meRes.user);
+            persistCachedUser(meRes.user);
+            void loadDashboardData(true);
+          } catch {
+            // Re-activated user can now sign in cleanly on AuthScreen
+          }
+          return;
+        }
+        setSuspensionCheckFeedback('Your account is still suspended. Please contact your administrator.');
+      } else {
+        setSuspensionCheckFeedback('Please contact your administrator to reactivate your account.');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (/suspended|disabled/i.test(msg)) {
+        setSuspensionCheckFeedback('Your account is still suspended. Please contact your administrator.');
+      } else {
+        setSuspensionCheckFeedback(msg || 'Unable to verify account status right now.');
+      }
+    } finally {
+      setCheckingSuspension(false);
+    }
+  };
+
+  const accountSuspendedModal =
+    suspendedNotice && user?.role !== 'admin' ? (
+      <div
+        className="fixed inset-0 z-[200] bg-[#0A192F]/95 backdrop-blur-sm flex items-center justify-center p-4 animate-fadeIn select-none"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="account-suspended-title"
+    >
+      <div className="w-full max-w-sm bg-white dark:bg-slate-900 rounded-2xl border border-red-200 dark:border-red-900/70 shadow-2xl overflow-hidden animate-scaleIn">
+        <div className="bg-red-700 text-white px-5 py-4 flex items-center gap-3">
+          <div className="w-10 h-10 rounded-xl bg-white/15 border border-white/25 flex items-center justify-center shrink-0">
+            <Lock className="w-5 h-5 text-white" />
+          </div>
+          <div className="min-w-0">
+            <h2 id="account-suspended-title" className="font-display text-base font-bold">
+              Account Suspended
+            </h2>
+            <p className="text-[11px] text-red-100 truncate">
+              {user?.fullName ? `${user.fullName} · ${user.mobile}` : suspendedMobile || 'Access Restricted'}
+            </p>
+          </div>
+        </div>
+        <div className="p-5 space-y-4">
+          <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 leading-relaxed break-words">
+            {suspendedNotice}
+          </p>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+            You cannot access lectures, notes, DPPs, tests, or live classes while your account is suspended. Once your administrator reactivates your account, tap &ldquo;Check Account Status&rdquo; below to continue.
+          </p>
+          {suspensionCheckFeedback && (
+            <div className="rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 px-3 py-2 text-[11px] font-medium text-amber-800 dark:text-amber-200">
+              {suspensionCheckFeedback}
+            </div>
+          )}
+          <div className="flex flex-col gap-2.5 pt-1">
+            <button
+              type="button"
+              disabled={checkingSuspension}
+              onClick={() => void handleCheckSuspensionStatus()}
+              className="w-full min-h-[44px] rounded-xl bg-[#0A192F] dark:bg-amber-400 text-amber-400 dark:text-[#0A192F] text-xs font-bold flex items-center justify-center gap-2 hover:bg-[#112240] dark:hover:bg-amber-300 transition disabled:opacity-60"
+            >
+              <RefreshCw className={`w-4 h-4 shrink-0 ${checkingSuspension ? 'animate-spin' : ''}`} />
+              <span>{checkingSuspension ? 'Checking Status...' : 'Check Account Status'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (user) {
+                  void executeLogout();
+                } else {
+                  setSuspendedNotice(null);
+                  setSuspendedMobile(null);
+                  setSuspensionCheckFeedback(null);
+                }
+              }}
+              className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition"
+            >
+              {user ? 'Sign Out' : 'Back to Sign In'}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  ) : null;
+
   if (authChecking) {
     return (
       <>
@@ -1166,15 +1565,24 @@ export default function App() {
       <>
         {offlineOverlay}
         {firstTimePermsModal}
+        {accountSuspendedModal}
         <AuthScreen
           sessionNotice={sessionNotice}
           onDismissNotice={() => setSessionNotice(null)}
+          onAccountSuspended={(msg, mob) => {
+            setSuspendedMobile(mob || null);
+            setSuspensionCheckFeedback(null);
+            setSuspendedNotice(msg);
+          }}
           onSuccess={(authenticatedUser, sessionToken) => {
             const tokenToPersist = sessionToken || authenticatedUser.activeSessionToken;
             if (tokenToPersist) {
               void saveDeviceSessionToken(tokenToPersist).catch(() => {});
             }
             setSessionNotice(null);
+            setSuspendedNotice(null);
+            setSuspendedMobile(null);
+            setSuspensionCheckFeedback(null);
             setUser(authenticatedUser);
             persistCachedUser(authenticatedUser);
             setScreen(
@@ -1284,6 +1692,7 @@ export default function App() {
         <HomeScreen
           user={effectiveUser}
           course={primaryCourse}
+          courses={effectiveCourses}
           progress={progress}
           continueLearning={continueLearning}
           announcements={notifications}
@@ -1331,7 +1740,9 @@ export default function App() {
             navigateScreen({ name: 'study_category', category, title, courseId: activeDashboardCourse?.id })
           }
           onSelectTests={() => navigateScreen({ name: 'tests', courseId: activeDashboardCourse?.id })}
-          onAddContent={isAdmin ? () => openAdmin('content') : undefined}
+          onAddContent={
+            isAdmin ? (courseId) => openAdmin('content', { courseId: courseId || activeDashboardCourse?.id }) : undefined
+          }
         />
       )}
 
@@ -1349,7 +1760,13 @@ export default function App() {
           onPlayLecture={handlePlayLecture}
           onOpenPdf={handleOpenPdf}
           onRefresh={() => loadDashboardData(true)}
-          onAddContent={isAdmin ? () => openAdmin('content') : undefined}
+          onAddContent={
+            isAdmin
+              ? () => openAdmin('content', { category: screen.category, courseId: screen.courseId })
+              : undefined
+          }
+          onEditMaterial={isAdmin ? openAdminContentWithMaterial : undefined}
+          onDeleteMaterial={isAdmin ? handleDeleteMaterialFromSection : undefined}
         />
       )}
 
@@ -1382,13 +1799,15 @@ export default function App() {
           <PullToRefresh onRefresh={() => loadDashboardData(true)} mode="window">
           <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5">
             <TestsView
-              initialTestId={screen.initialTestId}
+              initialTestId={adminInitialTestId || screen.initialTestId}
               courses={effectiveCourses}
               isAdmin={isAdmin}
               isBatchUnlocked={hasBatchAccess}
               onRequestUnlock={(c) => openUnlockModal(c)}
               onTestCompleted={() => void loadDashboardData(true)}
               onAddTest={isAdmin ? () => openAdmin('tests') : undefined}
+              onEditTest={isAdmin ? openAdminTestWithTest : undefined}
+              onDeleteTest={isAdmin ? handleDeleteTestFromView : undefined}
             />
           </main>
           </PullToRefresh>
@@ -1500,6 +1919,11 @@ export default function App() {
         <AdminPanel
           courses={courses}
           initialTab={screen.initialTab ?? 'content'}
+          initialMaterialId={adminInitialMaterialId}
+          initialTestId={adminInitialTestId}
+          initialLiveClassId={adminInitialLiveClassId}
+          initialCategory={adminInitialCategory}
+          initialCourseId={adminInitialCourseId}
           onBack={() => setScreen({ name: 'home' })}
           onDataChanged={() => void loadDashboardData(true)}
         />
@@ -1670,6 +2094,8 @@ export default function App() {
           }
         }}
       />
+      {/* Non-dismissible Account Suspended Blocking Modal */}
+      {accountSuspendedModal}
     </div>
   );
 }

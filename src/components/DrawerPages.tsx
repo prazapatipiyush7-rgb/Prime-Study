@@ -378,6 +378,7 @@ export const DownloadsPage: React.FC<{
   const categories = [
     { id: 'all', label: 'All Downloads' },
     { id: 'lectures', label: 'Lectures' },
+    { id: 'notes', label: 'Notes' },
     { id: 'recorded_classes', label: 'Recorded Classes' },
     { id: 'dpps', label: 'DPPs' },
     { id: 'pyqs', label: 'PYQs' },
@@ -979,6 +980,94 @@ export const StudyMaterialsHubPage: React.FC<{
 }> = ({ materials, isAdmin = false, isBatchUnlocked = false, onRequestUnlock, onBack, onOpenPdf, onAddContent }) => {
   const hasAccess = isAdmin || isBatchUnlocked;
   const docs = materials.filter((m) => m.category !== 'lectures');
+  const [dlProgMap, setDlProgMap] = useState<Record<string, DownloadProgress>>({});
+  const [dlSavedMap, setDlSavedMap] = useState<Record<string, boolean>>({});
+  const [dlStatusMap, setDlStatusMap] = useState<Record<string, string>>({});
+  const [dlErrorMap, setDlErrorMap] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    let active = true;
+    Promise.all(
+      docs.slice(0, 60).map(async (m) => {
+        const url = m.file_url || `/api/files/pdf/${m.id}`;
+        const ok = await hasOfflineCachedFile(url);
+        return [m.id, ok] as const;
+      })
+    ).then((entries) => {
+      if (!active) return;
+      const next: Record<string, boolean> = {};
+      for (const [id, ok] of entries) {
+        if (ok) next[id] = true;
+      }
+      setDlSavedMap(next);
+    });
+    return () => {
+      active = false;
+    };
+  }, [materials]);
+
+  const handleDownloadDoc = async (m: StudyMaterial) => {
+    const url = m.file_url || `/api/files/pdf/${m.id}`;
+    setDlErrorMap((p) => {
+      const next = { ...p };
+      delete next[m.id];
+      return next;
+    });
+    setDlProgMap((p) => ({
+      ...p,
+      [m.id]: { receivedBytes: 0, totalBytes: 0, percent: 0 },
+    }));
+    const safeName = `${(m.title || 'study_material').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48)}.pdf`;
+    try {
+      const res = await downloadFileWithProgress(url, {
+        fallbackMimeType: 'application/pdf',
+        triggerDeviceSave: true,
+        fileName: safeName,
+        onProgress: (prog) => setDlProgMap((p) => ({ ...p, [m.id]: prog })),
+      });
+      await saveOfflineDownloadRecord({
+        ...m,
+        file_url: url,
+        file_size_label: res.sizeLabel || m.file_size_label,
+        is_downloaded: 1,
+        downloaded_at: new Date().toISOString(),
+        mime_type: res.mimeType,
+      });
+      await apiRequest('/api/downloads', {
+        method: 'POST',
+        body: JSON.stringify({
+          materialId: m.id,
+          courseId: m.course_id || 'general',
+          category: m.category,
+          subject: m.subject,
+          title: m.title,
+          description: m.description,
+          fileUrl: url,
+          fileSizeLabel: res.sizeLabel || m.file_size_label,
+          mimeType: res.mimeType,
+          itemType: m.item_type || m.category,
+          folderId: m.download_folder_id || m.folder_id || '',
+        }),
+      }).catch(() => {});
+      setDlSavedMap((p) => ({ ...p, [m.id]: true }));
+      setDlStatusMap((p) => ({
+        ...p,
+        [m.id]: `Saved offline (${res.sizeLabel || formatBytesLabel(res.sizeBytes)})`,
+      }));
+    } catch (err) {
+      setDlErrorMap((p) => ({
+        ...p,
+        [m.id]: err instanceof Error ? err.message : 'Download failed.',
+      }));
+    } finally {
+      setDlProgMap((p) => {
+        const next = { ...p };
+        delete next[m.id];
+        return next;
+      });
+    }
+  };
+
   return (
     <PageFrame title="Study Materials" onBack={onBack}>
       {!hasAccess ? (
@@ -986,7 +1075,7 @@ export const StudyMaterialsHubPage: React.FC<{
           <Lock className="w-9 h-9 text-amber-500 mx-auto" />
           <h2 className="font-display text-base font-bold text-[#0A192F] dark:text-white">Study Materials Locked</h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Enter your Prime Study Access Key to unlock DPPs, PYQs, sample papers, and e-books.
+            Enter your Prime Study Access Key to unlock DPPs, PYQs, notes, sample papers, and e-books.
           </p>
           <button
             type="button"
@@ -1004,7 +1093,7 @@ export const StudyMaterialsHubPage: React.FC<{
             No study materials available yet
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Uploaded DPPs, PYQs, sample papers, and e-books will appear here.
+            Uploaded notes, DPPs, PYQs, sample papers, and e-books will appear here.
           </p>
           {isAdmin && onAddContent && (
             <button
@@ -1019,32 +1108,74 @@ export const StudyMaterialsHubPage: React.FC<{
         </div>
       ) : (
         <div className="grid md:grid-cols-2 gap-4">
-          {docs.map((m) => (
-            <div
-              key={m.id}
-              className="min-w-0 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 flex flex-col justify-between gap-3"
-            >
-              <div className="min-w-0">
-                <div className="text-xs font-semibold text-amber-600 dark:text-amber-400 truncate">
-                  {m.category.replace(/_/g, ' ').toUpperCase()} · {m.subject}
+          {docs.map((m) => {
+            const prog = dlProgMap[m.id];
+            const isSaved = Boolean(dlSavedMap[m.id] || m.is_downloaded === 1);
+            const status = dlStatusMap[m.id];
+            const errMsg = dlErrorMap[m.id];
+            return (
+              <div
+                key={m.id}
+                className="min-w-0 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 flex flex-col justify-between gap-3"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-semibold text-amber-600 dark:text-amber-400 truncate">
+                      {m.category.replace(/_/g, ' ').toUpperCase()} · {m.subject}
+                    </div>
+                    {isSaved && (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 shrink-0">
+                        Offline Ready
+                      </span>
+                    )}
+                  </div>
+                  <h3 className="font-display text-sm font-bold text-[#0A192F] dark:text-white mt-1 break-words">
+                    {m.title}
+                  </h3>
+                  {m.description && (
+                    <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 break-words">{m.description}</p>
+                  )}
                 </div>
-                <h3 className="font-display text-sm font-bold text-[#0A192F] dark:text-white mt-1 break-words">
-                  {m.title}
-                </h3>
-                {m.description && (
-                  <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 break-words">{m.description}</p>
+                {status && !prog && (
+                  <div className="text-[11px] text-emerald-700 dark:text-emerald-300 font-medium">{status}</div>
+                )}
+                {errMsg && (
+                  <div className="text-[11px] text-red-600 dark:text-red-400 font-medium">{errMsg}</div>
+                )}
+                {m.category === 'notes' ? (
+                  <button
+                    type="button"
+                    disabled={Boolean(prog)}
+                    onClick={() => void handleDownloadDoc(m)}
+                    className="w-full min-h-[40px] px-3.5 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold flex items-center justify-center gap-1.5 hover:bg-amber-300 transition disabled:opacity-60"
+                  >
+                    {prog ? <Loader2 className="w-4 h-4 animate-spin shrink-0" /> : <Download className="w-4 h-4 shrink-0" />}
+                    <span>{prog ? `${prog.percent ?? 0}%` : isSaved ? 'Saved · Download Again' : 'Download Notes'}</span>
+                  </button>
+                ) : (
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onOpenPdf(m)}
+                      className="flex-1 min-h-[40px] rounded-xl bg-[#0A192F] text-white text-xs font-semibold flex items-center justify-center gap-2"
+                    >
+                      <FileText className="w-4 h-4 text-amber-400 shrink-0" />
+                      <span>Open Material</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={Boolean(prog)}
+                      onClick={() => void handleDownloadDoc(m)}
+                      className="min-h-[40px] px-3.5 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold flex items-center justify-center gap-1.5 hover:bg-amber-300 transition disabled:opacity-60"
+                    >
+                      {prog ? <Loader2 className="w-4 h-4 animate-spin shrink-0" /> : <Download className="w-4 h-4 shrink-0" />}
+                      <span>{prog ? `${prog.percent ?? 0}%` : isSaved ? 'Saved' : 'Download'}</span>
+                    </button>
+                  </div>
                 )}
               </div>
-              <button
-                type="button"
-                onClick={() => onOpenPdf(m)}
-                className="w-full min-h-[40px] rounded-xl bg-[#0A192F] text-white text-xs font-semibold flex items-center justify-center gap-2"
-              >
-                <FileText className="w-4 h-4 text-amber-400 shrink-0" />
-                <span>View / Download PDF</span>
-              </button>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </PageFrame>

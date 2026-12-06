@@ -1,6 +1,7 @@
 package edu.primestudy.class10.v2;
 
 import android.Manifest;
+import android.app.AlarmManager;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
@@ -14,6 +15,8 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.os.Build;
+import android.os.PowerManager;
+import android.os.SystemClock;
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
 import java.io.BufferedReader;
@@ -34,14 +37,44 @@ import org.json.JSONObject;
 
 public class NotificationSyncJobService extends JobService {
   public static final int JOB_ID = 7042;
+  public static final int ALARM_REQUEST_CODE = 7043;
+  public static final String ACTION_NOTIFICATION_POLL = "edu.primestudy.class10.v2.ACTION_NOTIFICATION_POLL";
   public static final String PREFS_NAME = "prime_study_native_prefs";
   public static final String KEY_SEEN_NOTIF_IDS = "seen_notif_ids_v1";
   public static final String KEY_ACTIVE_USER_ID = "active_user_id_v1";
+  public static final String KEY_BATCH_API_URL = "batch_api_url_v1";
+  public static final String KEY_SUPABASE_API_KEY = "supabase_api_key_v1";
   public static final String NOTIF_CHANNEL_ID = "prime_study_alerts";
   public static final String NOTIF_CHANNEL_NAME = "Prime Study Alerts";
-  private static final String BATCH_API_URL =
+  private static final long ALARM_INTERVAL_MS = 60L * 1000L;
+  private static final String DEFAULT_BATCH_API_URL =
     "https://hpcjpczhqjsmygjuexzq.supabase.co/functions/v1/batch-api";
   private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor();
+
+  public static void schedulePeriodicAlarm(Context context) {
+    if (context == null) return;
+    try {
+      Context appContext = context.getApplicationContext();
+      AlarmManager am = (AlarmManager) appContext.getSystemService(Context.ALARM_SERVICE);
+      if (am == null) return;
+
+      Intent alarmIntent = new Intent(appContext, NotificationAlarmReceiver.class);
+      alarmIntent.setAction(ACTION_NOTIFICATION_POLL);
+      int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        flags |= PendingIntent.FLAG_IMMUTABLE;
+      }
+      PendingIntent pendingIntent = PendingIntent.getBroadcast(appContext, ALARM_REQUEST_CODE, alarmIntent, flags);
+      long triggerAt = SystemClock.elapsedRealtime() + ALARM_INTERVAL_MS;
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pendingIntent);
+      } else {
+        am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pendingIntent);
+      }
+    } catch (Exception ignored) {
+      // ignore alarm scheduling restriction
+    }
+  }
 
   public static void schedulePeriodicSync(Context context) {
     if (context == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return;
@@ -61,6 +94,7 @@ public class NotificationSyncJobService extends JobService {
     } catch (Exception ignored) {
       // ignore scheduler restriction on specific OEM ROMs
     }
+    schedulePeriodicAlarm(context);
   }
 
   public static void syncNowInBackground(final Context context) {
@@ -110,9 +144,26 @@ public class NotificationSyncJobService extends JobService {
   public static synchronized void pollAndDispatchNotifications(Context context) {
     if (context == null || !canPostNotifications(context)) return;
 
+    PowerManager.WakeLock wakeLock = null;
     HttpURLConnection conn = null;
     try {
-      URL url = new URL(BATCH_API_URL);
+      PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+      if (pm != null) {
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PrimeStudy:NotificationPoll");
+        wakeLock.setReferenceCounted(false);
+        wakeLock.acquire(15L * 1000L);
+      }
+
+      SharedPreferences configPrefs = context.getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+      String configuredUrl = configPrefs.getString(KEY_BATCH_API_URL, DEFAULT_BATCH_API_URL);
+      String targetUrl = (configuredUrl != null && !configuredUrl.trim().isEmpty())
+        ? configuredUrl.trim()
+        : DEFAULT_BATCH_API_URL;
+      String configuredApiKey = configPrefs.getString(KEY_SUPABASE_API_KEY, "");
+      if (configuredApiKey == null) configuredApiKey = "";
+      configuredApiKey = configuredApiKey.trim();
+
+      URL url = new URL(targetUrl);
       conn = (HttpURLConnection) url.openConnection();
       conn.setRequestMethod("POST");
       conn.setConnectTimeout(8000);
@@ -120,6 +171,10 @@ public class NotificationSyncJobService extends JobService {
       conn.setDoOutput(true);
       conn.setRequestProperty("Content-Type", "application/json");
       conn.setRequestProperty("Accept", "application/json");
+      if (!configuredApiKey.isEmpty()) {
+        conn.setRequestProperty("apikey", configuredApiKey);
+        conn.setRequestProperty("Authorization", "Bearer " + configuredApiKey);
+      }
 
       byte[] bodyBytes = "{\"action\":\"pull\"}".getBytes(StandardCharsets.UTF_8);
       try (OutputStream os = conn.getOutputStream()) {
@@ -213,6 +268,13 @@ public class NotificationSyncJobService extends JobService {
     } finally {
       if (conn != null) {
         conn.disconnect();
+      }
+      if (wakeLock != null && wakeLock.isHeld()) {
+        try {
+          wakeLock.release();
+        } catch (Exception ignored) {
+          // ignore wake lock release error
+        }
       }
     }
   }

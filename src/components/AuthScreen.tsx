@@ -8,12 +8,18 @@ import { BrandMark } from './BrandMark';
 interface AuthScreenProps {
   sessionNotice?: string | null;
   onDismissNotice?: () => void;
+  onAccountSuspended?: (message: string, mobile?: string) => void;
   onSuccess: (user: User, sessionToken?: string) => void;
 }
 
 type AuthTab = 'signup' | 'admin';
 
-export const AuthScreen: React.FC<AuthScreenProps> = ({ sessionNotice, onDismissNotice, onSuccess }) => {
+export const AuthScreen: React.FC<AuthScreenProps> = ({
+  sessionNotice,
+  onDismissNotice,
+  onAccountSuspended,
+  onSuccess,
+}) => {
   const [tab, setTab] = useState<AuthTab>('signup');
 
   const [fullName, setFullName] = useState('');
@@ -74,7 +80,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ sessionNotice, onDismiss
           'We are calling on your mobile number now. Please answer the automated voice call to hear the 6 digit code.'
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to send OTP.');
+      const msg = err instanceof Error ? err.message : 'Unable to send OTP.';
+      setError(msg);
+      if (/suspended/i.test(msg)) {
+        onAccountSuspended?.(msg, mobile);
+      }
     } finally {
       setLoading(false);
     }
@@ -111,7 +121,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ sessionNotice, onDismiss
       }
       onSuccess(res.user, res.sessionToken || res.user.activeSessionToken);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Verification failed.');
+      const msg = err instanceof Error ? err.message : 'Verification failed.';
+      setError(msg);
+      if (/suspended/i.test(msg)) {
+        onAccountSuspended?.(msg, mobile);
+      }
     } finally {
       setLoading(false);
     }

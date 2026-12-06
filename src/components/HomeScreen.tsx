@@ -1,8 +1,10 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   Bell,
   BookOpen,
+  ChevronLeft,
+  ChevronRight,
   KeyRound,
   Lock,
   Megaphone,
@@ -27,6 +29,7 @@ import { PullToRefresh } from './PullToRefresh';
 interface HomeScreenProps {
   user: User;
   course: Course | null;
+  courses?: Course[];
   progress: ProgressSummary | null;
   continueLearning: StudyMaterial[];
   announcements: NotificationItem[];
@@ -52,6 +55,7 @@ function getTimeGreeting(): string {
 export const HomeScreen: React.FC<HomeScreenProps> = ({
   user,
   course,
+  courses,
   progress,
   continueLearning,
   announcements,
@@ -66,13 +70,106 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   onPlayLecture,
   onAddContent,
 }) => {
-  const [bannerError, setBannerError] = useState(false);
+  const [failedBanners, setFailedBanners] = useState<Record<string, boolean>>({});
+  const [activeCourseIdx, setActiveCourseIdx] = useState(0);
+  const sliderRef = useRef<HTMLDivElement | null>(null);
+  const dragStateRef = useRef<{ active: boolean; startX: number; scrollLeft: number; moved: boolean }>({
+    active: false,
+    startX: 0,
+    scrollLeft: 0,
+    moved: false,
+  });
+
   const greeting = getTimeGreeting();
   const isAdmin = isAdminProp ?? user.role === 'admin';
-  const isFreeCourse = Boolean(course && !course.has_access_key);
-  const hasAccess = isAdmin || isFreeCourse || (course && course.is_locked !== undefined ? !course.is_locked : isBatchUnlocked);
-  const courseTitle = course?.title || DEFAULT_COURSE_TITLE;
-  const courseBanner = course?.banner_url || DEFAULT_COURSE_BANNER;
+
+  const courseSlides: Array<Course | null> = courses && courses.length > 0 ? courses : [course];
+  const hasMultipleCourses = courseSlides.length > 1;
+  const safeCourseIdx = Math.min(activeCourseIdx, Math.max(0, courseSlides.length - 1));
+  const activeCourse = courseSlides[safeCourseIdx] ?? course;
+
+  const isCourseUnlocked = (c: Course | null): boolean => {
+    if (isAdmin) return true;
+    if (c && !c.has_access_key) return true;
+    if (c && c.is_locked !== undefined) return !c.is_locked;
+    return isBatchUnlocked;
+  };
+
+  const hasAccess = isAdmin || isBatchUnlocked || courseSlides.some((c) => isCourseUnlocked(c));
+
+  const goToSlide = useCallback(
+    (nextIdx: number) => {
+      const clamped = Math.max(0, Math.min(courseSlides.length - 1, nextIdx));
+      setActiveCourseIdx(clamped);
+      const track = sliderRef.current;
+      if (track) {
+        track.scrollTo({
+          left: clamped * track.clientWidth,
+          behavior: 'smooth',
+        });
+      }
+    },
+    [courseSlides.length]
+  );
+
+  useEffect(() => {
+    if (activeCourseIdx >= courseSlides.length) {
+      setActiveCourseIdx(Math.max(0, courseSlides.length - 1));
+    }
+  }, [activeCourseIdx, courseSlides.length]);
+
+  useEffect(() => {
+    const handleResize = () => {
+      const track = sliderRef.current;
+      if (!track) return;
+      track.scrollTo({ left: safeCourseIdx * track.clientWidth, behavior: 'auto' });
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, [safeCourseIdx]);
+
+  const handleSliderScroll = () => {
+    const track = sliderRef.current;
+    if (!track || track.clientWidth <= 0) return;
+    const nextIdx = Math.round(track.scrollLeft / track.clientWidth);
+    const clamped = Math.max(0, Math.min(courseSlides.length - 1, nextIdx));
+    if (clamped !== activeCourseIdx) {
+      setActiveCourseIdx(clamped);
+    }
+  };
+
+  const handleSliderMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!hasMultipleCourses || e.button !== 0) return;
+    if ((e.target as HTMLElement).closest('button, a')) return;
+    const track = sliderRef.current;
+    if (!track) return;
+    dragStateRef.current = {
+      active: true,
+      startX: e.clientX,
+      scrollLeft: track.scrollLeft,
+      moved: false,
+    };
+  };
+
+  const handleSliderMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!dragStateRef.current.active) return;
+    const track = sliderRef.current;
+    if (!track) return;
+    const dx = e.clientX - dragStateRef.current.startX;
+    if (Math.abs(dx) > 4) dragStateRef.current.moved = true;
+    track.scrollLeft = dragStateRef.current.scrollLeft - dx;
+  };
+
+  const handleSliderMouseUp = () => {
+    if (!dragStateRef.current.active) return;
+    const wasMoved = dragStateRef.current.moved;
+    dragStateRef.current.active = false;
+    dragStateRef.current.moved = false;
+    if (wasMoved && sliderRef.current && sliderRef.current.clientWidth > 0) {
+      const snapped = Math.round(sliderRef.current.scrollLeft / sliderRef.current.clientWidth);
+      goToSlide(snapped);
+    }
+  };
 
   const lecturePct =
     progress && progress.totalLectures > 0
@@ -81,7 +178,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 
   const guardAction = (fn: () => void) => {
     if (!hasAccess) {
-      onRequestUnlock?.(course);
+      onRequestUnlock?.(activeCourse);
       return;
     }
     fn();
@@ -130,106 +227,195 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 
       <PullToRefresh onRefresh={onRefresh || (() => {})} mode="window">
       <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5 space-y-6">
-        {/* Course Dashboard / Featured Batch Card */}
-        <section className="bg-gradient-to-br from-[#0A192F] via-[#112240] to-[#0A192F] text-white rounded-2xl border border-[#1B3358] overflow-hidden grid lg:grid-cols-12 items-center animate-slideUp">
-          <div className="lg:col-span-6 w-full aspect-video bg-[#061021] overflow-hidden">
-            {!bannerError ? (
-              <img
-                src={courseBanner}
-                alt={courseTitle}
-                referrerPolicy="no-referrer"
-                onError={() => setBannerError(true)}
-                className="w-full h-full object-cover"
-              />
-            ) : (
-              <div className="w-full h-full bg-gradient-to-br from-[#061021] via-[#112240] to-[#0A192F] flex flex-col items-center justify-center p-6 text-center">
-                <BookOpen className="w-10 h-10 text-amber-400 mb-2" />
-                <span className="font-display text-lg font-bold text-white">{courseTitle}</span>
+        {/* Course Dashboard / Featured Batch Slider */}
+        <section className="space-y-2.5 animate-slideUp">
+          <div className="relative bg-gradient-to-br from-[#0A192F] via-[#112240] to-[#0A192F] text-white rounded-2xl border border-[#1B3358] overflow-hidden">
+            {hasMultipleCourses && (
+              <div className="flex items-center justify-between gap-2 px-4 py-2 bg-black/25 border-b border-white/10 text-xs">
+                <span className="font-semibold text-amber-400">
+                  Courses · Slide to explore ({safeCourseIdx + 1} of {courseSlides.length})
+                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => goToSlide(safeCourseIdx - 1)}
+                    disabled={safeCourseIdx === 0}
+                    aria-label="Previous course"
+                    className="min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg bg-white/10 hover:bg-white/20 text-white disabled:opacity-35 transition"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => goToSlide(safeCourseIdx + 1)}
+                    disabled={safeCourseIdx >= courseSlides.length - 1}
+                    aria-label="Next course"
+                    className="min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg bg-white/10 hover:bg-white/20 text-white disabled:opacity-35 transition"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
             )}
+
+            <div
+              ref={sliderRef}
+              onScroll={handleSliderScroll}
+              onMouseDown={handleSliderMouseDown}
+              onMouseMove={handleSliderMouseMove}
+              onMouseUp={handleSliderMouseUp}
+              onMouseLeave={handleSliderMouseUp}
+              className={`flex w-full overflow-x-auto snap-x snap-mandatory scroll-smooth no-scrollbar ${
+                hasMultipleCourses ? 'cursor-grab active:cursor-grabbing' : ''
+              }`}
+            >
+              {courseSlides.map((slideCourse, idx) => {
+                const slideKey = slideCourse?.id || `course-slide-${idx}`;
+                const slideFree = Boolean(slideCourse && !slideCourse.has_access_key);
+                const slideAccess = isCourseUnlocked(slideCourse);
+                const slideTitle = slideCourse?.title || DEFAULT_COURSE_TITLE;
+                const slideBanner = slideCourse?.banner_url || DEFAULT_COURSE_BANNER;
+                const bannerFailed = Boolean(failedBanners[slideKey]);
+
+                return (
+                  <div key={slideKey} className="w-full shrink-0 snap-center grid lg:grid-cols-12 items-center">
+                    <div className="lg:col-span-6 w-full aspect-video bg-[#061021] overflow-hidden">
+                      {!bannerFailed ? (
+                        <img
+                          src={slideBanner}
+                          alt={slideTitle}
+                          draggable={false}
+                          referrerPolicy="no-referrer"
+                          onError={() => setFailedBanners((prev) => ({ ...prev, [slideKey]: true }))}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <div className="w-full h-full bg-gradient-to-br from-[#061021] via-[#112240] to-[#0A192F] flex flex-col items-center justify-center p-6 text-center">
+                          <BookOpen className="w-10 h-10 text-amber-400 mb-2" />
+                          <span className="font-display text-lg font-bold text-white">{slideTitle}</span>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="lg:col-span-6 p-4 sm:p-6 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {slideCourse ? (
+                          <div className="text-xs font-semibold text-amber-400">
+                            Class {slideCourse.class_name}
+                            {slideCourse.academic_session ? ` · Session ${slideCourse.academic_session}` : ''}
+                          </div>
+                        ) : (
+                          <div className="text-xs font-semibold text-amber-400">Class 10th · Session 2026-27</div>
+                        )}
+                        {slideFree && (
+                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 text-[11px] font-extrabold tracking-wide">
+                            <span>Free Course</span>
+                          </span>
+                        )}
+                        {!slideAccess && (
+                          <button
+                            type="button"
+                            onClick={() => onRequestUnlock?.(slideCourse)}
+                            className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-amber-400 text-[#0A192F] text-[11px] font-extrabold tracking-wide hover:bg-amber-300 transition"
+                          >
+                            <Lock className="w-3 h-3 shrink-0" />
+                            <span>Purchase</span>
+                          </button>
+                        )}
+                      </div>
+
+                      <h2 className="font-display text-2xl sm:text-3xl font-bold text-white mt-1.5 [text-wrap:balance] break-words">
+                        {slideTitle}
+                      </h2>
+                      <p className="text-xs sm:text-sm text-slate-300 mt-2 leading-relaxed break-words">
+                        {slideCourse?.description ||
+                          (!slideAccess
+                            ? 'Enter your batch Access Key to unlock all live classes, lectures, notes, DPPs, and board tests.'
+                            : 'Complete Class 10th board preparation with live classes, recorded lectures, notes, DPPs, and mock tests.')}
+                      </p>
+
+                      <div className="mt-4 flex flex-wrap items-center gap-2.5 sm:gap-3">
+                        {!slideAccess ? (
+                          <button
+                            type="button"
+                            onClick={() => onRequestUnlock?.(slideCourse)}
+                            className="min-h-[44px] px-5 py-2.5 rounded-xl bg-amber-400 text-[#0A192F] font-bold text-xs sm:text-sm flex items-center gap-2 hover:bg-amber-300 transition shadow-sm"
+                          >
+                            <KeyRound className="w-4 h-4 shrink-0" />
+                            <span>Purchase</span>
+                            <ArrowRight className="w-4 h-4 shrink-0" />
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => onNavigate({ name: 'course_dashboard', courseId: slideCourse?.id })}
+                            className="min-h-[44px] px-4 sm:px-5 py-2.5 rounded-xl bg-amber-400 text-[#0A192F] font-semibold text-xs sm:text-sm flex items-center gap-2 hover:bg-amber-300 transition"
+                          >
+                            <BookOpen className="w-4 h-4 shrink-0" />
+                            <span>Open Course Dashboard</span>
+                            <ArrowRight className="w-4 h-4 shrink-0" />
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!slideAccess) {
+                              onRequestUnlock?.(slideCourse);
+                              return;
+                            }
+                            onNavigate({ name: 'live_classes', initialTab: 0 });
+                          }}
+                          className="min-h-[44px] px-4 py-2.5 rounded-xl bg-white/10 text-white font-semibold text-xs sm:text-sm hover:bg-white/15 transition inline-flex items-center gap-1.5"
+                        >
+                          {!slideAccess && <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+                          <span>Live Classes</span>
+                        </button>
+
+                        {isAdmin && onAddContent && (
+                          <button
+                            type="button"
+                            onClick={() => onAddContent('content')}
+                            className="min-h-[44px] px-4 py-2.5 rounded-xl bg-amber-400/15 border border-amber-400/40 text-amber-300 font-semibold text-xs sm:text-sm flex items-center gap-1.5 hover:bg-amber-400/25 transition"
+                          >
+                            <Plus className="w-4 h-4 shrink-0" />
+                            <span>Add Content</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
 
-          <div className="lg:col-span-6 p-4 sm:p-6 min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              {course ? (
-                <div className="text-xs font-semibold text-amber-400">
-                  Class {course.class_name}
-                  {course.academic_session ? ` · Session ${course.academic_session}` : ''}
-                </div>
-              ) : (
-                <div className="text-xs font-semibold text-amber-400">Class 10th · Session 2026-27</div>
-              )}
-              {isFreeCourse && (
-                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 text-[11px] font-extrabold tracking-wide">
-                  <span>Free Course</span>
-                </span>
-              )}
-              {!hasAccess && (
-                <button
-                  type="button"
-                  onClick={() => onRequestUnlock?.(course)}
-                  className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-amber-400 text-[#0A192F] text-[11px] font-extrabold tracking-wide hover:bg-amber-300 transition"
-                >
-                  <Lock className="w-3 h-3 shrink-0" />
-                  <span>Purchase</span>
-                </button>
-              )}
+          {hasMultipleCourses && (
+            <div className="flex items-center justify-center gap-1.5 pt-0.5" role="tablist" aria-label="Courses slider">
+              {courseSlides.map((slideCourse, idx) => {
+                const isSelected = idx === safeCourseIdx;
+                return (
+                  <button
+                    key={slideCourse?.id || `dot-${idx}`}
+                    type="button"
+                    role="tab"
+                    aria-selected={isSelected}
+                    aria-label={`View ${slideCourse?.title || `Course ${idx + 1}`}`}
+                    onClick={() => goToSlide(idx)}
+                    className="py-1.5 px-0.5 flex items-center justify-center"
+                  >
+                    <span
+                      className={`block h-1.5 rounded-sm transition-all duration-200 ${
+                        isSelected
+                          ? 'w-7 bg-[#0A192F] dark:bg-amber-400'
+                          : 'w-2.5 bg-slate-300 dark:bg-slate-700 hover:bg-slate-400 dark:hover:bg-slate-500'
+                      }`}
+                    />
+                  </button>
+                );
+              })}
             </div>
-
-            <h2 className="font-display text-2xl sm:text-3xl font-bold text-white mt-1.5 [text-wrap:balance] break-words">
-              {courseTitle}
-            </h2>
-            <p className="text-xs sm:text-sm text-slate-300 mt-2 leading-relaxed break-words">
-              {course?.description ||
-                (!hasAccess
-                  ? 'Enter your batch Access Key to unlock all live classes, lectures, notes, DPPs, and board tests.'
-                  : 'Complete Class 10th board preparation with live classes, recorded lectures, notes, DPPs, and mock tests.')}
-            </p>
-
-            <div className="mt-4 flex flex-wrap items-center gap-2.5 sm:gap-3">
-              {!hasAccess ? (
-                <button
-                  type="button"
-                  onClick={() => onRequestUnlock?.(course)}
-                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-amber-400 text-[#0A192F] font-bold text-xs sm:text-sm flex items-center gap-2 hover:bg-amber-300 transition shadow-sm"
-                >
-                  <KeyRound className="w-4 h-4 shrink-0" />
-                  <span>Purchase</span>
-                  <ArrowRight className="w-4 h-4 shrink-0" />
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => onNavigate({ name: 'course_dashboard', courseId: course?.id })}
-                  className="min-h-[44px] px-4 sm:px-5 py-2.5 rounded-xl bg-amber-400 text-[#0A192F] font-semibold text-xs sm:text-sm flex items-center gap-2 hover:bg-amber-300 transition"
-                >
-                  <BookOpen className="w-4 h-4 shrink-0" />
-                  <span>Open Course Dashboard</span>
-                  <ArrowRight className="w-4 h-4 shrink-0" />
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => guardAction(() => onNavigate({ name: 'live_classes', initialTab: 0 }))}
-                className="min-h-[44px] px-4 py-2.5 rounded-xl bg-white/10 text-white font-semibold text-xs sm:text-sm hover:bg-white/15 transition inline-flex items-center gap-1.5"
-              >
-                {!hasAccess && <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
-                <span>Live Classes</span>
-              </button>
-
-              {isAdmin && onAddContent && (
-                <button
-                  type="button"
-                  onClick={() => onAddContent('content')}
-                  className="min-h-[44px] px-4 py-2.5 rounded-xl bg-amber-400/15 border border-amber-400/40 text-amber-300 font-semibold text-xs sm:text-sm flex items-center gap-1.5 hover:bg-amber-400/25 transition"
-                >
-                  <Plus className="w-4 h-4 shrink-0" />
-                  <span>Add Content</span>
-                </button>
-              )}
-            </div>
-          </div>
+          )}
         </section>
 
         {/* Separate Student Learning Progress Card */}
@@ -282,7 +468,9 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             <button
               type="button"
               onClick={() =>
-                guardAction(() => onNavigate({ name: 'study_category', category: 'lectures', title: 'Lectures' }))
+                guardAction(() =>
+                  onNavigate({ name: 'study_category', category: 'lectures', title: 'Lectures', courseId: activeCourse?.id })
+                )
               }
               className="text-xs font-semibold text-[#0A192F] dark:text-amber-400 hover:text-amber-600 dark:hover:text-amber-300 shrink-0 inline-flex items-center gap-1"
             >
@@ -298,7 +486,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => onRequestUnlock?.(course)}
+                onClick={() => onRequestUnlock?.(activeCourse)}
                 className="min-h-[40px] px-4 py-2 rounded-xl bg-[#0A192F] dark:bg-amber-400 text-amber-400 dark:text-[#0A192F] text-xs font-bold shrink-0 self-start sm:self-auto inline-flex items-center gap-1.5"
               >
                 <KeyRound className="w-3.5 h-3.5 shrink-0" />
@@ -310,7 +498,9 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               <span>No lectures in progress yet.</span>
               <button
                 type="button"
-                onClick={() => onNavigate({ name: 'study_category', category: 'lectures', title: 'Lectures' })}
+                onClick={() =>
+                  onNavigate({ name: 'study_category', category: 'lectures', title: 'Lectures', courseId: activeCourse?.id })
+                }
                 className="min-h-[40px] px-4 py-2 rounded-xl bg-[#0A192F] dark:bg-amber-400 text-white dark:text-[#0A192F] text-xs font-semibold shrink-0 self-start sm:self-auto"
               >
                 Browse Lectures

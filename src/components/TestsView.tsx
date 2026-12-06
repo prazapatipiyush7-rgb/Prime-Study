@@ -1,13 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
+  ArrowUpDown,
   Award,
   BarChart3,
   CheckCircle2,
   ClipboardList,
   Clock,
   Download,
-  ExternalLink,
+  Edit3,
   FileText,
   KeyRound,
   Loader2,
@@ -18,11 +19,14 @@ import {
   Plus,
   Target,
   Timer,
+  Trash2,
   X,
   XCircle,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import {
+  cacheGeneratedBlobOffline,
+  createStudySummaryPdfBlob,
   downloadFileWithProgress,
   DownloadProgress,
   formatBytesLabel,
@@ -39,6 +43,8 @@ interface TestsViewProps {
   onRequestUnlock?: (course?: Course | null) => void;
   onTestCompleted?: () => void;
   onAddTest?: () => void;
+  onEditTest?: (test: TestSummary) => void;
+  onDeleteTest?: (testId: string) => Promise<void>;
 }
 
 function formatDuration(totalSeconds: number): string {
@@ -57,10 +63,13 @@ export const TestsView: React.FC<TestsViewProps> = ({
   onRequestUnlock,
   onTestCompleted,
   onAddTest,
+  onEditTest,
+  onDeleteTest,
 }) => {
   const hasAnyCourseUnlocked = courses.some((c) => c.is_locked === false);
   const hasAccess = isAdmin || isBatchUnlocked || hasAnyCourseUnlocked;
   const [tests, setTests] = useState<TestSummary[]>([]);
+  const [sortOrder, setSortOrder] = useState<'latest' | 'oldest' | 'title_asc'>('latest');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -72,6 +81,7 @@ export const TestsView: React.FC<TestsViewProps> = ({
   const [resultFilter, setResultFilter] = useState<'all' | 'correct' | 'wrong' | 'skipped'>('all');
   const [previewAttachment, setPreviewAttachment] = useState<TestAttachment | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string>('');
+  const [previewFailed, setPreviewFailed] = useState<boolean>(false);
   const [attProgressMap, setAttProgressMap] = useState<Record<string, DownloadProgress>>({});
   const [attStatusMap, setAttStatusMap] = useState<Record<string, string>>({});
   const [attErrorMap, setAttErrorMap] = useState<Record<string, string>>({});
@@ -85,6 +95,7 @@ export const TestsView: React.FC<TestsViewProps> = ({
   useEffect(() => {
     let active = true;
     let revokeUrl: string | null = null;
+    setPreviewFailed(false);
     if (!previewAttachment) {
       setPreviewUrl('');
       return;
@@ -180,6 +191,105 @@ export const TestsView: React.FC<TestsViewProps> = ({
       setAttProgressMap((p) => {
         const next = { ...p };
         delete next[att.id];
+        return next;
+      });
+    }
+  };
+
+  const handleDownloadTestPaper = async (test: TestSummary) => {
+    const key = `testpaper_${test.id}`;
+    setAttErrorMap((p) => {
+      const next = { ...p };
+      delete next[key];
+      return next;
+    });
+    setAttProgressMap((p) => ({
+      ...p,
+      [key]: { receivedBytes: 0, totalBytes: 0, percent: 25 },
+    }));
+    try {
+      if (test.attachments && test.attachments.length > 0 && test.question_count === 0) {
+        await handleDownloadAttachment(test.attachments[0], {
+          testId: test.id,
+          courseId: test.course_id,
+          subject: test.subject,
+          testTitle: test.title,
+        });
+        setAttStatusMap((p) => ({ ...p, [key]: 'Saved offline' }));
+        return;
+      }
+      const resDetail = await apiRequest<{ test: TestDetail }>(`/api/tests/${test.id}`);
+      const detail = resDetail.test;
+      const lines: string[] = [
+        `Subject: ${detail.subject} | Duration: ${detail.duration_minutes} mins | Total Marks: ${detail.total_marks}`,
+        detail.scheduled_date ? `Scheduled: ${detail.scheduled_date}` : '',
+        detail.description || '',
+        '',
+      ];
+      detail.questions.forEach((q, idx) => {
+        lines.push(`Q${idx + 1}. ${q.question} (${q.marks} Marks)`);
+        q.options.forEach((opt, optIdx) => {
+          lines.push(`   ${String.fromCharCode(65 + optIdx)}. ${opt}`);
+        });
+        lines.push('');
+      });
+      const pdfBlob = createStudySummaryPdfBlob(detail.title, lines.filter((x, i) => i < 4 || Boolean(x)));
+      const virtualUrl = `/api/files/pdf/${key}`;
+      const cleanName = detail.title.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48) || 'test_paper';
+      const saved = await cacheGeneratedBlobOffline(virtualUrl, pdfBlob, {
+        triggerDeviceSave: true,
+        fileName: `${cleanName}.pdf`,
+      });
+      const offlineRecord: StudyMaterial = {
+        id: key,
+        course_id: detail.course_id || 'general',
+        category: 'tests',
+        subject: detail.subject,
+        title: `${detail.title} (Question Paper)`,
+        description: detail.description || 'Offline test paper PDF',
+        teacher_name: '',
+        file_url: virtualUrl,
+        video_url: '',
+        thumbnail_url: detail.thumbnail_url || '',
+        duration_seconds: 0,
+        file_size_label: saved.sizeLabel || 'PDF',
+        chapter_number: 1,
+        content_body: '',
+        created_at: new Date().toISOString(),
+        is_downloaded: 1,
+        downloaded_at: new Date().toISOString(),
+        mime_type: 'application/pdf',
+        item_type: 'test_file',
+      };
+      await saveOfflineDownloadRecord(offlineRecord);
+      await apiRequest('/api/downloads', {
+        method: 'POST',
+        body: JSON.stringify({
+          courseId: offlineRecord.course_id,
+          category: 'tests',
+          subject: offlineRecord.subject,
+          title: offlineRecord.title,
+          description: offlineRecord.description,
+          fileUrl: virtualUrl,
+          fileSizeLabel: offlineRecord.file_size_label,
+          mimeType: 'application/pdf',
+          itemType: 'test_file',
+          parentId: detail.id,
+        }),
+      }).catch(() => {});
+      setAttStatusMap((p) => ({
+        ...p,
+        [key]: `Saved offline (${saved.sizeLabel || 'PDF'})`,
+      }));
+    } catch (err) {
+      setAttErrorMap((p) => ({
+        ...p,
+        [key]: err instanceof Error ? err.message : 'Unable to download test paper.',
+      }));
+    } finally {
+      setAttProgressMap((p) => {
+        const next = { ...p };
+        delete next[key];
         return next;
       });
     }
@@ -392,15 +502,6 @@ export const TestsView: React.FC<TestsViewProps> = ({
                     : 'Download'}
               </span>
             </button>
-            <a
-              href={previewAttachment.url}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="px-2.5 py-1.5 rounded-lg bg-white/10 text-white text-xs font-semibold inline-flex items-center gap-1 hover:bg-white/20 transition"
-            >
-              <ExternalLink className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Open</span>
-            </a>
             <button
               type="button"
               onClick={() => setPreviewAttachment(null)}
@@ -422,10 +523,21 @@ export const TestsView: React.FC<TestsViewProps> = ({
           </div>
         )}
         <div className="flex-1 bg-slate-100 dark:bg-slate-950 overflow-auto flex items-center justify-center min-h-[60vh]">
-          {isPdfAttachment(previewAttachment) ? (
+          {previewFailed ? (
+            <div className="p-8 text-center space-y-3 max-w-sm">
+              <FileText className="w-10 h-10 text-amber-500 mx-auto" />
+              <div className="text-sm font-bold text-[#0A192F] dark:text-white break-words">
+                Unable to open {previewAttachment.name}
+              </div>
+              <p className="text-xs text-slate-600 dark:text-slate-400">
+                This file could not be previewed due to an error. Please try downloading it or contact your Administrator.
+              </p>
+            </div>
+          ) : isPdfAttachment(previewAttachment) ? (
             <iframe
               src={previewUrl || previewAttachment.url}
               title={previewAttachment.name}
+              onError={() => setPreviewFailed(true)}
               className="w-full h-[75vh] border-0 bg-white"
             />
           ) : isImageAttachment(previewAttachment) ? (
@@ -433,6 +545,7 @@ export const TestsView: React.FC<TestsViewProps> = ({
               src={previewUrl || previewAttachment.url}
               alt={previewAttachment.name}
               referrerPolicy="no-referrer"
+              onError={() => setPreviewFailed(true)}
               className="max-w-full max-h-[75vh] object-contain p-3"
             />
           ) : (
@@ -1011,11 +1124,49 @@ export const TestsView: React.FC<TestsViewProps> = ({
     );
   }
 
+  const toTestTimeMs = (t: TestSummary): number => {
+    const raw = t.created_at || t.scheduled_date || '';
+    const parsed = raw ? Date.parse(raw) : NaN;
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+
+  const sortedTests = [...tests].sort((a, b) => {
+    if (sortOrder === 'oldest') return toTestTimeMs(a) - toTestTimeMs(b);
+    if (sortOrder === 'title_asc') return a.title.localeCompare(b.title);
+    return toTestTimeMs(b) - toTestTimeMs(a);
+  });
+
   return (
     <>
       {attachmentModal}
-      <div className="grid md:grid-cols-2 gap-4">
-        {tests.map((test) => {
+      <div className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            {sortedTests.length} {sortedTests.length === 1 ? 'test' : 'tests'}
+          </span>
+          <label className="inline-flex items-center gap-1.5 min-h-[38px] px-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-semibold text-[#0A192F] dark:text-white">
+            <ArrowUpDown className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span className="text-slate-500 dark:text-slate-400">Sort:</span>
+            <select
+              aria-label="Sort Tests"
+              value={sortOrder}
+              onChange={(e) => setSortOrder(e.target.value as 'latest' | 'oldest' | 'title_asc')}
+              className="bg-transparent text-[#0A192F] dark:text-white font-semibold focus:outline-none cursor-pointer pr-1"
+            >
+              <option value="latest" className="bg-white dark:bg-slate-900 text-[#0A192F] dark:text-white">
+                Latest to Oldest
+              </option>
+              <option value="oldest" className="bg-white dark:bg-slate-900 text-[#0A192F] dark:text-white">
+                Oldest to Latest
+              </option>
+              <option value="title_asc" className="bg-white dark:bg-slate-900 text-[#0A192F] dark:text-white">
+                Title (A–Z)
+              </option>
+            </select>
+          </label>
+        </div>
+        <div className="grid md:grid-cols-2 gap-4">
+          {sortedTests.map((test) => {
           const matchingCourse = test.course_id ? courses.find((c) => c.id === test.course_id) || null : null;
           const isLocked =
             !isAdmin &&
@@ -1144,7 +1295,17 @@ export const TestsView: React.FC<TestsViewProps> = ({
                 </div>
               </div>
 
-              <div className="px-4 sm:px-5 pb-4 sm:pb-5">
+              <div className="px-4 sm:px-5 pb-4 sm:pb-5 space-y-2">
+                {attStatusMap[`testpaper_${test.id}`] && !attProgressMap[`testpaper_${test.id}`] && (
+                  <div className="text-[11px] text-emerald-700 dark:text-emerald-300 font-medium">
+                    {attStatusMap[`testpaper_${test.id}`]}
+                  </div>
+                )}
+                {attErrorMap[`testpaper_${test.id}`] && (
+                  <div className="text-[11px] text-red-600 dark:text-red-400 font-medium">
+                    {attErrorMap[`testpaper_${test.id}`]}
+                  </div>
+                )}
                 {isLocked ? (
                   <button
                     type="button"
@@ -1155,37 +1316,99 @@ export const TestsView: React.FC<TestsViewProps> = ({
                     <span>Unlock Course to Start</span>
                   </button>
                 ) : !hasQuestions && attachments.length > 0 ? (
-                  <button
-                    type="button"
-                    onClick={() => setPreviewAttachment(attachments[0])}
-                    className="w-full min-h-[44px] rounded-xl bg-[#0A192F] text-white text-xs font-semibold flex items-center justify-center gap-2 hover:bg-[#112240] transition"
-                  >
-                    <FileText className="w-4 h-4 text-amber-400 shrink-0" />
-                    <span>{attachments.length > 1 ? `Open Test File (${attachments.length})` : 'Open Test File'}</span>
-                  </button>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setPreviewAttachment(attachments[0])}
+                      className="flex-1 min-h-[44px] rounded-xl bg-[#0A192F] text-white text-xs font-semibold flex items-center justify-center gap-2 hover:bg-[#112240] transition"
+                    >
+                      <FileText className="w-4 h-4 text-amber-400 shrink-0" />
+                      <span>{attachments.length > 1 ? `Open Test File (${attachments.length})` : 'Open Test File'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={Boolean(attProgressMap[`testpaper_${test.id}`])}
+                      onClick={() => void handleDownloadTestPaper(test)}
+                      className="min-h-[44px] px-3.5 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold flex items-center justify-center gap-1.5 hover:bg-amber-300 transition disabled:opacity-60"
+                    >
+                      <Download className="w-4 h-4 shrink-0" />
+                      <span>{attProgressMap[`testpaper_${test.id}`] ? 'Saving...' : 'Download'}</span>
+                    </button>
+                  </div>
                 ) : hasAttempted ? (
-                  <button
-                    type="button"
-                    onClick={() => viewResults(test.id)}
-                    className="w-full min-h-[44px] rounded-xl bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-2 hover:bg-emerald-800 transition"
-                  >
-                    <BarChart3 className="w-4 h-4 text-amber-300 shrink-0" />
-                    <span>See Results</span>
-                  </button>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <button
+                      type="button"
+                      onClick={() => viewResults(test.id)}
+                      className="flex-1 min-h-[44px] rounded-xl bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-2 hover:bg-emerald-800 transition"
+                    >
+                      <BarChart3 className="w-4 h-4 text-amber-300 shrink-0" />
+                      <span>See Results</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={Boolean(attProgressMap[`testpaper_${test.id}`])}
+                      onClick={() => void handleDownloadTestPaper(test)}
+                      className="min-h-[44px] px-3.5 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold flex items-center justify-center gap-1.5 hover:bg-amber-300 transition disabled:opacity-60"
+                    >
+                      <Download className="w-4 h-4 shrink-0" />
+                      <span>{attProgressMap[`testpaper_${test.id}`] ? 'Saving...' : 'Download'}</span>
+                    </button>
+                  </div>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={() => startTest(test.id)}
-                    className="w-full min-h-[44px] rounded-xl bg-[#0A192F] text-white text-xs font-semibold flex items-center justify-center gap-2 hover:bg-[#112240] transition"
-                  >
-                    <Play className="w-4 h-4 text-amber-400 shrink-0" />
-                    <span>Start Test</span>
-                  </button>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <button
+                      type="button"
+                      onClick={() => startTest(test.id)}
+                      className="flex-1 min-h-[44px] rounded-xl bg-[#0A192F] text-white text-xs font-semibold flex items-center justify-center gap-2 hover:bg-[#112240] transition"
+                    >
+                      <Play className="w-4 h-4 text-amber-400 shrink-0" />
+                      <span>Start Test</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={Boolean(attProgressMap[`testpaper_${test.id}`])}
+                      onClick={() => void handleDownloadTestPaper(test)}
+                      className="min-h-[44px] px-3.5 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold flex items-center justify-center gap-1.5 hover:bg-amber-300 transition disabled:opacity-60"
+                    >
+                      <Download className="w-4 h-4 shrink-0" />
+                      <span>{attProgressMap[`testpaper_${test.id}`] ? 'Saving...' : 'Download'}</span>
+                    </button>
+                  </div>
+                )}
+
+                {isAdmin && (
+                  <div className="pt-2.5 mt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 text-xs">
+                    <span className="text-[11px] font-semibold text-slate-500">Admin Control</span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => onEditTest?.(test)}
+                        className="px-2.5 py-1 rounded-lg bg-[#0A192F] text-white font-semibold flex items-center gap-1 text-[11px]"
+                      >
+                        <Edit3 className="w-3.5 h-3.5 text-amber-400" />
+                        <span>Edit</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (window.confirm(`Delete test "${test.title}"?`)) {
+                            await onDeleteTest?.(test.id);
+                          }
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-red-600 text-white font-semibold flex items-center gap-1 text-[11px]"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete</span>
+                      </button>
+                    </div>
+                  </div>
                 )}
               </div>
             </div>
           );
         })}
+        </div>
       </div>
     </>
   );

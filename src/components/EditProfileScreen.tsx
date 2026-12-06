@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ArrowLeft, Camera, CheckCircle2, Mail, Phone, User as UserIcon } from 'lucide-react';
+import { ArrowLeft, Camera, CheckCircle2, Lock, Mail, Phone, User as UserIcon } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { User } from '../types';
 import { StudentAvatar } from './BrandMark';
@@ -12,19 +12,11 @@ interface EditProfileScreenProps {
 
 export const EditProfileScreen: React.FC<EditProfileScreenProps> = ({ user, onBack, onSaved }) => {
   const [fullName, setFullName] = useState(user.fullName);
-  const [email, setEmail] = useState(user.email || '');
   const [avatarUrl, setAvatarUrl] = useState(user.avatarUrl || '');
-  const [newMobile, setNewMobile] = useState(user.mobile);
-  const [otp, setOtp] = useState('');
-  const [otpSent, setOtpSent] = useState(false);
-  const [sessionId, setSessionId] = useState('');
 
   const [saving, setSaving] = useState(false);
-  const [sendingOtp, setSendingOtp] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
-
-  const mobileChanged = newMobile.trim() !== user.mobile;
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -42,31 +34,12 @@ export const EditProfileScreen: React.FC<EditProfileScreenProps> = ({ user, onBa
     reader.readAsDataURL(file);
   };
 
-  const handleRequestMobileOtp = async () => {
-    setError(null);
-    setInfo(null);
-    setSendingOtp(true);
-    try {
-      const res = await apiRequest<{ message: string; sessionId?: string }>('/api/auth/request-otp', {
-        method: 'POST',
-        body: JSON.stringify({ mobile: newMobile, purpose: 'change_mobile' }),
-      });
-      setOtpSent(true);
-      setSessionId(res.sessionId || '');
-      setInfo(res.message);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to send OTP.');
-    } finally {
-      setSendingOtp(false);
-    }
-  };
-
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setInfo(null);
-    if (mobileChanged && !otpSent) {
-      setError('Please verify your new mobile number via OTP before saving.');
+    if (!fullName.trim()) {
+      setError('Full name is required.');
       return;
     }
     setSaving(true);
@@ -74,10 +47,8 @@ export const EditProfileScreen: React.FC<EditProfileScreenProps> = ({ user, onBa
       const res = await apiRequest<{ user: User }>('/api/profile', {
         method: 'PUT',
         body: JSON.stringify({
-          fullName,
-          email,
+          fullName: fullName.trim(),
           avatarUrl,
-          ...(mobileChanged ? { newMobile, otp, sessionId } : {}),
         }),
       });
       onSaved(res.user);
@@ -146,70 +117,50 @@ export const EditProfileScreen: React.FC<EditProfileScreenProps> = ({ user, onBa
             </div>
           </div>
 
-          <div>
-            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">Email Address</label>
+          {/* Registered Mobile Number (Locked - Cannot Be Edited) */}
+          <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                Registered Mobile Number
+              </label>
+              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                <Lock className="w-3 h-3 text-amber-500" />
+                Locked
+              </span>
+            </div>
             <div className="relative">
-              <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <Phone className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
               <input
-                type="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="Enter email address"
-                className="w-full h-11 pl-10 pr-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-sm focus:outline-none focus:ring-2 focus:ring-amber-400"
+                type="text"
+                value={user.role === 'admin' ? 'Admin (Owner)' : (user.mobile ? `+91 ${user.mobile}` : '')}
+                readOnly
+                disabled
+                aria-readonly="true"
+                className="w-full h-11 pl-10 pr-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/60 text-slate-500 dark:text-slate-400 text-sm tabular-nums cursor-not-allowed select-none"
               />
+              <Lock className="w-4 h-4 text-slate-400 absolute right-3.5 top-1/2 -translate-y-1/2" />
             </div>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Your registered mobile number cannot be changed after account creation. Only your name and profile picture can be updated.
+            </p>
           </div>
 
-          <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-3">
-            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
-              Mobile Number (OTP verification required if changed)
-            </label>
-            <div className="flex flex-col sm:flex-row gap-2.5">
-              <div className="relative flex-1">
-                <Phone className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+          {user.email && (
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">Email Address (Read Only)</label>
+              <div className="relative">
+                <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                 <input
-                  type="tel"
-                  inputMode="numeric"
-                  maxLength={10}
-                  required
-                  value={newMobile}
-                  onChange={(e) => {
-                    setNewMobile(e.target.value.replace(/\D/g, ''));
-                    setOtpSent(false);
-                    setSessionId('');
-                    setOtp('');
-                  }}
-                  className="w-full h-11 pl-10 pr-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-sm tabular-nums focus:outline-none focus:ring-2 focus:ring-amber-400"
+                  type="email"
+                  value={user.email}
+                  readOnly
+                  disabled
+                  aria-readonly="true"
+                  className="w-full h-11 pl-10 pr-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/60 text-slate-500 dark:text-slate-400 text-sm cursor-not-allowed"
                 />
               </div>
-              {mobileChanged && (
-                <button
-                  type="button"
-                  disabled={sendingOtp || newMobile.length !== 10}
-                  onClick={handleRequestMobileOtp}
-                  className="min-h-[44px] px-4 rounded-xl border border-[#0A192F] dark:border-amber-400 text-[#0A192F] dark:text-amber-400 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0 disabled:opacity-50"
-                >
-                  {sendingOtp ? 'Sending...' : otpSent ? 'Resend OTP' : 'Verify via OTP'}
-                </button>
-              )}
             </div>
-
-            {mobileChanged && otpSent && (
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Enter 6-Digit Mobile Change OTP</label>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={6}
-                  required
-                  value={otp}
-                  onChange={(e) => setOtp(e.target.value.replace(/\D/g, ''))}
-                  placeholder="6-digit OTP"
-                  className="w-full h-11 px-4 rounded-xl border border-amber-400 bg-amber-50/40 dark:bg-amber-950/30 text-slate-900 dark:text-white font-mono text-sm tracking-widest"
-                />
-              </div>
-            )}
-          </div>
+          )}
 
           <button
             type="submit"

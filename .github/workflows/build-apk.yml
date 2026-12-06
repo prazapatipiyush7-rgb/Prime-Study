@@ -111,6 +111,7 @@ jobs:
           mkdir -p "$PKG_DIR"
           cp android-overrides/MainActivity.java "$PKG_DIR/MainActivity.java"
           cp android-overrides/NotificationSyncJobService.java "$PKG_DIR/NotificationSyncJobService.java"
+          cp android-overrides/NotificationAlarmReceiver.java "$PKG_DIR/NotificationAlarmReceiver.java"
 
           node -e '
             const fs = require("node:fs");
@@ -208,12 +209,16 @@ jobs:
             const manifestPath = path.join(appMain, "AndroidManifest.xml");
             if (fs.existsSync(manifestPath)) {
               let manifest = fs.readFileSync(manifestPath, "utf8");
+              manifest = manifest.replace(/\s*<uses-permission[^>]*android\.permission\.(READ_EXTERNAL_STORAGE|WRITE_EXTERNAL_STORAGE|READ_MEDIA_IMAGES|READ_MEDIA_VIDEO|READ_MEDIA_AUDIO)[^>]*\/>\s*/g, "\n");
               const permissionsToEnsure = [
                 { key: "android.permission.ACCESS_NETWORK_STATE", tag: "    <uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\" />" },
                 { key: "android.permission.POST_NOTIFICATIONS", tag: "    <uses-permission android:name=\"android.permission.POST_NOTIFICATIONS\" />" },
                 { key: "android.permission.VIBRATE", tag: "    <uses-permission android:name=\"android.permission.VIBRATE\" />" },
                 { key: "android.permission.RECEIVE_BOOT_COMPLETED", tag: "    <uses-permission android:name=\"android.permission.RECEIVE_BOOT_COMPLETED\" />" },
                 { key: "android.permission.WAKE_LOCK", tag: "    <uses-permission android:name=\"android.permission.WAKE_LOCK\" />" },
+                { key: "android.permission.READ_MEDIA_IMAGES", tag: "    <uses-permission android:name=\"android.permission.READ_MEDIA_IMAGES\" />" },
+                { key: "android.permission.READ_MEDIA_VIDEO", tag: "    <uses-permission android:name=\"android.permission.READ_MEDIA_VIDEO\" />" },
+                { key: "android.permission.READ_MEDIA_AUDIO", tag: "    <uses-permission android:name=\"android.permission.READ_MEDIA_AUDIO\" />" },
                 { key: "android.permission.READ_EXTERNAL_STORAGE", tag: "    <uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\" android:maxSdkVersion=\"32\" />" },
                 { key: "android.permission.WRITE_EXTERNAL_STORAGE", tag: "    <uses-permission android:name=\"android.permission.WRITE_EXTERNAL_STORAGE\" android:maxSdkVersion=\"29\" />" }
               ];
@@ -228,6 +233,12 @@ jobs:
                 manifest = manifest.replace(
                   "</application>",
                   "        <service\n            android:name=\".NotificationSyncJobService\"\n            android:permission=\"android.permission.BIND_JOB_SERVICE\"\n            android:exported=\"true\" />\n    </application>"
+                );
+              }
+              if (!manifest.includes("NotificationAlarmReceiver")) {
+                manifest = manifest.replace(
+                  "</application>",
+                  "        <receiver\n            android:name=\".NotificationAlarmReceiver\"\n            android:enabled=\"true\"\n            android:exported=\"true\">\n            <intent-filter>\n                <action android:name=\"android.intent.action.BOOT_COMPLETED\" />\n                <action android:name=\"android.intent.action.MY_PACKAGE_REPLACED\" />\n                <action android:name=\"edu.primestudy.class10.v2.ACTION_NOTIFICATION_POLL\" />\n            </intent-filter>\n        </receiver>\n    </application>"
                 );
               }
               if (!manifest.includes("android:hardwareAccelerated")) {

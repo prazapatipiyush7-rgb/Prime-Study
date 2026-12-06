@@ -57,6 +57,31 @@ function extractYouTubeEmbedUrl(parsed: URL): string | null {
   return null;
 }
 
+export function extractGoogleDriveFileId(rawUrl?: string | null): string | null {
+  const cleaned = (rawUrl || '').trim();
+  if (!cleaned) return null;
+  try {
+    const base = typeof window !== 'undefined' ? window.location.origin : 'https://localhost';
+    const parsed = new URL(normalizeExternalOrLocalUrl(cleaned), base);
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'drive.google.com' && host !== 'docs.google.com') return null;
+
+    const fileMatch = parsed.pathname.match(/\/file\/d\/([A-Za-z0-9_-]+)/);
+    if (fileMatch?.[1]) return fileMatch[1];
+
+    const idParam = parsed.searchParams.get('id');
+    if (idParam) return idParam;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function getGoogleDriveDownloadUrl(rawUrl?: string | null): string | null {
+  const fileId = extractGoogleDriveFileId(rawUrl);
+  return fileId ? `https://drive.google.com/uc?export=download&id=${encodeURIComponent(fileId)}` : null;
+}
+
 function extractGoogleDriveEmbedUrl(parsed: URL): string | null {
   const host = parsed.hostname.toLowerCase();
   if (host !== 'drive.google.com' && host !== 'docs.google.com') return null;

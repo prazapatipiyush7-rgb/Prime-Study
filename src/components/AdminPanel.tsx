@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
+  ArrowDown,
   ArrowLeft,
+  ArrowUp,
   Award,
   Bell,
   BookOpen,
@@ -24,6 +26,7 @@ import {
   Plus,
   Radio,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
   ShieldCheck,
@@ -35,18 +38,27 @@ import {
   X,
 } from 'lucide-react';
 import { apiRequest, setAuthToken } from '../lib/api';
+import { uploadAdminFileWithChunkFallback } from '../lib/adminUpload';
 import {
   deleteAppUpdateDirectFromSupabaseTable,
   saveAppUpdateDirectToSupabaseTable,
   uploadApkToSupabaseStorageOrServer,
 } from '../lib/appUpdates';
 import { compareAppVersions, CURRENT_APP_VERSION } from '../lib/appVersion';
+import {
+  cloneDefaultCourseModules,
+  COURSE_MODULE_ICON_OPTIONS,
+  PRESET_COURSE_MODULES,
+  sanitizeCourseModuleSlug,
+} from '../lib/courseModules';
 import { saveAuthSessionToken } from '../lib/persistentSession';
 import {
   AdminStudent,
   AdminTab,
   AppUpdateConfig,
   Course,
+  CourseModuleConfig,
+  CourseModuleIconKey,
   FolderItem,
   LiveClassItem,
   MaterialCategory,
@@ -60,11 +72,17 @@ import {
 } from '../types';
 import { AppUpdateModal } from './AppUpdateModal';
 import { StudentAvatar } from './BrandMark';
+import { getModuleIconComponent } from './CourseDashboardScreen';
 import { PullToRefresh } from './PullToRefresh';
 
 interface AdminPanelProps {
   courses: Course[];
   initialTab?: AdminTab;
+  initialMaterialId?: string;
+  initialTestId?: string;
+  initialLiveClassId?: string;
+  initialCategory?: MaterialCategory;
+  initialCourseId?: string;
   onBack: () => void;
   onDataChanged: () => void;
 }
@@ -100,8 +118,10 @@ interface DraftQuestion {
 
 const CATEGORIES: Array<{ value: MaterialCategory; label: string }> = [
   { value: 'lectures', label: 'Lectures' },
+  { value: 'notes', label: 'Notes' },
   { value: 'dpps', label: 'DPPs' },
   { value: 'pyqs', label: 'PYQs' },
+  { value: 'assignments', label: 'Assignments' },
   { value: 'important_questions', label: 'Important Questions' },
   { value: 'revision_materials', label: 'Revision Materials' },
   { value: 'sample_papers', label: 'Sample Papers' },
@@ -159,6 +179,11 @@ function toDatetimeLocalValue(iso?: string): string {
 export const AdminPanel: React.FC<AdminPanelProps> = ({
   courses,
   initialTab = 'content',
+  initialMaterialId,
+  initialTestId,
+  initialLiveClassId,
+  initialCategory,
+  initialCourseId,
   onBack,
   onDataChanged,
 }) => {
@@ -251,6 +276,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   // Students & individual activity state
   const [students, setStudents] = useState<AdminStudent[]>([]);
   const [searchQ, setSearchQ] = useState('');
+  const [presenceFilter, setPresenceFilter] = useState<'all' | 'online' | 'offline'>('all');
   const [studentsCloudSynced, setStudentsCloudSynced] = useState(false);
   const [isSyncingStudents, setIsSyncingStudents] = useState(false);
   const [selectedStudentId, setSelectedStudentId] = useState<string | null>(null);
@@ -271,12 +297,37 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [courseBannerBase64, setCourseBannerBase64] = useState('');
   const [bannerFileKey, setBannerFileKey] = useState(0);
   const [isSavingCourse, setIsSavingCourse] = useState(false);
+  const [courseModulesDraft, setCourseModulesDraft] = useState<CourseModuleConfig[]>(() =>
+    cloneDefaultCourseModules()
+  );
+  const [showCourseModForm, setShowCourseModForm] = useState(false);
+  const [courseModEditingId, setCourseModEditingId] = useState<string | null>(null);
+  const [courseModTitle, setCourseModTitle] = useState('');
+  const [courseModSubtitle, setCourseModSubtitle] = useState('');
+  const [courseModKind, setCourseModKind] = useState<'category' | 'tests'>('category');
+  const [courseModCategory, setCourseModCategory] = useState('');
+  const [courseModIconKey, setCourseModIconKey] = useState<CourseModuleIconKey>('folder');
 
-  // Content upload / edit state
   const [materials, setMaterials] = useState<StudyMaterial[]>([]);
+  useEffect(() => {
+    if (initialMaterialId && materials.length > 0) {
+      const found = materials.find((m) => m.id === initialMaterialId);
+      if (found) {
+        handleEditMaterial(found);
+      }
+    }
+  }, [initialMaterialId, materials]);
   const [editingMaterialId, setEditingMaterialId] = useState<string | null>(null);
-  const [matCourseId, setMatCourseId] = useState('');
-  const [matCategory, setMatCategory] = useState<MaterialCategory>('lectures');
+  const [matCourseId, setMatCourseId] = useState(initialCourseId || '');
+  const [matCategory, setMatCategory] = useState<MaterialCategory>(initialCategory || 'lectures');
+
+  useEffect(() => {
+    if (initialCourseId) setMatCourseId(initialCourseId);
+  }, [initialCourseId]);
+
+  useEffect(() => {
+    if (initialCategory) setMatCategory(initialCategory);
+  }, [initialCategory]);
   const [matSubject, setMatSubject] = useState('');
   const [matTitle, setMatTitle] = useState('');
   const [matDesc, setMatDesc] = useState('');
@@ -286,10 +337,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [matFileUrl, setMatFileUrl] = useState('');
   const [matContentBody, setMatContentBody] = useState('');
   const [matChapter, setMatChapter] = useState(1);
-  const [uploadedBase64, setUploadedBase64] = useState('');
+  const [uploadedFileObj, setUploadedFileObj] = useState<File | null>(null);
+  const [uploadedFileName, setUploadedFileName] = useState('');
   const [uploadedThumbBase64, setUploadedThumbBase64] = useState('');
   const [contentFileKey, setContentFileKey] = useState(0);
+  const [noteFileKey, setNoteFileKey] = useState(0);
   const [isPublishingMaterial, setIsPublishingMaterial] = useState(false);
+  const [uploadProgressLabel, setUploadProgressLabel] = useState('');
   const [materialError, setMaterialError] = useState<string | null>(null);
   const [materialSuccess, setMaterialSuccess] = useState<string | null>(null);
   const [validationErrors, setValidationErrors] = useState<Record<string, string>>({});
@@ -300,7 +354,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [matDownloadFolderId, setMatDownloadFolderId] = useState('');
   const [matAttachedNoteTitle, setMatAttachedNoteTitle] = useState('');
   const [matAttachedNoteFileUrl, setMatAttachedNoteFileUrl] = useState('');
-  const [uploadedNoteBase64, setUploadedNoteBase64] = useState('');
+  const [uploadedNoteFileObj, setUploadedNoteFileObj] = useState<File | null>(null);
+  const [uploadedNoteFileName, setUploadedNoteFileName] = useState('');
   const [modFolderParentId, setModFolderParentId] = useState('');
   const [newModFolderTitle, setNewModFolderTitle] = useState('');
   const [creatingModFolder, setCreatingModFolder] = useState(false);
@@ -336,6 +391,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   // Tests state (create & edit)
   const [tests, setTests] = useState<TestSummary[]>([]);
+  useEffect(() => {
+    if (initialTestId && tests.length > 0) {
+      const found = tests.find((t) => t.id === initialTestId);
+      if (found) {
+        setTab('tests');
+        handleEditTest(found);
+      }
+    }
+  }, [initialTestId, tests]);
   const [testResults, setTestResults] = useState<AdminTestResult[]>([]);
   const [editingTestId, setEditingTestId] = useState<string | null>(null);
   const [testCourseId, setTestCourseId] = useState('');
@@ -350,7 +414,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [testThumbFileKey, setTestThumbFileKey] = useState(0);
   const [testAttachments, setTestAttachments] = useState<TestAttachment[]>([]);
   const [pendingTestFiles, setPendingTestFiles] = useState<
-    Array<{ id: string; name: string; dataUrl: string; mimeType: string; sizeLabel: string }>
+    Array<{ id: string; name: string; file: File; mimeType: string; sizeLabel: string }>
   >([]);
   const [testFilesInputKey, setTestFilesInputKey] = useState(0);
   const [testAttachmentUrlInput, setTestAttachmentUrlInput] = useState('');
@@ -364,9 +428,19 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [qMarks, setQMarks] = useState(4);
   const [draftQuestions, setDraftQuestions] = useState<DraftQuestion[]>([]);
   const [isSavingTest, setIsSavingTest] = useState(false);
+  const [testUploadProgressLabel, setTestUploadProgressLabel] = useState('');
 
   // Live classes state (create & edit)
   const [liveClasses, setLiveClasses] = useState<LiveClassItem[]>([]);
+  useEffect(() => {
+    if (initialLiveClassId && liveClasses.length > 0) {
+      const found = liveClasses.find((lc) => lc.id === initialLiveClassId);
+      if (found) {
+        setTab('live');
+        handleEditLiveClass(found);
+      }
+    }
+  }, [initialLiveClassId, liveClasses]);
   const [editingLiveId, setEditingLiveId] = useState<string | null>(null);
   const [lcCourseId, setLcCourseId] = useState('');
   const [lcTitle, setLcTitle] = useState('');
@@ -464,6 +538,47 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   useEffect(() => {
     loadAll();
   }, []);
+
+  useEffect(() => {
+    if (tab !== 'students') return;
+    let cancelled = false;
+
+    const pollLiveStudents = async () => {
+      if (cancelled || document.visibilityState !== 'visible') return;
+      try {
+        const st = await apiRequest<{ students: AdminStudent[]; cloudSynced?: boolean }>(
+          `/api/admin/students?q=${encodeURIComponent(searchQ)}&live=1`
+        );
+        if (cancelled) return;
+        setStudents(st.students);
+        setStudentsCloudSynced(Boolean(st.cloudSynced));
+        if (selectedStudentId) {
+          const detail = await apiRequest<StudentActivityDetail>(
+            `/api/admin/students/${selectedStudentId}/activity?live=1`
+          ).catch(() => null);
+          if (!cancelled && detail) {
+            setStudentActivity(detail);
+          }
+        }
+      } catch {
+        // ignore transient background poll failure
+      }
+    };
+
+    void pollLiveStudents();
+    const timer = window.setInterval(pollLiveStudents, 6000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void pollLiveStudents();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [tab, searchQ, selectedStudentId]);
 
   useEffect(() => {
     if (courses.length > 0) {
@@ -607,6 +722,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   };
 
+  const resetCourseModInlineForm = () => {
+    setShowCourseModForm(false);
+    setCourseModEditingId(null);
+    setCourseModTitle('');
+    setCourseModSubtitle('');
+    setCourseModKind('category');
+    setCourseModCategory('');
+    setCourseModIconKey('folder');
+  };
+
   const resetCourseForm = () => {
     setEditingCourseId(null);
     setCourseTitle('');
@@ -616,6 +741,97 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setCourseAccessKey('');
     setCourseBannerBase64('');
     setBannerFileKey((k) => k + 1);
+    setCourseModulesDraft(cloneDefaultCourseModules());
+    resetCourseModInlineForm();
+  };
+
+  const handleOpenAddCourseModForm = () => {
+    setCourseModEditingId(null);
+    setCourseModTitle('');
+    setCourseModSubtitle('');
+    setCourseModKind('category');
+    setCourseModCategory('');
+    setCourseModIconKey('folder');
+    setShowCourseModForm(true);
+  };
+
+  const handleEditCourseModItem = (mod: CourseModuleConfig) => {
+    setCourseModEditingId(mod.id);
+    setCourseModTitle(mod.title);
+    setCourseModSubtitle(mod.subtitle);
+    setCourseModKind(mod.kind);
+    setCourseModCategory(mod.category);
+    setCourseModIconKey((mod.iconKey as CourseModuleIconKey) || 'folder');
+    setShowCourseModForm(true);
+  };
+
+  const handleSaveCourseModItem = () => {
+    const cleanTitle = courseModTitle.trim().slice(0, 60);
+    if (!cleanTitle) {
+      setError('Module title is required.');
+      return;
+    }
+    const resolvedCategory =
+      courseModKind === 'tests' ? 'tests' : sanitizeCourseModuleSlug(courseModCategory.trim() || cleanTitle);
+    const cleanSubtitle =
+      courseModSubtitle.trim().slice(0, 80) ||
+      (courseModKind === 'tests' ? 'Timed evaluation tests' : 'Course study materials');
+
+    if (courseModEditingId) {
+      setCourseModulesDraft((prev) =>
+        prev.map((m) =>
+          m.id === courseModEditingId
+            ? {
+                ...m,
+                title: cleanTitle,
+                subtitle: cleanSubtitle,
+                kind: courseModKind,
+                category: resolvedCategory,
+                iconKey: courseModIconKey,
+              }
+            : m
+        )
+      );
+    } else {
+      setCourseModulesDraft((prev) => {
+        const ids = new Set(prev.map((m) => m.id));
+        let nextId = `mod_${resolvedCategory}`;
+        let suffix = 2;
+        while (ids.has(nextId)) {
+          nextId = `mod_${resolvedCategory}_${suffix++}`;
+        }
+        return [
+          ...prev,
+          {
+            id: nextId,
+            title: cleanTitle,
+            subtitle: cleanSubtitle,
+            kind: courseModKind,
+            category: resolvedCategory,
+            iconKey: courseModIconKey,
+          },
+        ];
+      });
+    }
+    resetCourseModInlineForm();
+  };
+
+  const handleMoveCourseMod = (index: number, delta: -1 | 1) => {
+    setCourseModulesDraft((prev) => {
+      const target = index + delta;
+      if (target < 0 || target >= prev.length) return prev;
+      const copy = [...prev];
+      const [moved] = copy.splice(index, 1);
+      copy.splice(target, 0, moved);
+      return copy;
+    });
+  };
+
+  const handleRemoveCourseMod = (modId: string) => {
+    setCourseModulesDraft((prev) => prev.filter((m) => m.id !== modId));
+    if (courseModEditingId === modId) {
+      resetCourseModInlineForm();
+    }
   };
 
   const readImageDataUrl = (e: React.ChangeEvent<HTMLInputElement>, onLoaded: (url: string) => void) => {
@@ -647,6 +863,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         academicSession: courseSession,
         description: courseDesc,
         accessKey: courseAccessKey.trim(),
+        modules: courseModulesDraft,
         ...(courseBannerBase64 ? { uploadedBannerBase64: courseBannerBase64 } : {}),
       };
       if (editingCourseId) {
@@ -700,6 +917,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setCourseAccessKey(c.access_key || '');
     setCourseBannerBase64('');
     setBannerFileKey((k) => k + 1);
+    setCourseModulesDraft(
+      Array.isArray(c.modules) ? c.modules.map((m) => ({ ...m })) : cloneDefaultCourseModules()
+    );
+    resetCourseModInlineForm();
     setError(null);
     setFeedback(null);
   };
@@ -724,16 +945,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0];
     if (!f) return;
-    if (f.size > 35 * 1024 * 1024) {
-      setMaterialError('Uploaded file must be under 35 MB.');
-      setError('Uploaded file must be under 35 MB.');
+    if (f.size === 0) {
+      setMaterialError('Selected file is empty.');
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') setUploadedBase64(reader.result);
-    };
-    reader.readAsDataURL(f);
+    if (f.size > 50 * 1024 * 1024) {
+      setMaterialError('Uploaded file must be under 50 MB.');
+      setError('Uploaded file must be under 50 MB.');
+      return;
+    }
+    setMaterialError(null);
+    setUploadedFileObj(f);
+    setUploadedFileName(f.name);
   };
 
   const handleThumbnailUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -754,18 +977,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const handleNoteFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0];
     if (!f) return;
-    if (f.size > 35 * 1024 * 1024) {
-      setMaterialError('Attached note file must be under 35 MB.');
+    if (f.size === 0) {
+      setMaterialError('Attached note file is empty.');
+      return;
+    }
+    if (f.size > 50 * 1024 * 1024) {
+      setMaterialError('Attached note file must be under 50 MB.');
+      setError('Attached note file must be under 50 MB.');
       return;
     }
     if (!matAttachedNoteTitle.trim()) {
       setMatAttachedNoteTitle(f.name.replace(/\.[^.]+$/, ''));
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') setUploadedNoteBase64(reader.result);
-    };
-    reader.readAsDataURL(f);
+    setMaterialError(null);
+    setUploadedNoteFileObj(f);
+    setUploadedNoteFileName(f.name);
   };
 
   const handleCreateModuleFolder = async () => {
@@ -883,10 +1109,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setMatDownloadFolderId('');
     setMatAttachedNoteTitle('');
     setMatAttachedNoteFileUrl('');
-    setUploadedBase64('');
+    setUploadedFileObj(null);
+    setUploadedFileName('');
     setUploadedThumbBase64('');
-    setUploadedNoteBase64('');
+    setUploadedNoteFileObj(null);
+    setUploadedNoteFileName('');
     setContentFileKey((k) => k + 1);
+    setNoteFileKey((k) => k + 1);
+    setUploadProgressLabel('');
     setValidationErrors({});
   };
 
@@ -909,10 +1139,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setMatDownloadFolderId(m.download_folder_id || '');
     setMatAttachedNoteTitle(m.attached_note_title || '');
     setMatAttachedNoteFileUrl(m.attached_note_file_url || '');
-    setUploadedBase64('');
+    setUploadedFileObj(null);
+    setUploadedFileName('');
     setUploadedThumbBase64('');
-    setUploadedNoteBase64('');
+    setUploadedNoteFileObj(null);
+    setUploadedNoteFileName('');
     setContentFileKey((k) => k + 1);
+    setNoteFileKey((k) => k + 1);
+    setUploadProgressLabel('');
     setValidationErrors({});
     setMaterialError(null);
     setMaterialSuccess(null);
@@ -942,11 +1176,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
 
     if (matCategory === 'lectures') {
-      if (!trimmedVideoUrl && !uploadedBase64 && !matContentBody.trim()) {
+      if (!trimmedVideoUrl && !uploadedFileObj && !matContentBody.trim()) {
         errors.videoUrl = 'Please provide a Video URL (HLS .m3u8, YouTube, Drive, MP4) or upload a video file.';
       }
     } else {
-      if (!trimmedFileUrl && !uploadedBase64 && !matContentBody.trim()) {
+      if (!trimmedFileUrl && !uploadedFileObj && !matContentBody.trim()) {
         errors.fileUrl = 'Please provide a PDF URL, upload a file, or write lesson points/notes.';
       }
     }
@@ -965,6 +1199,41 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         matCategory === 'lectures' && Number(matDurationMins) > 0 ? Math.round(Number(matDurationMins) * 60) : 0;
       const targetCourseId = matCourseId || (courses.length > 0 ? courses[0].id : '');
 
+      let resolvedVideoUrl = trimmedVideoUrl;
+      let resolvedFileUrl = trimmedFileUrl;
+      let resolvedFileSizeLabel: string | undefined;
+      let resolvedAttachedNoteTitle = matCategory === 'lectures' ? matAttachedNoteTitle.trim() : '';
+      let resolvedAttachedNoteFileUrl = matCategory === 'lectures' ? matAttachedNoteFileUrl.trim() : '';
+
+      if (uploadedFileObj) {
+        setUploadProgressLabel(`Uploading ${uploadedFileObj.name}... 0%`);
+        const uploaded = await uploadAdminFileWithChunkFallback(uploadedFileObj, {
+          onProgress: (pct) => setUploadProgressLabel(`Uploading ${uploadedFileObj.name}... ${pct}%`),
+        });
+        const isVideoAsset =
+          uploaded.contentType.startsWith('video/') ||
+          /\.(mp4|webm|mov|m4v|mkv|m3u8)(\?|$)/i.test(uploadedFileObj.name);
+        if (isVideoAsset) {
+          resolvedVideoUrl = uploaded.publicUrl;
+        } else {
+          resolvedFileUrl = uploaded.publicUrl;
+        }
+        resolvedFileSizeLabel = uploaded.fileSizeLabel;
+      }
+
+      if (matCategory === 'lectures' && uploadedNoteFileObj) {
+        setUploadProgressLabel('Uploading attached notes... 0%');
+        const uploadedNote = await uploadAdminFileWithChunkFallback(uploadedNoteFileObj, {
+          onProgress: (pct) => setUploadProgressLabel(`Uploading attached notes... ${pct}%`),
+        });
+        resolvedAttachedNoteFileUrl = uploadedNote.publicUrl;
+        if (!resolvedAttachedNoteTitle) {
+          resolvedAttachedNoteTitle = `${trimmedTitle} Notes`;
+        }
+      }
+
+      setUploadProgressLabel(editingMaterialId ? 'Saving changes...' : 'Publishing to cloud...');
+
       const payload = {
         courseId: targetCourseId,
         category: matCategory,
@@ -973,17 +1242,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         description: matDesc.trim(),
         teacherName: matTeacher.trim(),
         durationSeconds,
-        videoUrl: trimmedVideoUrl,
-        fileUrl: trimmedFileUrl,
+        videoUrl: resolvedVideoUrl,
+        fileUrl: resolvedFileUrl,
+        ...(resolvedFileSizeLabel ? { fileSizeLabel: resolvedFileSizeLabel } : {}),
         contentBody: matContentBody.trim(),
         chapterNumber: matChapter,
         folderId: matFolderId,
         downloadFolderId: matDownloadFolderId,
-        attachedNoteTitle: matCategory === 'lectures' ? matAttachedNoteTitle.trim() : '',
-        attachedNoteFileUrl: matCategory === 'lectures' ? matAttachedNoteFileUrl.trim() : '',
-        ...(uploadedBase64 ? { uploadedFileBase64: uploadedBase64 } : {}),
+        attachedNoteTitle: resolvedAttachedNoteTitle,
+        attachedNoteFileUrl: resolvedAttachedNoteFileUrl,
         ...(uploadedThumbBase64 ? { uploadedThumbnailBase64: uploadedThumbBase64 } : {}),
-        ...(matCategory === 'lectures' && uploadedNoteBase64 ? { uploadedNoteBase64 } : {}),
       };
 
       const res = editingMaterialId
@@ -1016,6 +1284,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       setMaterialError(msg);
       reportError(err, msg);
     } finally {
+      setUploadProgressLabel('');
       setIsPublishingMaterial(false);
     }
   };
@@ -1071,32 +1340,27 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     if (!fileList || fileList.length === 0) return;
     const files = Array.from(fileList);
     setError(null);
+    const nextPending: Array<{ id: string; name: string; file: File; mimeType: string; sizeLabel: string }> = [];
     for (const file of files) {
-      if (file.size > 25 * 1024 * 1024) {
-        setError(`"${file.name}" exceeds the 25 MB upload limit.`);
+      if (file.size === 0) continue;
+      if (file.size > 50 * 1024 * 1024) {
+        setError(`"${file.name}" exceeds the 50 MB upload limit.`);
         continue;
       }
       const sizeLabel =
         file.size >= 1024 * 1024
           ? `${(file.size / (1024 * 1024)).toFixed(1)} MB`
           : `${Math.max(1, Math.round(file.size / 1024))} KB`;
-      const reader = new FileReader();
-      reader.onload = () => {
-        if (typeof reader.result === 'string') {
-          const dataUrl = reader.result;
-          setPendingTestFiles((prev) => [
-            ...prev,
-            {
-              id: `pending_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-              name: file.name,
-              dataUrl,
-              mimeType: file.type || 'application/octet-stream',
-              sizeLabel,
-            },
-          ]);
-        }
-      };
-      reader.readAsDataURL(file);
+      nextPending.push({
+        id: `pending_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        name: file.name,
+        file,
+        mimeType: file.type || 'application/octet-stream',
+        sizeLabel,
+      });
+    }
+    if (nextPending.length > 0) {
+      setPendingTestFiles((prev) => [...prev, ...nextPending]);
     }
     setTestFilesInputKey((k) => k + 1);
   };
@@ -1203,6 +1467,24 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
     setIsSavingTest(true);
     try {
+      const uploadedAttachments: TestAttachment[] = [];
+      for (let i = 0; i < pendingTestFiles.length; i += 1) {
+        const pf = pendingTestFiles[i];
+        setTestUploadProgressLabel(`Uploading ${pf.name}... 0%`);
+        const uploaded = await uploadAdminFileWithChunkFallback(pf.file, {
+          onProgress: (pct) => setTestUploadProgressLabel(`Uploading ${pf.name}... ${pct}%`),
+        });
+        uploadedAttachments.push({
+          id: pf.id.replace(/^pending_/, 'attf_'),
+          name: pf.name,
+          url: uploaded.publicUrl,
+          mimeType: uploaded.contentType || pf.mimeType,
+          sizeLabel: pf.sizeLabel,
+        });
+      }
+
+      setTestUploadProgressLabel(editingTestId ? 'Saving test changes...' : 'Publishing test...');
+      const mergedAttachments = [...testAttachments, ...uploadedAttachments];
       const parsedManualMarks = testTotalMarks.trim() ? Number(testTotalMarks) : 0;
       const payload = {
         courseId: testCourseId,
@@ -1212,13 +1494,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         durationMinutes: testDuration,
         scheduledDate: testDate,
         questions: draftQuestions,
-        attachments: testAttachments,
-        uploadedFiles: pendingTestFiles.map(({ name, dataUrl, mimeType, sizeLabel }) => ({
-          name,
-          dataUrl,
-          mimeType,
-          sizeLabel,
-        })),
+        attachments: mergedAttachments,
+        uploadedFiles: [],
         ...(draftQuestions.length === 0
           ? { totalMarks: Number.isFinite(parsedManualMarks) && parsedManualMarks >= 0 ? parsedManualMarks : 0 }
           : {}),
@@ -1244,6 +1521,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     } catch (err) {
       reportError(err, 'Failed to save test.');
     } finally {
+      setTestUploadProgressLabel('');
       setIsSavingTest(false);
     }
   };
@@ -1690,13 +1968,29 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                 {studentActivity.student.full_name}
                               </h2>
                               <span
+                                className={`text-[10px] font-bold px-2 py-0.5 rounded-md inline-flex items-center gap-1.5 ${
+                                  studentActivity.student.is_online
+                                    ? 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/40'
+                                    : 'bg-white/10 text-slate-300 border border-white/15'
+                                }`}
+                              >
+                                <span
+                                  className={`w-1.5 h-1.5 rounded-sm ${
+                                    studentActivity.student.is_online
+                                      ? 'bg-emerald-400 animate-pulse'
+                                      : 'bg-slate-400'
+                                  }`}
+                                />
+                                <span>{studentActivity.student.is_online ? 'Active Now' : 'Inactive'}</span>
+                              </span>
+                              <span
                                 className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
                                   studentActivity.student.is_active === 1
                                     ? 'bg-emerald-500/20 text-emerald-300'
                                     : 'bg-red-500/20 text-red-300'
                                 }`}
                               >
-                                {studentActivity.student.is_active === 1 ? 'Active' : 'Suspended'}
+                                {studentActivity.student.is_active === 1 ? 'Account Active' : 'Suspended'}
                               </span>
                               <span
                                 className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
@@ -1722,6 +2016,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                 ? studentActivity.student.batch_name
                                 : 'Abhay Batch'} · Class {studentActivity.student.class_name} · Joined{' '}
                               {new Date(studentActivity.student.created_at).toLocaleDateString()}
+                            </div>
+                            <div className="text-[11px] mt-1 font-medium">
+                              {studentActivity.student.is_online ? (
+                                <span className="text-emerald-300">
+                                  Live on App · {studentActivity.student.presence_activity || 'Using App'}
+                                </span>
+                              ) : (
+                                <span className="text-slate-400">
+                                  Inactive on App
+                                  {studentActivity.student.presence_updated_at
+                                    ? ` · Last active ${new Date(studentActivity.student.presence_updated_at).toLocaleString()}`
+                                    : ''}
+                                </span>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -2223,100 +2531,176 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </div>
 
                 <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
-                  <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-display text-sm font-bold text-[#0A192F] dark:text-white">
-                      Registered Students — Individual Activity ({students.length})
-                    </span>
-                    <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                      {studentsCloudSynced ? 'Synced with Supabase' : 'Individual Student Records'}
-                    </span>
-                  </div>
-                  {students.length === 0 ? (
-                    <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">No students registered yet.</div>
-                  ) : (
-                    <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {students.map((s) => (
-                        <div key={s.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                          <div className="flex items-start gap-3 min-w-0 flex-1">
-                            <StudentAvatar fullName={s.full_name} avatarUrl={s.avatar_url} size="md" />
-                            <div className="min-w-0 flex-1 space-y-1.5">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className="font-semibold text-sm text-[#0A192F] dark:text-white break-words">{s.full_name}</span>
-                                <span
-                                  className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
-                                    s.is_active === 1
-                                      ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
-                                      : 'bg-red-50 dark:bg-red-950/60 text-red-700 dark:text-red-300'
-                                  }`}
-                                >
-                                  {s.is_active === 1 ? 'Active' : 'Suspended'}
-                                </span>
-                                <span
-                                  className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
-                                    s.batch_unlocked === 1
-                                      ? 'bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300'
-                                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                                  }`}
-                                >
-                                  {s.batch_unlocked === 1 ? 'Unlocked' : 'Locked'}
-                                </span>
-                              </div>
-                              <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums break-all">
-                                {s.student_code} · +91 {s.mobile} {s.email ? `· ${s.email}` : ''}
-                              </div>
-                              <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px] tabular-nums">
-                                <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-medium">
-                                  Lectures Watched: {s.watched_lectures_count ?? s.completed_lectures} ({s.completed_lectures} done)
-                                </span>
-                                <span className="px-2 py-0.5 rounded-md bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 font-medium">
-                                  Tests Attempted: {s.test_attempts_count} ({s.avg_test_score_percent ?? 0}% avg)
-                                </span>
-                                <span className="px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 font-medium">
-                                  DPPs Completed: {s.completed_dpps_count ?? 0}
-                                </span>
-                                {(s.total_tickets_count ?? 0) > 0 && (
-                                  <span
-                                    className={`px-2 py-0.5 rounded-md font-semibold ${
-                                      (s.open_tickets_count ?? 0) > 0
-                                        ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800'
-                                        : 'bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800'
-                                    }`}
-                                  >
-                                    {(s.open_tickets_count ?? 0) > 0
-                                      ? `${s.open_tickets_count} Active Ticket${s.open_tickets_count === 1 ? '' : 's'}`
-                                      : `${s.total_tickets_count} Ticket${s.total_tickets_count === 1 ? '' : 's'} Solved`}
-                                  </span>
-                                )}
-                              </div>
+                  {(() => {
+                    const onlineCount = students.filter((s) => Boolean(s.is_online)).length;
+                    const inactiveCount = students.length - onlineCount;
+                    const visibleStudents = students.filter((s) => {
+                      if (presenceFilter === 'online') return Boolean(s.is_online);
+                      if (presenceFilter === 'offline') return !s.is_online;
+                      return true;
+                    });
+                    return (
+                      <>
+                        <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2.5">
+                          <div>
+                            <span className="font-display text-sm font-bold text-[#0A192F] dark:text-white">
+                              Registered Students — Individual Activity ({visibleStudents.length})
+                            </span>
+                            <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mt-0.5">
+                              Live App Presence · {onlineCount} active in foreground · {inactiveCount} inactive
                             </div>
                           </div>
-
-                          <div className="flex flex-wrap items-center gap-2 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => openStudentActivity(s.id)}
-                              className="min-h-[38px] px-3.5 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold flex items-center gap-1.5"
-                            >
-                              <Eye className="w-3.5 h-3.5" />
-                              <span>View Details &amp; Activity</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busyId === s.id}
-                              onClick={() => toggleStudentStatus(s)}
-                              className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold border disabled:opacity-50 ${
-                                s.is_active === 1
-                                  ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
-                                  : 'bg-red-50 dark:bg-red-950/50 border-red-200 dark:border-red-800 text-red-700 dark:text-red-300'
-                              }`}
-                            >
-                              {s.is_active === 1 ? 'Suspend' : 'Activate'}
-                            </button>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {[
+                              { id: 'all' as const, label: `All (${students.length})` },
+                              { id: 'online' as const, label: `Active Now (${onlineCount})` },
+                              { id: 'offline' as const, label: `Inactive (${inactiveCount})` },
+                            ].map((opt) => (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => setPresenceFilter(opt.id)}
+                                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition inline-flex items-center gap-1.5 ${
+                                  presenceFilter === opt.id
+                                    ? 'bg-[#0A192F] text-amber-400 border-[#0A192F] dark:border-amber-400'
+                                    : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-slate-300'
+                                }`}
+                              >
+                                {opt.id === 'online' && (
+                                  <span className="w-1.5 h-1.5 rounded-sm bg-emerald-500" />
+                                )}
+                                <span>{opt.label}</span>
+                              </button>
+                            ))}
+                            <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 ml-1">
+                              {studentsCloudSynced ? '· Synced' : ''}
+                            </span>
                           </div>
                         </div>
-                      ))}
-                    </div>
-                  )}
+                        {visibleStudents.length === 0 ? (
+                          <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                            {students.length === 0
+                              ? 'No students registered yet.'
+                              : presenceFilter === 'online'
+                                ? 'No students are currently active on the app.'
+                                : 'No inactive students match your filter.'}
+                          </div>
+                        ) : (
+                          <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                            {visibleStudents.map((s) => (
+                              <div key={s.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                <div className="flex items-start gap-3 min-w-0 flex-1">
+                                  <StudentAvatar fullName={s.full_name} avatarUrl={s.avatar_url} size="md" />
+                                  <div className="min-w-0 flex-1 space-y-1.5">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <span className="font-semibold text-sm text-[#0A192F] dark:text-white break-words">{s.full_name}</span>
+                                      <span
+                                        className={`text-[10px] font-bold px-2 py-0.5 rounded-md inline-flex items-center gap-1.5 border ${
+                                          s.is_online
+                                            ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                                            : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-700'
+                                        }`}
+                                      >
+                                        <span
+                                          className={`w-1.5 h-1.5 rounded-sm ${
+                                            s.is_online ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
+                                          }`}
+                                        />
+                                        <span>{s.is_online ? 'Active Now' : 'Inactive'}</span>
+                                      </span>
+                                      <span
+                                        className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
+                                          s.is_active === 1
+                                            ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                                            : 'bg-red-50 dark:bg-red-950/60 text-red-700 dark:text-red-300'
+                                        }`}
+                                      >
+                                        {s.is_active === 1 ? 'Account Active' : 'Suspended'}
+                                      </span>
+                                      <span
+                                        className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
+                                          s.batch_unlocked === 1
+                                            ? 'bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300'
+                                            : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                                        }`}
+                                      >
+                                        {s.batch_unlocked === 1 ? 'Unlocked' : 'Locked'}
+                                      </span>
+                                    </div>
+                                    <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums break-all">
+                                      {s.student_code} · +91 {s.mobile} {s.email ? `· ${s.email}` : ''}
+                                    </div>
+                                    <div className="text-[11px] font-medium">
+                                      {s.is_online ? (
+                                        <span className="text-emerald-700 dark:text-emerald-400">
+                                          Using App · {s.presence_activity || 'Active in foreground'}
+                                        </span>
+                                      ) : s.presence_updated_at ? (
+                                        <span className="text-slate-500 dark:text-slate-400">
+                                          Background / Offline · Last active {new Date(s.presence_updated_at).toLocaleString()}
+                                        </span>
+                                      ) : (
+                                        <span className="text-slate-500 dark:text-slate-400">
+                                          Background / Offline
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px] tabular-nums">
+                                      <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-medium">
+                                        Lectures Watched: {s.watched_lectures_count ?? s.completed_lectures} ({s.completed_lectures} done)
+                                      </span>
+                                      <span className="px-2 py-0.5 rounded-md bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 font-medium">
+                                        Tests Attempted: {s.test_attempts_count} ({s.avg_test_score_percent ?? 0}% avg)
+                                      </span>
+                                      <span className="px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 font-medium">
+                                        DPPs Completed: {s.completed_dpps_count ?? 0}
+                                      </span>
+                                      {(s.total_tickets_count ?? 0) > 0 && (
+                                        <span
+                                          className={`px-2 py-0.5 rounded-md font-semibold ${
+                                            (s.open_tickets_count ?? 0) > 0
+                                              ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800'
+                                              : 'bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800'
+                                          }`}
+                                        >
+                                          {(s.open_tickets_count ?? 0) > 0
+                                            ? `${s.open_tickets_count} Active Ticket${s.open_tickets_count === 1 ? '' : 's'}`
+                                            : `${s.total_tickets_count} Ticket${s.total_tickets_count === 1 ? '' : 's'} Solved`}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => openStudentActivity(s.id)}
+                                    className="min-h-[38px] px-3.5 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold flex items-center gap-1.5"
+                                  >
+                                    <Eye className="w-3.5 h-3.5" />
+                                    <span>View Details &amp; Activity</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busyId === s.id}
+                                    onClick={() => toggleStudentStatus(s)}
+                                    className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold border disabled:opacity-50 ${
+                                      s.is_active === 1
+                                        ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                                        : 'bg-red-50 dark:bg-red-950/50 border-red-200 dark:border-red-800 text-red-700 dark:text-red-300'
+                                    }`}
+                                  >
+                                    {s.is_active === 1 ? 'Suspend' : 'Activate'}
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
                 </div>
               </>
             )}
@@ -2415,6 +2799,209 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   className="w-full max-w-full text-xs text-slate-600 dark:text-slate-300 file:mr-2.5 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-[#0A192F] file:text-white file:text-xs file:font-semibold"
                 />
               </div>
+
+              {/* Course Modules Editor */}
+              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-bold text-[#0A192F] dark:text-white">
+                      Course Modules ({courseModulesDraft.length})
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Add, rename, reorder, or remove modules inside this course.
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleOpenAddCourseModForm}
+                      className="px-2.5 py-1.5 rounded-lg bg-[#0A192F] dark:bg-amber-400 text-amber-400 dark:text-[#0A192F] text-[11px] font-bold inline-flex items-center gap-1"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>Add Module</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCourseModulesDraft(cloneDefaultCourseModules())}
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 text-[11px] font-semibold inline-flex items-center gap-1"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Defaults</span>
+                    </button>
+                  </div>
+                </div>
+
+                {showCourseModForm && (
+                  <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-600/50 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-[#0A192F] dark:text-white">
+                        {courseModEditingId ? 'Edit Module' : 'New Module'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={resetCourseModInlineForm}
+                        className="p-1 text-slate-400 hover:text-slate-700"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    {!courseModEditingId && (
+                      <div className="flex flex-wrap gap-1">
+                        {PRESET_COURSE_MODULES.filter(
+                          (p) => !courseModulesDraft.some((existing) => existing.category === p.category)
+                        ).map((preset) => (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => {
+                              setCourseModTitle(preset.title);
+                              setCourseModSubtitle(preset.subtitle);
+                              setCourseModKind(preset.kind);
+                              setCourseModCategory(preset.category);
+                              setCourseModIconKey((preset.iconKey as CourseModuleIconKey) || 'folder');
+                            }}
+                            className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 hover:bg-amber-100 dark:hover:bg-amber-950/60 text-[10px] font-semibold text-slate-700 dark:text-slate-200"
+                          >
+                            + {preset.title}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <div className="grid sm:grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        value={courseModTitle}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setCourseModTitle(val);
+                          if (!courseModEditingId && courseModKind === 'category') {
+                            setCourseModCategory(sanitizeCourseModuleSlug(val));
+                          }
+                        }}
+                        placeholder="Module name (e.g. DPPs, Mind Maps)"
+                        className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-xs"
+                      />
+                      <input
+                        type="text"
+                        value={courseModSubtitle}
+                        onChange={(e) => setCourseModSubtitle(e.target.value)}
+                        placeholder="Short subtitle"
+                        className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-xs"
+                      />
+                    </div>
+                    <div className="grid sm:grid-cols-2 gap-2">
+                      <select
+                        value={courseModKind}
+                        onChange={(e) => {
+                          const nextKind = e.target.value === 'tests' ? 'tests' : 'category';
+                          setCourseModKind(nextKind);
+                          if (nextKind === 'tests') {
+                            setCourseModCategory('tests');
+                            setCourseModIconKey('clipboard_list');
+                          }
+                        }}
+                        className="h-9 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-xs"
+                      >
+                        <option value="category">Study Materials Category</option>
+                        <option value="tests">Timed Tests Section</option>
+                      </select>
+                      <select
+                        value={courseModIconKey}
+                        onChange={(e) => setCourseModIconKey(e.target.value as CourseModuleIconKey)}
+                        className="h-9 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-xs"
+                      >
+                        {COURSE_MODULE_ICON_OPTIONS.map((opt) => (
+                          <option key={opt.key} value={opt.key}>
+                            Icon: {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={resetCourseModInlineForm}
+                        className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-semibold"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleSaveCourseModItem}
+                        className="px-3 py-1.5 rounded-lg bg-[#0A192F] dark:bg-amber-400 text-amber-400 dark:text-[#0A192F] text-[11px] font-bold"
+                      >
+                        {courseModEditingId ? 'Apply Change' : 'Add to Course'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {courseModulesDraft.length === 0 ? (
+                  <div className="p-4 text-center text-[11px] text-slate-500 dark:text-slate-400 border border-dashed border-slate-300 dark:border-slate-700 rounded-xl">
+                    No modules in this course. Click "Add Module" or "Defaults" to add modules.
+                  </div>
+                ) : (
+                  <div className="max-h-60 overflow-y-auto divide-y divide-slate-200 dark:divide-slate-700 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
+                    {courseModulesDraft.map((mod, idx) => {
+                      const ModIcon = getModuleIconComponent(mod.iconKey);
+                      return (
+                        <div key={mod.id} className="px-3 py-2 flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="w-7 h-7 rounded-lg bg-[#0A192F] text-amber-400 flex items-center justify-center shrink-0">
+                              <ModIcon className="w-3.5 h-3.5" />
+                            </div>
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-[#0A192F] dark:text-white truncate">
+                                {mod.title}
+                              </div>
+                              <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                                {mod.subtitle} · {mod.kind === 'tests' ? 'Tests' : mod.category}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              disabled={idx === 0}
+                              onClick={() => handleMoveCourseMod(idx, -1)}
+                              aria-label="Move module up"
+                              className="p-1 rounded text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30"
+                            >
+                              <ArrowUp className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={idx === courseModulesDraft.length - 1}
+                              onClick={() => handleMoveCourseMod(idx, 1)}
+                              aria-label="Move module down"
+                              className="p-1 rounded text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30"
+                            >
+                              <ArrowDown className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleEditCourseModItem(mod)}
+                              aria-label="Edit module"
+                              className="p-1 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveCourseMod(mod.id)}
+                              aria-label="Remove module"
+                              className="p-1 rounded text-red-600 hover:bg-red-50 dark:hover:bg-red-950/50"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
               <button
                 type="submit"
                 disabled={isSavingCourse}
@@ -2463,6 +3050,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               <span>Free Course</span>
                             </span>
                           )}
+                          <span className="inline-flex items-center text-[10px] font-bold px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+                            {Array.isArray(c.modules) ? c.modules.length : 9} Modules
+                          </span>
                         </div>
                         <div className="text-sm font-bold text-[#0A192F] dark:text-white break-words mt-0.5">{c.title}</div>
                         {c.description && (
@@ -2590,11 +3180,32 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     }}
                     className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-sm bg-white dark:bg-slate-800 dark:text-white font-medium"
                   >
-                    {CATEGORIES.map((c) => (
-                      <option key={c.value} value={c.value}>
-                        {c.label}
-                      </option>
-                    ))}
+                    {(() => {
+                      const merged = [...CATEGORIES];
+                      const seen = new Set<string>(merged.map((c) => c.value));
+                      const sourceCourses = matCourseId
+                        ? courses.filter((c) => c.id === matCourseId)
+                        : courses;
+                      for (const crs of sourceCourses) {
+                        for (const mod of crs.modules || []) {
+                          if (mod.kind === 'category' && mod.category && !seen.has(mod.category)) {
+                            seen.add(mod.category);
+                            merged.push({ value: mod.category as MaterialCategory, label: mod.title });
+                          }
+                        }
+                      }
+                      if (matCategory && !seen.has(matCategory)) {
+                        merged.push({
+                          value: matCategory,
+                          label: matCategory.replace(/_/g, ' '),
+                        });
+                      }
+                      return merged.map((c) => (
+                        <option key={c.value} value={c.value}>
+                          {c.label}
+                        </option>
+                      ));
+                    })()}
                   </select>
                 </div>
                 <div className="min-w-0">
@@ -2638,7 +3249,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     onChange={(e) => setMatFolderId(e.target.value)}
                     className="w-full min-w-0 h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs bg-white dark:bg-slate-900 dark:text-white"
                   >
-                    <option value="">Root (Top Level of {CATEGORIES.find((c) => c.value === matCategory)?.label})</option>
+                    <option value="">
+                      Root (Top Level of{' '}
+                      {CATEGORIES.find((c) => c.value === matCategory)?.label ||
+                        courses
+                          .flatMap((c) => c.modules || [])
+                          .find((m) => m.category === matCategory)?.title ||
+                        matCategory.replace(/_/g, ' ')}
+                      )
+                    </option>
                     {buildFolderTreeOptions(adminFolders).map((opt) => (
                       <option key={opt.id} value={opt.id}>
                         {opt.label}
@@ -2777,7 +3396,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               {matCategory === 'lectures' ? (
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Video URL {uploadedBase64 ? '(Optional when file uploaded)' : '*'}
+                    Video URL {uploadedFileObj ? '(Optional when file uploaded)' : '*'}
                   </label>
                   <input
                     type="text"
@@ -2802,7 +3421,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               ) : (
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    PDF / Resource URL {uploadedBase64 || matContentBody.trim() ? '(Optional)' : '*'}
+                    PDF / Resource URL {uploadedFileObj || matContentBody.trim() ? '(Optional)' : '*'}
                   </label>
                   <input
                     type="text"
@@ -2828,12 +3447,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
               <div className="min-w-0">
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Optional File Upload (PDF or Video: MP4, WebM, MOV, M4V)
+                  Optional File Upload (PDF, Docs, Images, or Video up to 50 MB)
                 </label>
                 <input
                   key={`file-${contentFileKey}`}
                   type="file"
-                  accept="application/pdf,video/mp4,video/webm,video/quicktime,video/x-m4v,video/ogg,.mp4,.webm,.mov,.m4v,.ogg,.pdf"
+                  accept=".pdf,.png,.jpg,.jpeg,.webp,.doc,.docx,.ppt,.pptx,.txt,.mp4,.webm,.mov,.m4v,.mkv,.m3u8,application/pdf,image/*,video/*,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.ms-powerpoint,application/vnd.openxmlformats-officedocument.presentationml.presentation,text/plain"
                   onChange={(e) => {
                     handleFileUpload(e);
                     if (validationErrors.videoUrl || validationErrors.fileUrl) {
@@ -2842,6 +3461,25 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   }}
                   className="w-full max-w-full text-xs text-slate-600 dark:text-slate-300 file:mr-2.5 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-[#0A192F] file:text-white file:text-xs file:font-semibold"
                 />
+                {uploadedFileObj && (
+                  <div className="mt-1.5 flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                    <span className="truncate">
+                      File ready: {uploadedFileName || uploadedFileObj.name} (
+                      {Math.max(0.1, Number((uploadedFileObj.size / (1024 * 1024)).toFixed(1)))} MB)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUploadedFileObj(null);
+                        setUploadedFileName('');
+                        setContentFileKey((k) => k + 1);
+                      }}
+                      className="text-red-600 dark:text-red-400 hover:underline shrink-0"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                )}
               </div>
 
               {matCategory === 'lectures' && (
@@ -2866,13 +3504,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         <Paperclip className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
                         <span>Attach Notes to This Lecture (Optional)</span>
                       </div>
-                      {(matAttachedNoteTitle || matAttachedNoteFileUrl || uploadedNoteBase64) && (
+                      {(matAttachedNoteTitle || matAttachedNoteFileUrl || uploadedNoteFileObj) && (
                         <button
                           type="button"
                           onClick={() => {
                             setMatAttachedNoteTitle('');
                             setMatAttachedNoteFileUrl('');
-                            setUploadedNoteBase64('');
+                            setUploadedNoteFileObj(null);
+                            setUploadedNoteFileName('');
+                            setNoteFileKey((k) => k + 1);
                           }}
                           className="text-[11px] font-semibold text-red-600 hover:underline"
                         >
@@ -2898,15 +3538,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       className="w-full h-10 px-3 rounded-lg border border-amber-200 dark:border-slate-700 bg-white dark:bg-slate-900 dark:text-white text-xs"
                     />
                     <input
-                      key={`note-${contentFileKey}`}
+                      key={`note-${noteFileKey}`}
                       type="file"
-                      accept="application/pdf,.pdf"
+                      accept="application/pdf,.pdf,.doc,.docx,.ppt,.pptx,.txt,.png,.jpg,.jpeg,.webp,image/*"
                       onChange={handleNoteFileUpload}
                       className="w-full max-w-full text-xs text-slate-600 dark:text-slate-300 file:mr-2.5 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-amber-400 file:text-[#0A192F] file:text-xs file:font-bold"
                     />
-                    {uploadedNoteBase64 && (
+                    {uploadedNoteFileObj && (
                       <div className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
-                        PDF notes file ready to upload with this lecture.
+                        Notes file ready ({uploadedNoteFileName || uploadedNoteFileObj.name} ·{' '}
+                        {Math.max(0.1, Number((uploadedNoteFileObj.size / (1024 * 1024)).toFixed(1)))} MB) to upload with this lecture.
                       </div>
                     )}
                   </div>
@@ -2943,8 +3584,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 {isPublishingMaterial ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin text-amber-400 shrink-0" />
-                    <span>
-                      {editingMaterialId ? 'Saving' : 'Publishing'} {matCategory === 'lectures' ? 'Lecture' : 'Material'}...
+                    <span className="truncate px-2">
+                      {uploadProgressLabel ||
+                        `${editingMaterialId ? 'Saving' : 'Publishing'} ${matCategory === 'lectures' ? 'Lecture' : 'Material'}...`}
                     </span>
                   </>
                 ) : (
@@ -3048,7 +3690,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               {adminFolders.length > 0 && matCategory !== 'downloads' && (
                 <div className="min-w-0 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-2 shadow-sm">
                   <div className="text-xs font-bold text-[#0A192F] dark:text-white">
-                    Folders in {CATEGORIES.find((c) => c.value === matCategory)?.label} ({adminFolders.length})
+                    Folders in{' '}
+                    {CATEGORIES.find((c) => c.value === matCategory)?.label ||
+                      courses
+                        .flatMap((c) => c.modules || [])
+                        .find((m) => m.category === matCategory)?.title ||
+                      matCategory.replace(/_/g, ' ')}{' '}
+                    ({adminFolders.length})
                   </div>
                   <div className="max-h-36 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 border border-slate-100 dark:border-slate-800 rounded-xl">
                     {buildFolderTreeOptions(adminFolders).map((opt) => (
@@ -3296,7 +3944,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     </div>
                   </div>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Upload PDFs, question papers, images, docs, or spreadsheets. You can publish with files only, questions only, or both.
+                    Upload PDFs, question papers, images, docs, or spreadsheets up to 50 MB. You can publish with files only, questions only, or both.
                   </p>
                   <label className="flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl border border-dashed border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 hover:border-[#0A192F] dark:hover:border-amber-400 cursor-pointer text-xs font-semibold text-[#0A192F] dark:text-slate-100 transition">
                     <Upload className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
@@ -3501,14 +4149,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   className="w-full h-11 rounded-xl bg-[#0A192F] dark:bg-amber-400 text-amber-400 dark:text-[#0A192F] text-sm font-semibold disabled:opacity-50 flex items-center justify-center gap-2"
                 >
                   {isSavingTest && <Loader2 className="w-4 h-4 animate-spin shrink-0" />}
-                  <span>
-                    {editingTestId
-                      ? `Save Test Changes (${draftQuestions.length} Q · ${
-                          testAttachments.length + pendingTestFiles.length
-                        } Files)`
-                      : `Publish Test (${draftQuestions.length} Q · ${
-                          testAttachments.length + pendingTestFiles.length
-                        } Files)`}
+                  <span className="truncate px-2">
+                    {isSavingTest && testUploadProgressLabel
+                      ? testUploadProgressLabel
+                      : editingTestId
+                        ? `Save Test Changes (${draftQuestions.length} Q · ${
+                            testAttachments.length + pendingTestFiles.length
+                          } Files)`
+                        : `Publish Test (${draftQuestions.length} Q · ${
+                            testAttachments.length + pendingTestFiles.length
+                          } Files)`}
                   </span>
                 </button>
               </form>
@@ -3852,6 +4502,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   >
                     <option value="announcement">General Announcement</option>
                     <option value="new_lecture">New Lecture Notification</option>
+                    <option value="new_notes">Notes Notification</option>
                     <option value="new_dpp">DPP Notification</option>
                     <option value="new_test">Test Notification</option>
                     <option value="live_upcoming">Live Class Reminder</option>

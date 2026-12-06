@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { getAuthToken } from '../lib/api';
 import { isNativeStandalone } from '../lib/localBackend';
 import { SUPABASE_BATCH_API_URL } from '../lib/supabaseBatch';
+import { getSupabasePublicAnonKey } from '../lib/supabaseClient';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -260,6 +261,7 @@ interface AndroidNativeBridge {
   showNotification?: (title: string, body: string, targetScreen?: string, targetId?: string) => void;
   setActiveUserId?: (userId: string) => void;
   markNotificationSeen?: (notifId: string) => void;
+  setNotificationPollConfig?: (batchApiUrl: string, supabaseApiKey: string) => void;
 }
 
 function getAndroidBridge(): AndroidNativeBridge | null {
@@ -270,7 +272,9 @@ function getAndroidBridge(): AndroidNativeBridge | null {
 
 export function setAndroidActiveUserId(userId: string): void {
   try {
-    getAndroidBridge()?.setActiveUserId?.(userId);
+    const bridge = getAndroidBridge();
+    bridge?.setNotificationPollConfig?.(SUPABASE_BATCH_API_URL, getSupabasePublicAnonKey());
+    bridge?.setActiveUserId?.(userId);
   } catch {
     // ignore native bridge error
   }

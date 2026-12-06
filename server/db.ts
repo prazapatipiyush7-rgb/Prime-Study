@@ -94,6 +94,9 @@ db.exec(`
     is_active INTEGER NOT NULL DEFAULT 1,
     batch_unlocked INTEGER NOT NULL DEFAULT 0,
     active_session_token TEXT NOT NULL DEFAULT '',
+    presence_status TEXT NOT NULL DEFAULT 'inactive',
+    presence_activity TEXT NOT NULL DEFAULT '',
+    presence_updated_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
@@ -325,10 +328,22 @@ if (!userColumns.includes('batch_unlocked')) {
 if (!userColumns.includes('active_session_token')) {
   db.exec("ALTER TABLE users ADD COLUMN active_session_token TEXT NOT NULL DEFAULT '';");
 }
+if (!userColumns.includes('presence_status')) {
+  db.exec("ALTER TABLE users ADD COLUMN presence_status TEXT NOT NULL DEFAULT 'inactive';");
+}
+if (!userColumns.includes('presence_activity')) {
+  db.exec("ALTER TABLE users ADD COLUMN presence_activity TEXT NOT NULL DEFAULT '';");
+}
+if (!userColumns.includes('presence_updated_at')) {
+  db.exec("ALTER TABLE users ADD COLUMN presence_updated_at TEXT NOT NULL DEFAULT '';");
+}
 
 const courseColumns = (db.prepare('PRAGMA table_info(courses)').all() as Array<{ name: string }>).map((c) => c.name);
 if (!courseColumns.includes('access_key')) {
   db.exec("ALTER TABLE courses ADD COLUMN access_key TEXT NOT NULL DEFAULT '';");
+}
+if (!courseColumns.includes('modules_json')) {
+  db.exec("ALTER TABLE courses ADD COLUMN modules_json TEXT NOT NULL DEFAULT '';");
 }
 
 const testColumns = (db.prepare('PRAGMA table_info(tests)').all() as Array<{ name: string }>).map((c) => c.name);

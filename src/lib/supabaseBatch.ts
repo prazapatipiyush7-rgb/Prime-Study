@@ -291,12 +291,28 @@ export async function deleteBatchEntity(passcode: string, entity: BatchEntityTyp
   invalidateBatchPullCache();
 }
 
-export async function uploadBatchFile(
-  passcode: string,
+const MAX_CLOUD_ASSET_BYTES = 50 * 1024 * 1024;
+const DIRECT_BATCH_API_SAFE_BYTES = 4.2 * 1024 * 1024;
+
+function resolveSupabaseOriginUrl(): string {
+  try {
+    const u = new URL(SUPABASE_BATCH_API_URL);
+    return u.origin;
+  } catch {
+    return 'https://hpcjpczhqjsmygjuexzq.supabase.co';
+  }
+}
+
+function parseDataUrlAsset(
   dataUrl: string,
   baseFilename: string,
   originalFilename?: string
-): Promise<{ publicUrl: string; sizeBytes: number; contentType: string }> {
+): {
+  contentType: string;
+  cleanBase64: string;
+  sizeBytes: number;
+  targetFilename: string;
+} {
   const match = dataUrl.match(/^data:([^;,]*)?(?:;[^,]*)?;base64,([A-Za-z0-9+/=\s]+)$/);
   if (!match) {
     throw new Error('Invalid uploaded file format.');
@@ -305,12 +321,6 @@ export async function uploadBatchFile(
   const cleanBase64 = match[2].replace(/\s+/g, '');
   const padding = cleanBase64.endsWith('==') ? 2 : cleanBase64.endsWith('=') ? 1 : 0;
   const sizeBytes = Math.max(0, Math.floor((cleanBase64.length * 3) / 4) - padding);
-
-  if (sizeBytes > 4.5 * 1024 * 1024) {
-    throw new Error(
-      'Uploaded file exceeds the 4.5 MB direct cloud upload limit. For larger videos or PDFs, please paste a direct Video/File URL instead.'
-    );
-  }
 
   const extMap: Record<string, string> = {
     'application/pdf': 'pdf',
@@ -341,12 +351,48 @@ export async function uploadBatchFile(
   const origExt = origExtMatch ? origExtMatch[1].toLowerCase() : '';
   const mimeSub = contentType.split('/')[1]?.replace(/[^a-zA-Z0-9]/g, '') || '';
   const ext = extMap[contentType] || origExt || (mimeSub && mimeSub !== 'octetstream' ? mimeSub : 'bin');
-  const safeBase = baseFilename.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const safeBase = baseFilename.replace(/[^a-zA-Z0-9_-]/g, '_') || 'asset';
+  return {
+    contentType,
+    cleanBase64,
+    sizeBytes,
+    targetFilename: `${safeBase}_${Date.now()}.${ext}`,
+  };
+}
+
+function decodeBase64ToBytes(cleanBase64: string): Uint8Array<ArrayBuffer> {
+  const binaryStr =
+    typeof atob === 'function'
+      ? atob(cleanBase64)
+      : Buffer.from(cleanBase64, 'base64').toString('binary');
+  const buf = new ArrayBuffer(binaryStr.length);
+  const bytes = new Uint8Array(buf);
+  for (let i = 0; i < binaryStr.length; i += 1) {
+    bytes[i] = binaryStr.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export async function uploadBatchFile(
+  passcode: string,
+  dataUrl: string,
+  baseFilename: string,
+  originalFilename?: string
+): Promise<{ publicUrl: string; sizeBytes: number; contentType: string }> {
+  const { contentType, cleanBase64, sizeBytes, targetFilename } = parseDataUrlAsset(
+    dataUrl,
+    baseFilename,
+    originalFilename
+  );
+
+  if (sizeBytes > DIRECT_BATCH_API_SAFE_BYTES) {
+    throw new Error('File exceeds single edge upload payload; using large-file storage upload.');
+  }
 
   const res = await callBatchApi(
     {
       action: 'upload_file',
-      filename: `${safeBase}_${Date.now()}.${ext}`,
+      filename: targetFilename,
       contentType,
       base64: cleanBase64,
     },
@@ -358,4 +404,94 @@ export async function uploadBatchFile(
   }
 
   return { publicUrl: res.publicUrl, sizeBytes, contentType };
+}
+
+export async function uploadLargeBatchAsset(
+  passcode: string,
+  dataUrl: string,
+  baseFilename: string,
+  originalFilename?: string,
+  fallbackServerOrigin?: string
+): Promise<{ publicUrl: string; sizeBytes: number; contentType: string }> {
+  const { contentType, cleanBase64, sizeBytes, targetFilename } = parseDataUrlAsset(
+    dataUrl,
+    baseFilename,
+    originalFilename
+  );
+
+  if (sizeBytes > MAX_CLOUD_ASSET_BYTES) {
+    throw new Error('Uploaded file exceeds the 50 MB limit. Please compress it or paste a direct URL.');
+  }
+
+  if (sizeBytes <= DIRECT_BATCH_API_SAFE_BYTES && passcode) {
+    try {
+      return await uploadBatchFile(passcode, dataUrl, baseFilename, originalFilename);
+    } catch {
+      // fall through to Supabase Storage / binary server upload
+    }
+  }
+
+  const fileBytes = decodeBase64ToBytes(cleanBase64);
+  const supabaseOrigin = resolveSupabaseOriginUrl();
+  const publicKey = resolveSupabasePublicKey();
+  const objectPath = `materials/${targetFilename}`;
+
+  if (publicKey) {
+    const candidateBuckets = ['batch-files', 'public', 'app-updates'];
+    for (const bucket of candidateBuckets) {
+      try {
+        const storageHeaders: Record<string, string> = {
+          apikey: publicKey,
+          'Content-Type': contentType,
+          'x-upsert': 'true',
+        };
+        if (publicKey.startsWith('eyJ')) {
+          storageHeaders.Authorization = `Bearer ${publicKey}`;
+        }
+        const uploadRes = await fetch(
+          `${supabaseOrigin}/storage/v1/object/${bucket}/${objectPath}`,
+          {
+            method: 'POST',
+            headers: storageHeaders,
+            body: fileBytes,
+          }
+        );
+        if (uploadRes.ok) {
+          return {
+            publicUrl: `${supabaseOrigin}/storage/v1/object/public/${bucket}/${objectPath}`,
+            sizeBytes,
+            contentType,
+          };
+        }
+      } catch {
+        // try next bucket
+      }
+    }
+  }
+
+  if (fallbackServerOrigin) {
+    const serverHeaders: Record<string, string> = {
+      'Content-Type': contentType,
+      'X-File-Name': targetFilename,
+    };
+    if (passcode) {
+      serverHeaders['X-Admin-Passcode'] = passcode;
+    }
+    const serverRes = await fetch(`${fallbackServerOrigin.replace(/\/+$/, '')}/api/admin/upload-file`, {
+      method: 'POST',
+      headers: serverHeaders,
+      body: fileBytes,
+    });
+    const parsed = (await serverRes.json().catch(() => ({}))) as { publicUrl?: string; error?: string };
+    if (serverRes.ok && parsed.publicUrl) {
+      return { publicUrl: parsed.publicUrl, sizeBytes, contentType };
+    }
+    if (parsed.error) {
+      throw new Error(parsed.error);
+    }
+  }
+
+  throw new Error(
+    'Unable to upload file over 4.5 MB to cloud storage. Check that the public server is online or paste a direct file URL.'
+  );
 }

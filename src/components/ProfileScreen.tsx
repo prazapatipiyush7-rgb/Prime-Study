@@ -27,7 +27,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
 
   const rows: Array<{ label: string; value: string }> = [
     { label: 'Full Name', value: user.fullName },
-    { label: 'Mobile Number', value: `+91 ${user.mobile}` },
+    { label: 'Mobile Number', value: user.role === 'admin' ? 'Admin (Owner)' : `+91 ${user.mobile}` },
     ...(user.email ? [{ label: 'Email Address', value: user.email }] : []),
     { label: 'Class', value: user.className || '10th' },
     { label: 'Batch Name', value: displayBatchName },
@@ -59,7 +59,9 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
           <StudentAvatar fullName={user.fullName} avatarUrl={user.avatarUrl} size="lg" />
           <div className="min-w-0 flex-1">
             <h2 className="font-display text-lg sm:text-2xl font-bold text-white truncate">{user.fullName}</h2>
-            <div className="text-sm text-amber-400 font-medium tabular-nums mt-0.5 truncate">+91 {user.mobile}</div>
+            <div className="text-sm text-amber-400 font-medium tabular-nums mt-0.5 truncate">
+              {user.role === 'admin' ? 'Admin (Owner)' : `+91 ${user.mobile}`}
+            </div>
             <div className="text-xs text-slate-300 mt-1 truncate">
               Class {user.className || '10th'} · {displayBatchName}
             </div>

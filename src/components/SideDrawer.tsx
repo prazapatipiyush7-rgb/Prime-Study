@@ -92,7 +92,9 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({ open, user, onClose, onN
           <StudentAvatar fullName={user.fullName} avatarUrl={user.avatarUrl} size="md" />
           <div className="min-w-0">
             <div className="font-semibold text-sm text-white truncate">{user.fullName}</div>
-            <div className="text-xs text-slate-300 tabular-nums">+91 {user.mobile}</div>
+            <div className="text-xs text-slate-300 tabular-nums">
+              {user.role === 'admin' ? 'Admin (Owner)' : `+91 ${user.mobile}`}
+            </div>
             <div className="text-[11px] text-amber-400 font-mono mt-0.5">{user.studentCode}</div>
           </div>
         </div>

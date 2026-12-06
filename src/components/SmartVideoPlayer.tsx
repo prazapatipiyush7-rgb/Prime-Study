@@ -4,7 +4,6 @@ import {
   AlertCircle,
   ArrowLeft,
   Check,
-  ExternalLink,
   Film,
   Loader2,
   Maximize,
@@ -40,7 +39,45 @@ interface ManualStreamVariant {
   label: string;
 }
 
-const SPEED_OPTIONS = [0.75, 1, 1.25, 1.5, 1.75, 2] as const;
+const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2] as const;
+
+function findPreferredHlsLevelIndex(
+  levels: Array<{ height?: number; bitrate?: number }>,
+  targetHeight: number
+): number {
+  if (levels.length <= 1) return -1;
+
+  const exactIdx = levels.findIndex((lvl) => lvl.height === targetHeight);
+  if (exactIdx !== -1) return exactIdx;
+
+  let bestIdx = -1;
+  let bestDiff = Infinity;
+  let bestHeight = 0;
+  levels.forEach((lvl, idx) => {
+    const h = lvl.height || 0;
+    if (h <= 0) return;
+    const diff = Math.abs(h - targetHeight);
+    if (diff < bestDiff || (diff === bestDiff && h < bestHeight)) {
+      bestDiff = diff;
+      bestHeight = h;
+      bestIdx = idx;
+    }
+  });
+  if (bestIdx !== -1) return bestIdx;
+
+  let bitrateIdx = -1;
+  let bitrateDiff = Infinity;
+  levels.forEach((lvl, idx) => {
+    const br = lvl.bitrate || 0;
+    if (br <= 0) return;
+    const diff = Math.abs(br - 600_000);
+    if (diff < bitrateDiff) {
+      bitrateDiff = diff;
+      bitrateIdx = idx;
+    }
+  });
+  return bitrateIdx;
+}
 
 function formatVideoTime(totalSeconds: number, forceHours = false): string {
   const safe = Number.isFinite(totalSeconds) && totalSeconds > 0 ? Math.floor(totalSeconds) : 0;
@@ -100,6 +137,11 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
     side: 'center',
   });
   const skipIndicatorTimerRef = useRef<number | null>(null);
+  const holdTimerRef = useRef<number | null>(null);
+  const holdStartRef = useRef<{ x: number; y: number; pointerId: number } | null>(null);
+  const isHolding2xRef = useRef<boolean>(false);
+  const suppressNextSurfaceClickRef = useRef<boolean>(false);
+  const userSelectedQualityRef = useRef<number | null>(null);
 
   const resolved = useMemo(() => resolveVideoSource(url), [url]);
 
@@ -109,6 +151,7 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
   const [resolvedStreamUrl, setResolvedStreamUrl] = useState<string>('');
   const [activeStreamOverride, setActiveStreamOverride] = useState<string | null>(null);
   const [streamError, setStreamError] = useState<string | null>(null);
+  const [embedError, setEmbedError] = useState<boolean>(false);
   const [appliedResume, setAppliedResume] = useState<boolean>(false);
 
   const [hlsLevels, setHlsLevels] = useState<HlsQualityLevel[]>([]);
@@ -129,6 +172,7 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
   const [isNativeFullscreen, setIsNativeFullscreen] = useState<boolean>(false);
   const [isPseudoFullscreen, setIsPseudoFullscreen] = useState<boolean>(false);
   const [controlsVisible, setControlsVisible] = useState<boolean>(true);
+  const [isHolding2x, setIsHolding2x] = useState<boolean>(false);
   const [skipOverlay, setSkipOverlay] = useState<{ side: 'left' | 'right'; text: string } | null>(null);
 
   const isFullscreen = isNativeFullscreen || isPseudoFullscreen;
@@ -136,6 +180,7 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
   // Reset per-video state when source URL changes
   useEffect(() => {
     setStreamError(null);
+    setEmbedError(false);
     setAppliedResume(false);
     setSpeed(1);
     setSpeedMenuOpen(false);
@@ -145,6 +190,7 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
     setSelectedHlsLevel(-1);
     setActiveStreamHeight(0);
     setManualVariants([]);
+    userSelectedQualityRef.current = null;
     setPlaying(false);
     setBuffering(false);
     setCurrentTime(0);
@@ -152,6 +198,14 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
     setBufferedEnd(0);
     setScrubTime(null);
     setControlsVisible(true);
+    setIsHolding2x(false);
+    isHolding2xRef.current = false;
+    holdStartRef.current = null;
+    suppressNextSurfaceClickRef.current = false;
+    if (holdTimerRef.current) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
     pendingResumeTimeRef.current = null;
     pendingResumePlayRef.current = false;
   }, [url]);
@@ -161,6 +215,7 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
     return () => {
       if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
       if (skipIndicatorTimerRef.current) window.clearTimeout(skipIndicatorTimerRef.current);
+      if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
     };
   }, []);
 
@@ -231,17 +286,17 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
     };
   }, [resolved.kind, resolvedStreamUrl]);
 
-  // Auto-hide controls after 3 seconds of active playback
+  // Auto-hide controls after 3 seconds (whether playing or paused) unless a menu or scrub is active
   const scheduleHideControls = useCallback(() => {
     if (hideTimerRef.current) {
       window.clearTimeout(hideTimerRef.current);
       hideTimerRef.current = null;
     }
-    if (!playing || speedMenuOpen || qualityMenuOpen || isScrubbing) return;
+    if (speedMenuOpen || qualityMenuOpen || isScrubbing) return;
     hideTimerRef.current = window.setTimeout(() => {
       setControlsVisible(false);
     }, 3000);
-  }, [playing, speedMenuOpen, qualityMenuOpen, isScrubbing]);
+  }, [speedMenuOpen, qualityMenuOpen, isScrubbing]);
 
   const revealControls = useCallback(() => {
     setControlsVisible(true);
@@ -252,7 +307,7 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!playing || speedMenuOpen || qualityMenuOpen || isScrubbing) {
+    if (speedMenuOpen || qualityMenuOpen || isScrubbing) {
       revealControls();
       return;
     }
@@ -265,7 +320,7 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
         hideTimerRef.current = null;
       }
     };
-  }, [playing, controlsVisible, speedMenuOpen, qualityMenuOpen, isScrubbing, revealControls, scheduleHideControls]);
+  }, [controlsVisible, speedMenuOpen, qualityMenuOpen, isScrubbing, revealControls, scheduleHideControls]);
 
   // Sync fullscreen state, AndroidBridge, orientation unlock, and back-button exit event
   useEffect(() => {
@@ -343,6 +398,7 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
     setBuffering(true);
     setHlsLevels([]);
     setSelectedHlsLevel(-1);
+    userSelectedQualityRef.current = null;
 
     const syncHlsLevels = (instance: Hls) => {
       const mapped: HlsQualityLevel[] = instance.levels
@@ -354,6 +410,21 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
         }))
         .sort((a, b) => (b.height - a.height) || (b.bitrate - a.bitrate));
       setHlsLevels(mapped);
+    };
+
+    const applyDefault360Quality = (instance: Hls) => {
+      if (userSelectedQualityRef.current !== null || instance.levels.length <= 1) return;
+      const defaultIdx = findPreferredHlsLevelIndex(instance.levels, 360);
+      if (defaultIdx === -1) return;
+      userSelectedQualityRef.current = defaultIdx;
+      instance.currentLevel = defaultIdx;
+      instance.nextLevel = defaultIdx;
+      instance.loadLevel = defaultIdx;
+      setSelectedHlsLevel(defaultIdx);
+      const chosenHeight = instance.levels[defaultIdx]?.height || 0;
+      if (chosenHeight > 0) {
+        setActiveStreamHeight(chosenHeight);
+      }
     };
 
     if (resolved.kind === 'hls') {
@@ -375,6 +446,7 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
           if (!hls) return;
           syncHlsLevels(hls);
+          applyDefault360Quality(hls);
           if (pendingResumeTimeRef.current !== null) {
             video.currentTime = pendingResumeTimeRef.current;
             pendingResumeTimeRef.current = null;
@@ -385,7 +457,9 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
           }
         });
         hls.on(Hls.Events.LEVELS_UPDATED, () => {
-          if (hls) syncHlsLevels(hls);
+          if (!hls) return;
+          syncHlsLevels(hls);
+          applyDefault360Quality(hls);
         });
         hls.on(Hls.Events.LEVEL_SWITCHED, (_evt, data) => {
           if (!hls) return;
@@ -514,11 +588,16 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
   };
 
   const handleHlsLevelSelect = (levelIndex: number) => {
+    userSelectedQualityRef.current = levelIndex;
     setSelectedHlsLevel(levelIndex);
     setQualityMenuOpen(false);
     if (hlsRef.current) {
       hlsRef.current.currentLevel = levelIndex;
       hlsRef.current.nextLevel = levelIndex;
+      if (levelIndex >= 0) {
+        const chosenHeight = hlsRef.current.levels[levelIndex]?.height || 0;
+        if (chosenHeight > 0) setActiveStreamHeight(chosenHeight);
+      }
     }
     setControlsVisible(true);
     scheduleHideControls();
@@ -679,12 +758,107 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
     setScrubTime(null);
   };
 
+  const triggerHoldVibration = useCallback(() => {
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        navigator.vibrate(25);
+      }
+    } catch {
+      // ignore unsupported or blocked vibration
+    }
+  }, []);
+
+  const finishHold2x = useCallback(() => {
+    if (holdTimerRef.current) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+    holdStartRef.current = null;
+    if (!isHolding2xRef.current) return;
+
+    isHolding2xRef.current = false;
+    setIsHolding2x(false);
+    triggerHoldVibration();
+    suppressNextSurfaceClickRef.current = true;
+    lastTapRef.current = { time: 0, side: 'center' };
+    window.setTimeout(() => {
+      suppressNextSurfaceClickRef.current = false;
+    }, 150);
+
+    if (videoRef.current) {
+      videoRef.current.playbackRate = 1;
+    }
+    setSpeed(1);
+  }, [triggerHoldVibration]);
+
+  useEffect(() => {
+    const handleGlobalRelease = () => {
+      finishHold2x();
+    };
+    window.addEventListener('pointerup', handleGlobalRelease);
+    window.addEventListener('pointercancel', handleGlobalRelease);
+    window.addEventListener('blur', handleGlobalRelease);
+    return () => {
+      window.removeEventListener('pointerup', handleGlobalRelease);
+      window.removeEventListener('pointercancel', handleGlobalRelease);
+      window.removeEventListener('blur', handleGlobalRelease);
+    };
+  }, [finishHold2x]);
+
+  const handleSurfacePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (holdTimerRef.current) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+    holdStartRef.current = { x: e.clientX, y: e.clientY, pointerId: e.pointerId };
+    holdTimerRef.current = window.setTimeout(() => {
+      holdTimerRef.current = null;
+      const video = videoRef.current;
+      if (!video || !holdStartRef.current) return;
+      isHolding2xRef.current = true;
+      setIsHolding2x(true);
+      triggerHoldVibration();
+      setSpeedMenuOpen(false);
+      setQualityMenuOpen(false);
+      setControlsVisible(false);
+      video.playbackRate = 2;
+      setSpeed(2);
+      if (video.paused || video.ended) {
+        video
+          .play()
+          .then(() => setPlaying(true))
+          .catch(() => {});
+      }
+    }, 320);
+  };
+
+  const handleSurfacePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (isHolding2xRef.current || !holdStartRef.current || !holdTimerRef.current) return;
+    const dx = e.clientX - holdStartRef.current.x;
+    const dy = e.clientY - holdStartRef.current.y;
+    if (dx * dx + dy * dy > 196) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+      holdStartRef.current = null;
+    }
+  };
+
+  const handleSurfacePointerEnd = () => {
+    finishHold2x();
+  };
+
   // Transparent surface tap / double-tap handler
   const handleSurfaceClick = (e: React.MouseEvent<HTMLDivElement>) => {
     e.stopPropagation();
+    if (suppressNextSurfaceClickRef.current) {
+      suppressNextSurfaceClickRef.current = false;
+      return;
+    }
     if (speedMenuOpen || qualityMenuOpen) {
       setSpeedMenuOpen(false);
       setQualityMenuOpen(false);
+      setControlsVisible(false);
       return;
     }
 
@@ -741,6 +915,17 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
   }
 
   if (resolved.kind === 'youtube' || resolved.kind === 'gdrive' || resolved.kind === 'external_iframe') {
+    if (embedError) {
+      return (
+        <div className="w-full aspect-video bg-[#061021] flex flex-col items-center justify-center p-6 text-center text-slate-300">
+          <AlertCircle className="w-9 h-9 text-amber-400/85 mb-2.5" />
+          <p className="text-sm font-semibold text-white">Unable to load this video right now</p>
+          <p className="text-xs text-slate-400 mt-1 max-w-md">
+            This video resource could not be opened due to a playback error. Please contact your Administrator.
+          </p>
+        </div>
+      );
+    }
     return (
       <div className="w-full max-w-full bg-black overflow-hidden">
         <div
@@ -758,29 +943,13 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
             key={resolved.embedUrl}
             src={resolved.embedUrl}
             title={title}
+            onError={() => setEmbedError(true)}
             className="w-full h-full border-0 block"
             allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
             allowFullScreen
             referrerPolicy="strict-origin-when-cross-origin"
           />
         </div>
-
-        {resolved.kind === 'external_iframe' && (
-          <div className="bg-[#0A192F] border-t border-white/10 px-3 sm:px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
-            <span className="text-[11px] sm:text-xs text-slate-300 min-w-0">
-              If the external website blocks embedded playback, open it directly:
-            </span>
-            <a
-              href={resolved.sourceUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-amber-400 text-[#0A192F] hover:bg-amber-300 font-bold text-xs inline-flex items-center gap-1.5 shrink-0 transition"
-            >
-              <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-              <span>Open Source Link</span>
-            </a>
-          </div>
-        )}
       </div>
     );
   }
@@ -789,7 +958,7 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
   const forceHours = duration >= 3600 || displayTime >= 3600;
   const progressPct = duration > 0 ? Math.min(100, Math.max(0, (displayTime / duration) * 100)) : 0;
   const bufferedPct = duration > 0 ? Math.min(100, Math.max(0, (bufferedEnd / duration) * 100)) : 0;
-  const showOverlay = controlsVisible || !playing || speedMenuOpen || qualityMenuOpen || isScrubbing;
+  const showOverlay = controlsVisible || speedMenuOpen || qualityMenuOpen || isScrubbing;
 
   const activeResolutionBadge = (() => {
     if (hlsLevels.length > 1) {
@@ -819,10 +988,9 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
         }}
         onMouseMove={() => {
           if (Date.now() - lastTouchTimeRef.current < 800) return;
-          if (playing) {
-            setControlsVisible(true);
-            scheduleHideControls();
-          }
+          if (isHolding2xRef.current) return;
+          setControlsVisible(true);
+          scheduleHideControls();
         }}
         style={
           isFullscreen
@@ -935,12 +1103,25 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
           className="w-full h-full object-contain bg-black block"
         />
 
-        {/* Transparent Full-Size Tap / Double-Tap Gesture Overlay (z-10) */}
+        {/* Transparent Full-Size Tap / Double-Tap / Hold-2x Gesture Overlay (z-10) */}
         <div
           onClick={handleSurfaceClick}
-          className="absolute inset-0 z-10 cursor-pointer"
-          aria-label="Toggle playback controls"
+          onPointerDown={handleSurfacePointerDown}
+          onPointerMove={handleSurfacePointerMove}
+          onPointerUp={handleSurfacePointerEnd}
+          onPointerCancel={handleSurfacePointerEnd}
+          onContextMenu={(e) => e.preventDefault()}
+          className="absolute inset-0 z-10 cursor-pointer touch-pan-y"
+          aria-label="Toggle playback controls or hold for 2x speed"
         />
+
+        {/* Press-and-Hold 2x Playback Indicator */}
+        {isHolding2x && (
+          <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 z-30 px-3.5 py-1.5 rounded-xl bg-black/80 border border-amber-400/50 text-amber-400 text-xs font-mono font-bold inline-flex items-center gap-1.5 shadow-lg backdrop-blur-xs">
+            <span>2x Speed</span>
+            <span aria-hidden="true">&gt;&gt;</span>
+          </div>
+        )}
 
         {/* Top Bar Overlay (Back / Exit Fullscreen + Title + Resolution Badge) (z-20) */}
         <div
@@ -1139,7 +1320,7 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
                 </button>
 
                 {speedMenuOpen && (
-                  <div className="absolute right-0 bottom-full mb-2 w-28 rounded-xl bg-[#0A192F]/95 border border-white/15 shadow-2xl p-1.5 flex flex-col gap-0.5 backdrop-blur-md z-30">
+                  <div className="absolute right-0 bottom-full mb-2 w-32 max-h-44 sm:max-h-60 overflow-y-auto rounded-xl bg-[#0A192F]/95 border border-white/15 shadow-2xl p-1.5 flex flex-col gap-0.5 backdrop-blur-md z-30">
                     <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
                       Speed
                     </div>
@@ -1182,7 +1363,7 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
                 </button>
 
                 {qualityMenuOpen && (
-                  <div className="absolute right-0 bottom-full mb-2 w-44 rounded-xl bg-[#0A192F]/95 border border-white/15 shadow-2xl p-1.5 flex flex-col gap-0.5 backdrop-blur-md z-30">
+                  <div className="absolute right-0 bottom-full mb-2 w-44 max-h-44 sm:max-h-60 overflow-y-auto rounded-xl bg-[#0A192F]/95 border border-white/15 shadow-2xl p-1.5 flex flex-col gap-0.5 backdrop-blur-md z-30">
                     <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
                       Video Quality
                     </div>
@@ -1265,24 +1446,11 @@ export const SmartVideoPlayer: React.FC<SmartVideoPlayerProps> = ({
         </div>
       </div>
 
-      {/* Stream Error Banner (if playback fails) */}
+      {/* Stream Error Banner (if playback fails - never expose resource URL) */}
       {streamError && (
-        <div className="bg-[#0A192F] border-t border-white/10 px-3 sm:px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-300">
-          <span className="inline-flex items-center gap-1.5">
-            <AlertCircle className="w-4 h-4 shrink-0" />
-            <span>{streamError}</span>
-          </span>
-          {resolved.sourceUrl.startsWith('http') && (
-            <a
-              href={resolved.sourceUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="px-3 py-1.5 rounded-lg bg-amber-400 text-[#0A192F] font-bold inline-flex items-center gap-1"
-            >
-              <ExternalLink className="w-3.5 h-3.5" />
-              <span>Open Source Link</span>
-            </a>
-          )}
+        <div className="bg-[#0A192F] border-t border-white/10 px-3 sm:px-4 py-2.5 flex items-center gap-2 text-xs text-amber-300">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{streamError}</span>
         </div>
       )}
     </div>

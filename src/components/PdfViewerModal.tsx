@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, Download, ExternalLink, FileText, Loader2, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Download, FileText, Loader2, X } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { generateLocalPdfBlob, isNativeStandalone } from '../lib/localBackend';
 import {
@@ -30,10 +30,14 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({ material, onClos
   const [progress, setProgress] = useState<DownloadProgress | null>(null);
   const [downloaded, setDownloaded] = useState(material.is_downloaded === 1);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState(false);
 
   useEffect(() => {
     let revokeUrl: string | null = null;
     let active = true;
+    setPreviewError(false);
+    setErrorMsg(null);
     hasOfflineCachedFile(pdfUrl).then((cached) => {
       if (active && cached) setDownloaded(true);
     });
@@ -49,6 +53,8 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({ material, onClos
         const localBlobUrl = URL.createObjectURL(generateLocalPdfBlob(material.id));
         revokeUrl = localBlobUrl;
         setViewerUrl(localBlobUrl);
+      } else {
+        setViewerUrl(pdfUrl);
       }
     });
     return () => {
@@ -60,6 +66,7 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({ material, onClos
   const handleSaveOfflineAndDownload = async () => {
     setDownloading(true);
     setStatusMsg(null);
+    setErrorMsg(null);
     setProgress({ receivedBytes: 0, totalBytes: 0, percent: 0 });
     const fileName = `${material.title.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48) || 'document'}.pdf`;
 
@@ -98,7 +105,10 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({ material, onClos
       }).catch(() => {});
 
       const cachedViewer = await getOfflineCachedBlobUrl(pdfUrl);
-      if (cachedViewer) setViewerUrl(cachedViewer);
+      if (cachedViewer) {
+        setPreviewError(false);
+        setViewerUrl(cachedViewer);
+      }
 
       setDownloaded(true);
       onDownloaded();
@@ -106,7 +116,7 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({ material, onClos
         `Saved to My Downloads (${res.sizeLabel || formatBytesLabel(res.sizeBytes)}) for offline access and downloaded to your device.`
       );
     } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : 'Download failed.');
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to download this resource right now.');
     } finally {
       setDownloading(false);
       setProgress(null);
@@ -191,25 +201,40 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({ material, onClos
         )}
 
         {statusMsg && !downloading && (
-          <div className="bg-emerald-50 dark:bg-emerald-950/40 border-b border-emerald-200 dark:border-emerald-900 px-4 py-2 text-xs font-medium text-emerald-800 dark:text-emerald-300 flex flex-wrap items-center justify-between gap-2">
+          <div className="bg-emerald-50 dark:bg-emerald-950/40 border-b border-emerald-200 dark:border-emerald-900 px-4 py-2 text-xs font-medium text-emerald-800 dark:text-emerald-300 flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
             <span className="min-w-0 break-words">{statusMsg}</span>
-            {!isLocalNativePdf && (
-              <a
-                href={pdfUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 font-semibold underline shrink-0"
-              >
-                Open in New Tab <ExternalLink className="w-3.5 h-3.5" />
-              </a>
-            )}
+          </div>
+        )}
+
+        {errorMsg && !downloading && (
+          <div className="bg-red-50 dark:bg-red-950/40 border-b border-red-200 dark:border-red-900 px-4 py-2 text-xs font-medium text-red-700 dark:text-red-300 flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span className="min-w-0 break-words">{errorMsg}</span>
           </div>
         )}
 
         {/* PDF Preview Frame + Accessible Structured Study Reader */}
         <div className="flex-1 grid lg:grid-cols-2 overflow-hidden bg-slate-100 dark:bg-slate-950">
-          <div className="min-w-0 h-60 sm:h-64 lg:h-full bg-slate-200 dark:bg-slate-900 border-b lg:border-b-0 lg:border-r border-slate-300 dark:border-slate-800">
-            {viewerUrl && <iframe title={material.title} src={viewerUrl} className="w-full h-full border-0 bg-white" />}
+          <div className="min-w-0 h-60 sm:h-64 lg:h-full bg-slate-200 dark:bg-slate-900 border-b lg:border-b-0 lg:border-r border-slate-300 dark:border-slate-800 flex items-center justify-center">
+            {previewError || !viewerUrl ? (
+              <div className="p-6 text-center space-y-2 max-w-xs">
+                <AlertCircle className="w-8 h-8 text-amber-500 mx-auto" />
+                <div className="text-xs font-bold text-[#0A192F] dark:text-white">
+                  Unable to load inline document preview
+                </div>
+                <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                  Please use the Download button above or read the study summary beside this panel.
+                </p>
+              </div>
+            ) : (
+              <iframe
+                title={material.title}
+                src={viewerUrl}
+                onError={() => setPreviewError(true)}
+                className="w-full h-full border-0 bg-white"
+              />
+            )}
           </div>
           <div className="min-w-0 overflow-y-auto overflow-x-hidden p-4 sm:p-6 bg-white dark:bg-slate-900 space-y-4">
             <div className="min-w-0">
@@ -234,4 +259,3 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({ material, onClos
     </div>
   );
 };
-

@@ -99,6 +99,7 @@ export interface SupabaseUserSyncRecord {
   role?: string;
   class_name?: string;
   batch_name?: string;
+  is_active?: boolean;
   batch_unlocked: boolean;
   active_session_token: string;
   updated_at: string;
@@ -117,6 +118,7 @@ export async function syncUserProfileToSupabase(record: SupabaseUserSyncRecord):
       role: record.role || 'student',
       class_name: record.class_name || '10th',
       batch_name: record.batch_name && !/^prime\s*study$/i.test(record.batch_name.trim()) ? record.batch_name : 'Abhay Batch',
+      is_active: record.is_active !== false,
       batch_unlocked: record.batch_unlocked,
       active_session_token: record.active_session_token,
       updated_at: record.updated_at,
@@ -126,12 +128,14 @@ export async function syncUserProfileToSupabase(record: SupabaseUserSyncRecord):
     }
     const { error } = await client.from('abhay_users').upsert(payload, { onConflict: 'mobile' });
     if (!error) return true;
-    // Fallback without avatar_url if remote table omits avatar_url column
-    if (payload.avatar_url) {
-      delete payload.avatar_url;
-      const retry = await client.from('abhay_users').upsert(payload, { onConflict: 'mobile' });
-      if (!retry.error) return true;
-    }
+    // Fallback without avatar_url / is_active if remote table omits optional columns
+    const fallbackPayload = { ...payload };
+    delete fallbackPayload.avatar_url;
+    const retry1 = await client.from('abhay_users').upsert(fallbackPayload, { onConflict: 'mobile' });
+    if (!retry1.error) return true;
+    delete fallbackPayload.is_active;
+    const retry2 = await client.from('abhay_users').upsert(fallbackPayload, { onConflict: 'mobile' });
+    if (!retry2.error) return true;
   } catch {
     // ignore if abhay_users table is not provisioned or RLS rejects
   }
@@ -142,6 +146,8 @@ export async function fetchUserProfileFromSupabase(
   userId: string,
   mobile: string
 ): Promise<{
+  id?: string;
+  is_active?: boolean;
   batch_unlocked?: boolean;
   active_session_token?: string;
   avatar_url?: string;
@@ -149,26 +155,46 @@ export async function fetchUserProfileFromSupabase(
 } | null> {
   const client = getSupabaseClient();
   if (!client) return null;
-  try {
-    const byMobile = mobile
-      ? await client
-          .from('abhay_users')
-          .select('id, batch_unlocked, active_session_token, updated_at')
-          .eq('mobile', mobile)
-          .maybeSingle()
-      : { data: null, error: null };
-    if (byMobile.data) {
-      return byMobile.data as { batch_unlocked?: boolean; active_session_token?: string; updated_at?: string };
+  const queryByColumn = async (col: 'mobile' | 'id', val: string) => {
+    const res = await client
+      .from('abhay_users')
+      .select('id, is_active, batch_unlocked, active_session_token, updated_at')
+      .eq(col, val)
+      .maybeSingle();
+    if (!res.error && res.data) {
+      return res.data as {
+        id?: string;
+        is_active?: boolean;
+        batch_unlocked?: boolean;
+        active_session_token?: string;
+        updated_at?: string;
+      };
     }
-    const byId = userId
-      ? await client
-          .from('abhay_users')
-          .select('id, batch_unlocked, active_session_token, updated_at')
-          .eq('id', userId)
-          .maybeSingle()
-      : { data: null, error: null };
-    if (byId.data) {
-      return byId.data as { batch_unlocked?: boolean; active_session_token?: string; updated_at?: string };
+    if (res.error) {
+      const fallback = await client
+        .from('abhay_users')
+        .select('id, batch_unlocked, active_session_token, updated_at')
+        .eq(col, val)
+        .maybeSingle();
+      if (fallback.data) {
+        return fallback.data as {
+          id?: string;
+          batch_unlocked?: boolean;
+          active_session_token?: string;
+          updated_at?: string;
+        };
+      }
+    }
+    return null;
+  };
+  try {
+    if (mobile) {
+      const byMobile = await queryByColumn('mobile', mobile);
+      if (byMobile) return byMobile;
+    }
+    if (userId) {
+      const byId = await queryByColumn('id', userId);
+      if (byId) return byId;
     }
   } catch {
     // ignore if table not present
@@ -199,7 +225,7 @@ export async function fetchAllUserProfilesFromSupabase(): Promise<
   try {
     const { data, error } = await client
       .from('abhay_users')
-      .select('id, student_code, full_name, mobile, email, avatar_url, role, class_name, batch_name, batch_unlocked, active_session_token, created_at, updated_at')
+      .select('id, student_code, full_name, mobile, email, avatar_url, role, class_name, batch_name, is_active, batch_unlocked, active_session_token, created_at, updated_at')
       .limit(500);
     if (!error && Array.isArray(data)) {
       return data as Array<{
@@ -218,6 +244,30 @@ export async function fetchAllUserProfilesFromSupabase(): Promise<
         created_at?: string;
         updated_at?: string;
       }>;
+    }
+    if (error) {
+      const fallback = await client
+        .from('abhay_users')
+        .select('id, student_code, full_name, mobile, email, avatar_url, role, class_name, batch_name, batch_unlocked, active_session_token, created_at, updated_at')
+        .limit(500);
+      if (!fallback.error && Array.isArray(fallback.data)) {
+        return fallback.data as Array<{
+          id: string;
+          student_code?: string;
+          full_name?: string;
+          mobile: string;
+          email?: string;
+          avatar_url?: string;
+          role?: string;
+          class_name?: string;
+          batch_name?: string;
+          is_active?: boolean;
+          batch_unlocked?: boolean;
+          active_session_token?: string;
+          created_at?: string;
+          updated_at?: string;
+        }>;
+      }
     }
   } catch {
     // ignore if abhay_users table or RLS isn't open
@@ -254,10 +304,11 @@ export async function syncStudentActivityDirectToSupabase(snapshot: {
 export function subscribeToSessionTokenChanges(
   userId: string,
   mobile: string,
-  onRemoteSessionChange: (remoteToken: string) => void
+  onRemoteAccountUpdate: (update: { activeSessionToken?: string; isActive?: boolean }) => void
 ): () => void {
   const client = getSupabaseClient();
   if (!client || !userId) return () => {};
+  const cleanMobile = (mobile || '').trim();
 
   const channel: RealtimeChannel = client
     .channel(`prime-study-session-${userId}`)
@@ -267,12 +318,22 @@ export function subscribeToSessionTokenChanges(
         event: '*',
         schema: 'public',
         table: 'abhay_users',
-        filter: mobile ? `mobile=eq.${mobile}` : `id=eq.${userId}`,
+        filter: cleanMobile ? `mobile=eq.${cleanMobile}` : `id=eq.${userId}`,
       },
       (payload) => {
-        const nextRow = payload.new as { active_session_token?: string } | undefined;
-        if (nextRow?.active_session_token) {
-          onRemoteSessionChange(nextRow.active_session_token);
+        const nextRow = payload.new as { active_session_token?: string; is_active?: boolean | number } | undefined;
+        if (!nextRow) return;
+        const parsedIsActive =
+          nextRow.is_active === false || nextRow.is_active === 0
+            ? false
+            : nextRow.is_active === true || nextRow.is_active === 1
+              ? true
+              : undefined;
+        if (nextRow.active_session_token || parsedIsActive !== undefined) {
+          onRemoteAccountUpdate({
+            activeSessionToken: nextRow.active_session_token,
+            isActive: parsedIsActive,
+          });
         }
       }
     )
@@ -282,17 +343,38 @@ export function subscribeToSessionTokenChanges(
         event: '*',
         schema: 'public',
         table: 'abhay_notifications',
-        filter: `id=eq.stu_act_${userId}`,
+        filter: 'type=eq.student_activity_sync',
       },
       (payload) => {
-        const nextRow = payload.new as { message?: string } | undefined;
+        const nextRow = payload.new as { target_id?: string; message?: string } | undefined;
         if (!nextRow?.message) return;
         try {
           const parsed = JSON.parse(nextRow.message) as {
-            student?: { active_session_token?: string };
+            student?: {
+              id?: string;
+              mobile?: string;
+              is_active?: number | boolean;
+              active_session_token?: string;
+            };
           };
-          if (parsed.student?.active_session_token) {
-            onRemoteSessionChange(parsed.student.active_session_token);
+          const stu = parsed.student;
+          if (!stu) return;
+          const matchesUser =
+            (cleanMobile && String(stu.mobile || '').trim() === cleanMobile) ||
+            stu.id === userId ||
+            nextRow.target_id === userId;
+          if (!matchesUser) return;
+          const parsedIsActive =
+            stu.is_active === 0 || stu.is_active === false
+              ? false
+              : stu.is_active === 1 || stu.is_active === true
+                ? true
+                : undefined;
+          if (stu.active_session_token || parsedIsActive !== undefined) {
+            onRemoteAccountUpdate({
+              activeSessionToken: stu.active_session_token,
+              isActive: parsedIsActive,
+            });
           }
         } catch {
           // ignore malformed snapshot

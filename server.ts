@@ -35,9 +35,16 @@ import {
   SUPABASE_PROJECT_URL,
   fetchUserProfileFromSupabase,
   getSupabasePublicAnonKey,
+  syncStudentActivityDirectToSupabase,
   syncUserProfileToSupabase,
 } from './src/lib/supabaseClient.ts';
 import { CURRENT_APP_VERSION } from './src/lib/appVersion.ts';
+import {
+  cloneDefaultCourseModules,
+  isValidCourseModuleSlug,
+  normalizeCourseModules,
+  parseCourseModulesJson,
+} from './src/lib/courseModules.ts';
 
 function readStoredCloudAdminPasscode(): string {
   try {
@@ -294,6 +301,15 @@ function normalizePriceLabel(value: unknown, accessKey?: string): string {
   return s;
 }
 
+const STUDENT_PRESENCE_TIMEOUT_MS = 25_000;
+
+function isStudentCurrentlyOnline(status: unknown, updatedAt: unknown): boolean {
+  if (String(status || '').trim().toLowerCase() !== 'active') return false;
+  const ts = Date.parse(String(updatedAt || ''));
+  if (Number.isNaN(ts)) return false;
+  return Date.now() - ts <= STUDENT_PRESENCE_TIMEOUT_MS;
+}
+
 interface StudentActivitySnapshot {
   student: {
     id: string;
@@ -308,6 +324,9 @@ interface StudentActivitySnapshot {
     batch_unlocked?: number;
     unlocked_course_ids?: string[];
     active_session_token?: string;
+    presence_status?: string;
+    presence_activity?: string;
+    presence_updated_at?: string;
     created_at: string;
   };
   watchedLectures: Array<{
@@ -369,7 +388,11 @@ interface StudentActivitySnapshot {
 function buildStudentActivitySnapshot(userId: string): StudentActivitySnapshot | null {
   const user = db
     .prepare(
-      `SELECT id, student_code, full_name, mobile, email, avatar_url, class_name, batch_name, is_active, batch_unlocked, active_session_token, created_at
+      `SELECT id, student_code, full_name, mobile, email, avatar_url, class_name, batch_name, is_active, batch_unlocked, active_session_token,
+        COALESCE(presence_status, 'inactive') as presence_status,
+        COALESCE(presence_activity, '') as presence_activity,
+        COALESCE(presence_updated_at, '') as presence_updated_at,
+        created_at
        FROM users WHERE id = ? AND role = 'student'`
     )
     .get(userId) as StudentActivitySnapshot['student'] | undefined;
@@ -554,13 +577,16 @@ async function syncSingleStudentToSupabase(userId: string): Promise<boolean> {
     role: 'student',
     class_name: snapshot.student.class_name,
     batch_name: snapshot.student.batch_name,
+    is_active: snapshot.student.is_active === 1,
     batch_unlocked: snapshot.student.batch_unlocked === 1,
     active_session_token: snapshot.student.active_session_token || '',
     updated_at: snapshot.syncedAt,
   }).catch(() => false);
 
   const passcode = getServerCloudAdminPasscode();
-  if (!passcode) return false;
+  if (!passcode) {
+    return syncStudentActivityDirectToSupabase(snapshot).catch(() => false);
+  }
   await upsertBatchEntity(passcode, 'notification', {
     id: `stu_act_${userId}`,
     user_id: '__student_activity__',
@@ -581,20 +607,157 @@ async function syncStudentWithTimeout(userId: string, timeoutMs = 2500): Promise
   ]);
 }
 
+async function resolveCloudStudentAuthState(
+  mobile: string,
+  localUserId?: string
+): Promise<{
+  isActive?: boolean;
+  activeSessionToken?: string;
+  batchUnlocked?: boolean;
+  unlockedCourseIds: string[];
+  avatarUrl?: string;
+  cloudUserId?: string;
+  fullName?: string;
+  email?: string;
+  studentCode?: string;
+  syncedAt?: string;
+}> {
+  const [remoteProfile, cloud] = await Promise.all([
+    fetchUserProfileFromSupabase(localUserId || '', mobile).catch(() => null),
+    pullBatchContent(true).catch(() => null),
+  ]);
+
+  let newestSnapshot: StudentActivitySnapshot | null = null;
+  if (cloud?.notifications) {
+    const matches: StudentActivitySnapshot[] = [];
+    for (const row of cloud.notifications) {
+      if (row.type !== 'student_activity_sync') continue;
+      try {
+        const parsed = JSON.parse(row.message) as StudentActivitySnapshot;
+        if (
+          parsed?.student &&
+          (parsed.student.mobile === mobile || (localUserId && parsed.student.id === localUserId))
+        ) {
+          matches.push(parsed);
+        }
+      } catch {
+        // skip invalid snapshot
+      }
+    }
+    matches.sort((a, b) => (b.syncedAt || '').localeCompare(a.syncedAt || ''));
+    if (matches.length > 0) {
+      newestSnapshot = matches[0];
+    }
+  }
+
+  const profileUpdated = remoteProfile?.updated_at || '';
+  const snapSynced = newestSnapshot?.syncedAt || '';
+
+  let isActive: boolean | undefined;
+  if (remoteProfile?.is_active !== undefined && (!snapSynced || profileUpdated >= snapSynced)) {
+    isActive = remoteProfile.is_active !== false;
+  } else if (newestSnapshot?.student && newestSnapshot.student.is_active !== undefined) {
+    isActive = newestSnapshot.student.is_active !== 0;
+  } else if (remoteProfile?.is_active !== undefined) {
+    isActive = remoteProfile.is_active !== false;
+  }
+
+  let activeSessionToken: string | undefined;
+  if (remoteProfile?.active_session_token && (!snapSynced || profileUpdated >= snapSynced)) {
+    activeSessionToken = remoteProfile.active_session_token;
+  } else if (newestSnapshot?.student?.active_session_token) {
+    activeSessionToken = newestSnapshot.student.active_session_token;
+  } else if (remoteProfile?.active_session_token) {
+    activeSessionToken = remoteProfile.active_session_token;
+  }
+
+  const batchUnlocked =
+    Boolean(remoteProfile?.batch_unlocked) || newestSnapshot?.student?.batch_unlocked === 1 || undefined;
+
+  return {
+    isActive,
+    activeSessionToken,
+    batchUnlocked,
+    unlockedCourseIds: Array.isArray(newestSnapshot?.student?.unlocked_course_ids)
+      ? newestSnapshot!.student.unlocked_course_ids!
+      : [],
+    avatarUrl: remoteProfile?.avatar_url || newestSnapshot?.student?.avatar_url || '',
+    cloudUserId: newestSnapshot?.student?.id || remoteProfile?.id || '',
+    fullName: newestSnapshot?.student?.full_name || '',
+    email: newestSnapshot?.student?.email || '',
+    studentCode: newestSnapshot?.student?.student_code || '',
+    syncedAt: profileUpdated >= snapSynced ? profileUpdated : snapSynced,
+  };
+}
+
+const ADMIN_OWNER_ID = 'adm_prime_owner';
+
+function isAdminUserRow(u: { role?: string; mobile?: string } | undefined | null): boolean {
+  return Boolean(u && (u.role === 'admin' || u.mobile === '9999999999'));
+}
+
+function ensureActiveAdminRow(preferredId?: string): AuthenticatedRequest['authUser'] {
+  let adminRow = db.prepare("SELECT * FROM users WHERE role = 'admin' LIMIT 1").get() as
+    | AuthenticatedRequest['authUser']
+    | undefined;
+  if (!adminRow) {
+    const nowIso = new Date().toISOString();
+    const targetId = preferredId && preferredId.startsWith('adm_') ? preferredId : ADMIN_OWNER_ID;
+    const passcodeSeed = getServerCloudAdminPasscode() || crypto.randomBytes(16).toString('hex');
+    db.prepare(`
+      INSERT OR IGNORE INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, batch_unlocked, created_at, updated_at)
+      VALUES (?, ?, 'Prime Study Administrator', '9999999999', '', ?, 'admin', '', '10th', 'Abhay Batch', 1, 1, ?, ?)
+    `).run(targetId, nextStudentCode(), hashPassword(passcodeSeed), nowIso, nowIso);
+    adminRow = db.prepare("SELECT * FROM users WHERE role = 'admin' LIMIT 1").get() as AuthenticatedRequest['authUser'];
+  } else if (adminRow.is_active !== 1) {
+    db.prepare('UPDATE users SET is_active = 1, updated_at = ? WHERE id = ?').run(
+      new Date().toISOString(),
+      adminRow.id
+    );
+    adminRow = { ...adminRow, is_active: 1 };
+  }
+  return adminRow!;
+}
+
 function mergeRemoteStudentSnapshotIntoSqlite(snapshot: StudentActivitySnapshot): void {
   if (!snapshot?.student?.id || !snapshot?.student?.mobile) return;
   const st = snapshot.student;
+  if (st.mobile === '9999999999' || st.id === ADMIN_OWNER_ID) return;
   const nowIso = new Date().toISOString();
 
   const existingById = db
-    .prepare('SELECT id, updated_at, is_active, batch_unlocked, active_session_token, avatar_url FROM users WHERE id = ?')
+    .prepare(
+      'SELECT id, updated_at, is_active, batch_unlocked, active_session_token, avatar_url, presence_status, presence_activity, presence_updated_at FROM users WHERE id = ?'
+    )
     .get(st.id) as
-    | { id: string; updated_at: string; is_active: number; batch_unlocked: number; active_session_token: string; avatar_url: string }
+    | {
+        id: string;
+        updated_at: string;
+        is_active: number;
+        batch_unlocked: number;
+        active_session_token: string;
+        avatar_url: string;
+        presence_status: string;
+        presence_activity: string;
+        presence_updated_at: string;
+      }
     | undefined;
   const existingByMobile = db
-    .prepare("SELECT id, updated_at, is_active, batch_unlocked, active_session_token, avatar_url FROM users WHERE mobile = ? AND role = 'student'")
+    .prepare(
+      "SELECT id, updated_at, is_active, batch_unlocked, active_session_token, avatar_url, presence_status, presence_activity, presence_updated_at FROM users WHERE mobile = ? AND role = 'student'"
+    )
     .get(st.mobile) as
-    | { id: string; updated_at: string; is_active: number; batch_unlocked: number; active_session_token: string; avatar_url: string }
+    | {
+        id: string;
+        updated_at: string;
+        is_active: number;
+        batch_unlocked: number;
+        active_session_token: string;
+        avatar_url: string;
+        presence_status: string;
+        presence_activity: string;
+        presence_updated_at: string;
+      }
     | undefined;
 
   const existingRecord = existingById || existingByMobile;
@@ -602,8 +765,8 @@ function mergeRemoteStudentSnapshotIntoSqlite(snapshot: StudentActivitySnapshot)
 
   if (!existingRecord) {
     db.prepare(`
-      INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, batch_unlocked, active_session_token, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 'student', ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, batch_unlocked, active_session_token, presence_status, presence_activity, presence_updated_at, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'student', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       targetUserId,
       st.student_code || nextStudentCode(),
@@ -617,29 +780,58 @@ function mergeRemoteStudentSnapshotIntoSqlite(snapshot: StudentActivitySnapshot)
       st.is_active === 0 ? 0 : 1,
       st.batch_unlocked === 1 ? 1 : 0,
       st.active_session_token || '',
+      st.presence_status === 'active' ? 'active' : 'inactive',
+      st.presence_activity || '',
+      st.presence_updated_at || '',
       st.created_at || nowIso,
       snapshot.syncedAt || nowIso
     );
   } else {
     const nextUnlocked = existingRecord.batch_unlocked === 1 || st.batch_unlocked === 1 ? 1 : 0;
-    const remoteNewer = Boolean(snapshot.syncedAt && snapshot.syncedAt > (existingRecord.updated_at || ''));
+    const remoteNewer = Boolean(snapshot.syncedAt && snapshot.syncedAt >= (existingRecord.updated_at || ''));
     const nextIsActive =
       remoteNewer && st.is_active !== undefined ? (st.is_active === 0 ? 0 : 1) : existingRecord.is_active;
     const nextSessionToken =
       remoteNewer && st.active_session_token ? st.active_session_token : existingRecord.active_session_token || '';
     const nextAvatar =
       st.avatar_url && (!existingRecord.avatar_url || remoteNewer) ? st.avatar_url : existingRecord.avatar_url || '';
+    const incomingPresenceUpdatedAt = String(st.presence_updated_at || '');
+    const remotePresenceNewer = Boolean(
+      incomingPresenceUpdatedAt &&
+        (!existingRecord.presence_updated_at || incomingPresenceUpdatedAt >= existingRecord.presence_updated_at)
+    );
+    const nextPresenceStatus = remotePresenceNewer
+      ? st.presence_status === 'active'
+        ? 'active'
+        : 'inactive'
+      : existingRecord.presence_status || 'inactive';
+    const nextPresenceActivity = remotePresenceNewer
+      ? st.presence_status === 'active'
+        ? String(st.presence_activity || '')
+        : ''
+      : existingRecord.presence_activity || '';
+    const nextPresenceUpdatedAt = remotePresenceNewer
+      ? incomingPresenceUpdatedAt
+      : existingRecord.presence_updated_at || '';
     if (
       nextUnlocked !== existingRecord.batch_unlocked ||
       nextIsActive !== existingRecord.is_active ||
       nextSessionToken !== existingRecord.active_session_token ||
-      nextAvatar !== (existingRecord.avatar_url || '')
+      nextAvatar !== (existingRecord.avatar_url || '') ||
+      nextPresenceStatus !== (existingRecord.presence_status || 'inactive') ||
+      nextPresenceActivity !== (existingRecord.presence_activity || '') ||
+      nextPresenceUpdatedAt !== (existingRecord.presence_updated_at || '')
     ) {
-      db.prepare('UPDATE users SET is_active = ?, batch_unlocked = ?, active_session_token = ?, avatar_url = ?, updated_at = ? WHERE id = ?').run(
+      db.prepare(
+        'UPDATE users SET is_active = ?, batch_unlocked = ?, active_session_token = ?, avatar_url = ?, presence_status = ?, presence_activity = ?, presence_updated_at = ?, updated_at = ? WHERE id = ?'
+      ).run(
         nextIsActive,
         nextUnlocked,
         nextSessionToken,
         nextAvatar,
+        nextPresenceStatus,
+        nextPresenceActivity,
+        nextPresenceUpdatedAt,
         remoteNewer ? snapshot.syncedAt : existingRecord.updated_at,
         targetUserId
       );
@@ -950,7 +1142,7 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
   const runSync = async () => {
     const cloud = await pullBatchContent(forceRefresh);
 
-    const courseMetaMap = new Map<string, { access_key?: string }>();
+    const courseMetaMap = new Map<string, { access_key?: string; modules_json?: string }>();
     const testMetaMap = new Map<
       string,
       {
@@ -995,6 +1187,7 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
             kind?: string;
             entityType?: string;
             access_key?: string;
+            modules?: unknown;
             thumbnail_url?: string;
             attachments?: Array<{ id: string; name: string; url: string; mimeType: string; sizeLabel?: string }>;
             id?: string;
@@ -1017,7 +1210,13 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
           };
           const metaKind = parsed.kind || parsed.entityType;
           if (metaKind === 'course') {
-            courseMetaMap.set(n.target_id, { access_key: parsed.access_key || '' });
+            const modulesJson = Array.isArray(parsed.modules)
+              ? JSON.stringify(normalizeCourseModules(parsed.modules, { fallbackToDefaults: false }))
+              : '';
+            courseMetaMap.set(n.target_id, {
+              access_key: parsed.access_key || '',
+              modules_json: modulesJson,
+            });
           } else if (metaKind === 'test') {
             testMetaMap.set(n.target_id, {
               thumbnail_url: parsed.thumbnail_url || '',
@@ -1063,12 +1262,13 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
     try {
       db.exec('DELETE FROM courses;');
       const upsertCourse = db.prepare(`
-        INSERT OR REPLACE INTO courses (id, title, class_name, academic_session, description, banner_url, logo_url, price_label, access_key, is_active, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT OR REPLACE INTO courses (id, title, class_name, academic_session, description, banner_url, logo_url, price_label, access_key, modules_json, is_active, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const c of cloud.courses) {
         const meta = courseMetaMap.get(String(c.id));
         const accessKey = String(meta?.access_key ?? c.access_key ?? '').trim();
+        const modulesJson = meta?.modules_json || '';
         upsertCourse.run(
           String(c.id),
           normalizeCourseTitle(c.title, c.id),
@@ -1079,6 +1279,7 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
           String(c.logo_url || ''),
           normalizePriceLabel(c.price_label, accessKey),
           accessKey,
+          modulesJson,
           c.is_active === false || c.is_active === 0 ? 0 : 1,
           String(c.created_at || new Date().toISOString()),
           String(c.updated_at || c.created_at || new Date().toISOString())
@@ -1229,7 +1430,11 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
 
       db.exec('COMMIT');
     } catch (txErr) {
-      db.exec('ROLLBACK');
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // ignore if transaction already closed
+      }
       throw txErr;
     }
   };
@@ -1258,6 +1463,9 @@ interface AuthenticatedRequest extends express.Request {
     is_active: number;
     batch_unlocked: number;
     active_session_token: string;
+    presence_status?: string;
+    presence_activity?: string;
+    presence_updated_at?: string;
     created_at: string;
     updated_at: string;
   };
@@ -1372,17 +1580,36 @@ function isUserBatchUnlocked(user: AuthenticatedRequest['authUser'] | undefined)
 function requireAuth(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction): void {
   const session = extractSession(req);
   if (!session) {
-    res.status(401).json({ error: 'Authentication required. Please log in.' });
+    res.status(401).json({ error: 'Authentication required. Please log in.', code: 'AUTH_REQUIRED' });
     return;
   }
-  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(session.userId) as
+  let user = db.prepare('SELECT * FROM users WHERE id = ?').get(session.userId) as
     | AuthenticatedRequest['authUser']
     | undefined;
-  if (!user || user.is_active !== 1) {
+  if (!user && session.role === 'admin') {
+    user = ensureActiveAdminRow(session.userId);
+  }
+  if (!user) {
     clearSessionCookie(res);
     res.status(401).json({
-      error: user ? 'Your account has been suspended by an administrator.' : 'Account unavailable or disabled.',
+      error: 'Session expired. Please log in again.',
+      code: 'SESSION_EXPIRED',
+    });
+    return;
+  }
+  if (isAdminUserRow(user)) {
+    if (user.is_active !== 1) {
+      db.prepare('UPDATE users SET is_active = 1, updated_at = ? WHERE id = ?').run(
+        new Date().toISOString(),
+        user.id
+      );
+      user = { ...user, is_active: 1 };
+    }
+  } else if (user.is_active !== 1) {
+    res.status(403).json({
+      error: 'Your account has been suspended by an administrator.',
       code: 'ACCOUNT_SUSPENDED',
+      suspended: true,
     });
     return;
   }
@@ -1443,14 +1670,15 @@ function applyApiCorsHeaders(req: express.Request, res: express.Response): void 
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, Authorization, X-Requested-With, X-Apk-Filename, X-Admin-Passcode'
+    'Content-Type, Authorization, X-Requested-With, X-Apk-Filename, X-File-Name, X-File-Mime, X-Upload-Id, X-Chunk-Index, X-Total-Chunks, X-Admin-Passcode'
   );
 }
 
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '60mb' }));
+  app.use(express.json({ limit: '250mb' }));
+  app.use(express.urlencoded({ limit: '250mb', extended: true }));
   app.use('/api', (req, res, next) => {
     applyApiCorsHeaders(req, res);
     if (req.method === 'OPTIONS') {
@@ -1599,24 +1827,39 @@ async function startServer() {
       res.status(400).json({ error: 'Please enter a valid 10-digit Indian mobile number.' });
       return;
     }
-    if (!['signup', 'login', 'reset', 'change_mobile'].includes(purpose)) {
+    if (purpose === 'change_mobile') {
+      res.status(400).json({ error: 'Registered mobile number cannot be changed once registered.' });
+      return;
+    }
+    if (!['signup', 'login', 'reset'].includes(purpose)) {
       res.status(400).json({ error: 'Invalid OTP purpose.' });
       return;
     }
 
-    const existingUser = db.prepare('SELECT id, is_active FROM users WHERE mobile = ?').get(mobile) as
-      | { id: string; is_active: number }
+    const existingUser = db.prepare('SELECT id, role, is_active FROM users WHERE mobile = ?').get(mobile) as
+      | { id: string; role: string; is_active: number }
       | undefined;
-    if (purpose === 'signup' && existingUser && existingUser.is_active !== 1) {
-      res.status(403).json({ error: 'Your account has been suspended by an administrator.' });
+    const isAdminMobileOrRole = mobile === '9999999999' || existingUser?.role === 'admin';
+    const cloudState = isAdminMobileOrRole
+      ? null
+      : await resolveCloudStudentAuthState(mobile, existingUser?.id).catch(() => null);
+    if (
+      !isAdminMobileOrRole &&
+      (cloudState?.isActive === false ||
+        (existingUser && existingUser.is_active !== 1 && cloudState?.isActive !== true))
+    ) {
+      if (existingUser && cloudState?.isActive === false) {
+        db.prepare('UPDATE users SET is_active = 0 WHERE id = ?').run(existingUser.id);
+      }
+      res.status(403).json({
+        error: 'Your account has been suspended by an administrator.',
+        code: 'ACCOUNT_SUSPENDED',
+        suspended: true,
+      });
       return;
     }
-    if (purpose === 'reset' && !existingUser) {
+    if (purpose === 'reset' && !existingUser && !cloudState?.cloudUserId) {
       res.status(404).json({ error: 'No student account found with this mobile number.' });
-      return;
-    }
-    if (purpose === 'change_mobile' && existingUser) {
-      res.status(409).json({ error: 'This mobile number is already linked to another account.' });
       return;
     }
 
@@ -1743,11 +1986,28 @@ async function startServer() {
       return;
     }
 
-    const existing = db.prepare('SELECT * FROM users WHERE mobile = ?').get(mobile) as
+    let existing = db.prepare('SELECT * FROM users WHERE mobile = ?').get(mobile) as
       | AuthenticatedRequest['authUser']
       | undefined;
-    if (existing && existing.is_active !== 1) {
-      res.status(403).json({ error: 'Your account has been suspended by an administrator.' });
+    if (!existing) {
+      await syncAllStudentsWithSupabase(false).catch(() => {});
+      existing = db.prepare('SELECT * FROM users WHERE mobile = ?').get(mobile) as
+        | AuthenticatedRequest['authUser']
+        | undefined;
+    }
+    const cloudSignupState = await resolveCloudStudentAuthState(mobile, existing?.id).catch(() => null);
+    if (
+      cloudSignupState?.isActive === false ||
+      (existing && existing.is_active !== 1 && cloudSignupState?.isActive !== true)
+    ) {
+      if (existing && cloudSignupState?.isActive === false) {
+        db.prepare('UPDATE users SET is_active = 0 WHERE id = ?').run(existing.id);
+      }
+      res.status(403).json({
+        error: 'Your account has been suspended by an administrator.',
+        code: 'ACCOUNT_SUSPENDED',
+        suspended: true,
+      });
       return;
     }
 
@@ -1852,38 +2112,88 @@ async function startServer() {
         | undefined;
     }
 
+    const isAdminLoginUser = isAdminUserRow(user) || mobile === '9999999999';
+    const cloudLoginState = isAdminLoginUser
+      ? null
+      : await resolveCloudStudentAuthState(mobile, user?.id).catch(() => null);
+    if (user && isAdminLoginUser && user.is_active !== 1) {
+      db.prepare('UPDATE users SET is_active = 1, updated_at = ? WHERE id = ?').run(
+        new Date().toISOString(),
+        user.id
+      );
+      user.is_active = 1;
+    } else if (user && cloudLoginState) {
+      const effectiveActive =
+        cloudLoginState.isActive !== undefined && (!cloudLoginState.syncedAt || cloudLoginState.syncedAt >= user.updated_at)
+          ? cloudLoginState.isActive
+            ? 1
+            : 0
+          : user.is_active;
+      if (effectiveActive !== user.is_active) {
+        db.prepare('UPDATE users SET is_active = ?, updated_at = ? WHERE id = ?').run(
+          effectiveActive,
+          cloudLoginState.syncedAt || new Date().toISOString(),
+          user.id
+        );
+        user.is_active = effectiveActive;
+      }
+    }
+
     if (mode === 'otp') {
+      if (
+        !isAdminLoginUser &&
+        (cloudLoginState?.isActive === false || (user && user.is_active !== 1))
+      ) {
+        res.status(403).json({
+          error: 'Your account has been suspended by an administrator.',
+          code: 'ACCOUNT_SUSPENDED',
+          suspended: true,
+        });
+        return;
+      }
       const otpCheck = await verifyAndConsumeOtp(mobile, 'login', otp, sessionId);
       if (!otpCheck.ok) {
         res.status(401).json({ error: otpCheck.error });
         return;
       }
       if (!user) {
-        const userId = generateId('stu');
-        const studentCode = nextStudentCode();
+        const userId = cloudLoginState?.cloudUserId || generateId('stu');
+        const studentCode = cloudLoginState?.studentCode || nextStudentCode();
         const nowIso = new Date().toISOString();
-        const fullName = `Student ${mobile.slice(-4)}`;
+        const fullName = cloudLoginState?.fullName || `Student ${mobile.slice(-4)}`;
         const passwordHash = hashPassword(crypto.randomBytes(16).toString('hex'));
 
         db.prepare(`
           INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, batch_unlocked, active_session_token, created_at, updated_at)
-          VALUES (?, ?, ?, ?, '', ?, 'student', '', '10th', 'Abhay Batch', 1, 0, '', ?, ?)
-        `).run(userId, studentCode, fullName, mobile, passwordHash, nowIso, nowIso);
+          VALUES (?, ?, ?, ?, ?, ?, 'student', ?, '10th', 'Abhay Batch', 1, ?, '', ?, ?)
+        `).run(
+          userId,
+          studentCode,
+          fullName,
+          mobile,
+          cloudLoginState?.email || '',
+          passwordHash,
+          cloudLoginState?.avatarUrl || '',
+          cloudLoginState?.batchUnlocked ? 1 : 0,
+          nowIso,
+          nowIso
+        );
 
         user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as AuthenticatedRequest['authUser'] & {
           password_hash: string;
         };
-      } else if (user.is_active !== 1) {
-        res.status(403).json({ error: 'Your account has been suspended by an administrator.' });
-        return;
       }
     } else {
       if (!user) {
         res.status(401).json({ error: 'No account found for this mobile number.' });
         return;
       }
-      if (user.is_active !== 1) {
-        res.status(403).json({ error: 'Your account has been suspended by an administrator.' });
+      if (!isAdminLoginUser && (user.is_active !== 1 || cloudLoginState?.isActive === false)) {
+        res.status(403).json({
+          error: 'Your account has been suspended by an administrator.',
+          code: 'ACCOUNT_SUSPENDED',
+          suspended: true,
+        });
         return;
       }
       if (!password || !verifyPassword(password, user.password_hash)) {
@@ -1969,73 +2279,219 @@ async function startServer() {
     res.json({ success: true, message: 'Password updated successfully. Please log in.' });
   });
 
-  app.post('/api/auth/logout', (_req, res) => {
+  app.post('/api/auth/logout', (req, res) => {
+    const session = extractSession(req);
+    if (session?.userId && session.role === 'student') {
+      const nowIso = new Date().toISOString();
+      try {
+        db.prepare(
+          "UPDATE users SET presence_status = 'inactive', presence_activity = '', presence_updated_at = ? WHERE id = ?"
+        ).run(nowIso, session.userId);
+        void syncStudentWithTimeout(session.userId, 1500).catch(() => {});
+      } catch {
+        // ignore non-fatal logout presence update failure
+      }
+    }
     clearSessionCookie(res);
     res.json({ success: true });
   });
 
-  app.get('/api/auth/me', requireAuth, async (req: AuthenticatedRequest, res) => {
-    const current = req.authUser!;
-    if (current.role === 'student') {
-      const remoteProfile = await fetchUserProfileFromSupabase(current.id, current.mobile).catch(() => null);
-      if (remoteProfile) {
-        if (remoteProfile.batch_unlocked && current.batch_unlocked !== 1) {
-          db.prepare('UPDATE users SET batch_unlocked = 1 WHERE id = ?').run(current.id);
-        }
-        if (
-          remoteProfile.active_session_token &&
-          req.sessionToken &&
-          remoteProfile.active_session_token !== req.sessionToken &&
-          (!remoteProfile.updated_at || remoteProfile.updated_at >= current.updated_at)
-        ) {
-          db.prepare('UPDATE users SET active_session_token = ?, updated_at = ? WHERE id = ?').run(
-            remoteProfile.active_session_token,
-            remoteProfile.updated_at || new Date().toISOString(),
-            current.id
-          );
-          clearSessionCookie(res);
-          res.status(401).json({
-            error: 'You have been logged out because your account was signed in on another device.',
-            code: 'SESSION_REPLACED',
-          });
-          return;
-        }
-      }
+  const studentPresenceLastCloudSync = new Map<string, number>();
+
+  app.post('/api/student/presence', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const user = req.authUser!;
+    if (user.role !== 'student') {
+      res.json({ success: true, ignored: true });
+      return;
     }
-    const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(current.id) as AuthenticatedRequest['authUser'];
-    res.json({ user: sanitizeUser(fresh) });
+
+    const rawStatus = String(req.body?.status || '').trim().toLowerCase();
+    const nextStatus = rawStatus === 'active' ? 'active' : 'inactive';
+    const nextActivity =
+      nextStatus === 'active'
+        ? String(req.body?.activity || 'Using App').trim().slice(0, 120) || 'Using App'
+        : '';
+    const nowIso = new Date().toISOString();
+
+    const prevStatus = String(user.presence_status || 'inactive').toLowerCase();
+    const prevActivity = String(user.presence_activity || '');
+
+    db.prepare(
+      'UPDATE users SET presence_status = ?, presence_activity = ?, presence_updated_at = ? WHERE id = ?'
+    ).run(nextStatus, nextActivity, nowIso, user.id);
+
+    const statusChanged = prevStatus !== nextStatus;
+    const activityChanged = prevActivity !== nextActivity;
+    const lastSync = studentPresenceLastCloudSync.get(user.id) || 0;
+    const nowMs = Date.now();
+    if (statusChanged || activityChanged || nowMs - lastSync >= 15_000) {
+      studentPresenceLastCloudSync.set(user.id, nowMs);
+      void syncStudentWithTimeout(user.id, 2000).catch(() => {});
+    }
+
+    res.json({
+      success: true,
+      status: nextStatus,
+      activity: nextActivity,
+      updatedAt: nowIso,
+    });
   });
 
-  app.get('/api/auth/session-check', requireAuth, async (req: AuthenticatedRequest, res) => {
-    const current = req.authUser!;
-    if (current.role === 'student') {
-      const remoteProfile = await fetchUserProfileFromSupabase(current.id, current.mobile).catch(() => null);
-      if (remoteProfile) {
-        if (remoteProfile.batch_unlocked && current.batch_unlocked !== 1) {
-          db.prepare('UPDATE users SET batch_unlocked = 1 WHERE id = ?').run(current.id);
-        }
+  async function verifySessionAndCloudState(
+    req: express.Request,
+    res: express.Response
+  ): Promise<{ user: AuthenticatedRequest['authUser']; sessionToken: string } | null> {
+    const session = extractSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Authentication required. Please log in.', code: 'AUTH_REQUIRED' });
+      return null;
+    }
+    let current = db.prepare('SELECT * FROM users WHERE id = ?').get(session.userId) as
+      | AuthenticatedRequest['authUser']
+      | undefined;
+    if (!current && session.role === 'admin') {
+      current = ensureActiveAdminRow(session.userId);
+    }
+    if (!current) {
+      clearSessionCookie(res);
+      res.status(401).json({ error: 'Session expired. Please log in again.', code: 'SESSION_EXPIRED' });
+      return null;
+    }
+
+    if (current.role === 'student' && current.mobile !== '9999999999') {
+      const cloudState = await resolveCloudStudentAuthState(current.mobile, current.id).catch(() => null);
+      if (cloudState) {
+        const nowIso = new Date().toISOString();
+        const remoteNewer = !cloudState.syncedAt || cloudState.syncedAt >= (current.updated_at || '');
+        const nextUnlocked = cloudState.batchUnlocked || current.batch_unlocked === 1 ? 1 : 0;
+        const nextIsActive =
+          remoteNewer && cloudState.isActive !== undefined
+            ? cloudState.isActive
+              ? 1
+              : 0
+            : current.is_active;
+        const nextSessionToken =
+          remoteNewer && cloudState.activeSessionToken
+            ? cloudState.activeSessionToken
+            : current.active_session_token || '';
+
         if (
-          remoteProfile.active_session_token &&
-          req.sessionToken &&
-          remoteProfile.active_session_token !== req.sessionToken &&
-          (!remoteProfile.updated_at || remoteProfile.updated_at >= current.updated_at)
+          nextUnlocked !== current.batch_unlocked ||
+          nextIsActive !== current.is_active ||
+          nextSessionToken !== current.active_session_token
         ) {
-          db.prepare('UPDATE users SET active_session_token = ?, updated_at = ? WHERE id = ?').run(
-            remoteProfile.active_session_token,
-            remoteProfile.updated_at || new Date().toISOString(),
+          db.prepare(
+            'UPDATE users SET is_active = ?, batch_unlocked = ?, active_session_token = ?, updated_at = ? WHERE id = ?'
+          ).run(
+            nextIsActive,
+            nextUnlocked,
+            nextSessionToken,
+            cloudState.syncedAt || nowIso,
             current.id
           );
-          clearSessionCookie(res);
-          res.status(401).json({
-            error: 'You have been logged out because your account was signed in on another device.',
-            code: 'SESSION_REPLACED',
-          });
-          return;
+        }
+        for (const cid of cloudState.unlockedCourseIds) {
+          if (cid) {
+            db.prepare('INSERT OR IGNORE INTO course_unlocks (user_id, course_id, unlocked_at) VALUES (?, ?, ?)').run(
+              current.id,
+              cid,
+              nowIso
+            );
+          }
+        }
+        current = db.prepare('SELECT * FROM users WHERE id = ?').get(current.id) as
+          | AuthenticatedRequest['authUser']
+          | undefined;
+      }
+    }
+
+    if (!current) {
+      clearSessionCookie(res);
+      res.status(401).json({ error: 'Session expired. Please log in again.', code: 'SESSION_EXPIRED' });
+      return null;
+    }
+
+    if (isAdminUserRow(current)) {
+      if (current.is_active !== 1) {
+        db.prepare('UPDATE users SET is_active = 1, updated_at = ? WHERE id = ?').run(
+          new Date().toISOString(),
+          current.id
+        );
+        current = { ...current, is_active: 1 };
+      }
+    } else if (current.is_active !== 1) {
+      res.status(403).json({
+        error: 'Your account has been suspended by an administrator.',
+        code: 'ACCOUNT_SUSPENDED',
+        suspended: true,
+        valid: false,
+        user: sanitizeUser(current),
+      });
+      return null;
+    }
+
+    if (
+      current.role === 'student' &&
+      current.active_session_token &&
+      session.sessionToken &&
+      session.sessionToken !== current.active_session_token
+    ) {
+      clearSessionCookie(res);
+      res.status(401).json({
+        error: 'You have been logged out because your account was signed in on another device.',
+        code: 'SESSION_REPLACED',
+      });
+      return null;
+    }
+
+    return { user: current, sessionToken: session.sessionToken || '' };
+  }
+
+  app.get('/api/auth/me', async (req, res) => {
+    const verified = await verifySessionAndCloudState(req, res);
+    if (!verified) return;
+    res.json({ user: sanitizeUser(verified.user) });
+  });
+
+  app.get('/api/auth/session-check', async (req, res) => {
+    const verified = await verifySessionAndCloudState(req, res);
+    if (!verified) return;
+    res.json({ ok: true, valid: true, user: sanitizeUser(verified.user) });
+  });
+
+  app.post('/api/auth/check-suspension', async (req, res) => {
+    const mobile = normalizeMobile(req.body?.mobile);
+    if (!mobile) {
+      res.status(400).json({ error: 'Valid 10-digit mobile number is required.' });
+      return;
+    }
+    if (mobile === '9999999999') {
+      res.json({ isActive: true });
+      return;
+    }
+    const adminByMobile = db.prepare("SELECT id FROM users WHERE mobile = ? AND role = 'admin' LIMIT 1").get(mobile);
+    if (adminByMobile) {
+      res.json({ isActive: true });
+      return;
+    }
+    const existing = db.prepare("SELECT id, is_active, updated_at FROM users WHERE mobile = ? AND role = 'student'").get(mobile) as
+      | { id: string; is_active: number; updated_at: string }
+      | undefined;
+    const cloudState = await resolveCloudStudentAuthState(mobile, existing?.id).catch(() => null);
+    let isActive = existing ? existing.is_active === 1 : true;
+    if (cloudState && cloudState.isActive !== undefined) {
+      if (!existing || !cloudState.syncedAt || cloudState.syncedAt >= (existing.updated_at || '')) {
+        isActive = cloudState.isActive;
+        if (existing) {
+          db.prepare('UPDATE users SET is_active = ?, updated_at = ? WHERE id = ?').run(
+            isActive ? 1 : 0,
+            cloudState.syncedAt || new Date().toISOString(),
+            existing.id
+          );
         }
       }
     }
-    const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(current.id) as AuthenticatedRequest['authUser'];
-    res.json({ ok: true, user: sanitizeUser(fresh) });
+    res.json({ isActive });
   });
 
   app.post('/api/batch/unlock', requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -2187,18 +2643,22 @@ async function startServer() {
   app.put('/api/profile', requireAuth, async (req: AuthenticatedRequest, res) => {
     const user = req.authUser!;
     const fullName = req.body?.fullName !== undefined ? String(req.body.fullName).trim() : user.full_name;
-    const email = req.body?.email !== undefined ? String(req.body.email).trim().slice(0, 120) : user.email;
     let avatarUrl = req.body?.avatarUrl !== undefined ? String(req.body.avatarUrl).trim() : user.avatar_url;
-    const newMobileRaw = req.body?.newMobile;
-    const mobileOtp = req.body?.otp;
-    const sessionId = req.body?.sessionId;
+
+    const submittedMobile = req.body?.newMobile ?? req.body?.mobile;
+    if (
+      submittedMobile !== undefined &&
+      String(submittedMobile).trim() !== '' &&
+      normalizeMobile(String(submittedMobile)) !== user.mobile
+    ) {
+      res.status(400).json({
+        error: 'Registered mobile number cannot be changed. Only your name and profile picture can be updated.',
+      });
+      return;
+    }
 
     if (fullName.length < 2 || fullName.length > 80) {
       res.status(400).json({ error: 'Full name must be between 2 and 80 characters.' });
-      return;
-    }
-    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      res.status(400).json({ error: 'Please enter a valid email address.' });
       return;
     }
 
@@ -2211,8 +2671,8 @@ async function startServer() {
       }
       const ext = match[1] === 'jpeg' ? 'jpg' : match[1];
       const buffer = Buffer.from(match[2], 'base64');
-      if (buffer.length > 3 * 1024 * 1024) {
-        res.status(400).json({ error: 'Avatar image must be under 3 MB.' });
+      if (buffer.length > 5 * 1024 * 1024) {
+        res.status(400).json({ error: 'Avatar image must be under 5 MB.' });
         return;
       }
       const filename = `avatar_${user.id}_${Date.now()}.${ext}`;
@@ -2228,30 +2688,10 @@ async function startServer() {
       return;
     }
 
-    let finalMobile = user.mobile;
-    if (newMobileRaw && String(newMobileRaw).trim() !== '' && normalizeMobile(String(newMobileRaw)) !== user.mobile) {
-      const normalized = normalizeMobile(String(newMobileRaw));
-      if (!normalized) {
-        res.status(400).json({ error: 'Invalid new mobile number.' });
-        return;
-      }
-      const taken = db.prepare('SELECT id FROM users WHERE mobile = ? AND id != ?').get(normalized, user.id);
-      if (taken) {
-        res.status(409).json({ error: 'Mobile number is already in use.' });
-        return;
-      }
-      const otpCheck = await verifyAndConsumeOtp(normalized, 'change_mobile', mobileOtp, sessionId);
-      if (!otpCheck.ok) {
-        res.status(400).json({ error: otpCheck.error });
-        return;
-      }
-      finalMobile = normalized;
-    }
-
     const nowIso = new Date().toISOString();
     db.prepare(`
-      UPDATE users SET full_name = ?, email = ?, avatar_url = ?, mobile = ?, updated_at = ? WHERE id = ?
-    `).run(fullName, email, avatarUrl, finalMobile, nowIso, user.id);
+      UPDATE users SET full_name = ?, avatar_url = ?, updated_at = ? WHERE id = ?
+    `).run(fullName, avatarUrl, nowIso, user.id);
 
     if (user.role === 'student') {
       syncSingleStudentToSupabase(user.id).catch(() => {});
@@ -2294,7 +2734,7 @@ async function startServer() {
     try {
       await syncBatchContentToSqlite(req.query.refresh === '1');
       const rawCourses = db.prepare('SELECT * FROM courses WHERE is_active = 1 ORDER BY created_at ASC').all() as Array<
-        Record<string, unknown> & { id: string; access_key: string }
+        Record<string, unknown> & { id: string; access_key: string; modules_json?: string }
       >;
       const isAdmin = req.authUser?.role === 'admin';
       const unlockedSet = getUnlockedCourseIdSet(req.authUser!.id);
@@ -2302,12 +2742,14 @@ async function startServer() {
         const keyStr = String(c.access_key || '').trim();
         const hasAccessKey = Boolean(keyStr);
         const isLocked = !isCourseUnlockedForUser(req.authUser, c.id, keyStr, unlockedSet);
-        const { access_key: _hiddenKey, ...safeCourse } = c;
+        const modules = parseCourseModulesJson(c.modules_json);
+        const { access_key: _hiddenKey, modules_json: _hiddenModulesJson, ...safeCourse } = c;
         return {
           ...safeCourse,
           price_label: hasAccessKey ? normalizePriceLabel(c.price_label, keyStr) : 'Free Course',
           has_access_key: hasAccessKey,
           is_locked: isLocked,
+          modules,
           ...(isAdmin ? { access_key: keyStr } : {}),
         };
       });
@@ -2332,7 +2774,7 @@ async function startServer() {
         sql += ' AND category = ?';
         params.push(category);
       }
-      sql += ' ORDER BY created_at ASC';
+      sql += ' ORDER BY created_at DESC';
       const folders = db.prepare(sql).all(...params);
       res.json({ folders });
     } catch (err) {
@@ -2452,7 +2894,7 @@ async function startServer() {
         sql += ' AND m.subject = ?';
         params.push(subject);
       }
-      sql += ' ORDER BY m.chapter_number ASC, m.created_at DESC';
+      sql += ' ORDER BY m.created_at DESC, m.chapter_number DESC';
 
       const allMaterials = db.prepare(sql).all(...params) as Array<Record<string, unknown> & { course_id: string }>;
       const materials = allMaterials.filter((m) =>
@@ -2723,7 +3165,7 @@ async function startServer() {
             (SELECT COUNT(*) FROM test_attempts ta WHERE ta.test_id = t.id AND ta.user_id = ?) as attempt_count
            FROM tests t
            WHERE t.is_published = 1
-           ORDER BY t.scheduled_date ASC, t.created_at DESC`
+           ORDER BY COALESCE(NULLIF(t.created_at, ''), t.scheduled_date) DESC, t.scheduled_date DESC`
         )
         .all(req.authUser!.id, req.authUser!.id, req.authUser!.id) as Array<{
         id: string;
@@ -2735,6 +3177,7 @@ async function startServer() {
         duration_minutes: number;
         total_marks: number;
         scheduled_date: string;
+        created_at?: string;
         questions_json: string;
         attachments_json?: string;
         latest_score: number | null;
@@ -2771,6 +3214,7 @@ async function startServer() {
           duration_minutes: t.duration_minutes,
           total_marks: t.total_marks,
           scheduled_date: t.scheduled_date,
+          created_at: t.created_at || '',
           question_count: questionCount,
           attachments,
           latest_score: t.latest_score,
@@ -3182,7 +3626,7 @@ async function startServer() {
     try {
       await syncBatchContentToSqlite(req.query.refresh === '1');
       const { unlockedSet, coursesById } = getCourseLockMapForUser(req.authUser!);
-      const rows = db.prepare('SELECT * FROM live_classes ORDER BY scheduled_start ASC').all() as Array<{
+      const rows = db.prepare('SELECT * FROM live_classes ORDER BY scheduled_start DESC, created_at DESC').all() as Array<{
         id: string;
         course_id: string;
         title: string;
@@ -3519,7 +3963,7 @@ async function startServer() {
     ).filter((r) => !r.course_id || isEntityUnlockedForUser(req.authUser, r.course_id, unlockedSet, coursesById));
 
     const downloadFolders = db
-      .prepare("SELECT * FROM folders WHERE category = 'downloads' ORDER BY created_at ASC")
+      .prepare("SELECT * FROM folders WHERE category = 'downloads' ORDER BY created_at DESC")
       .all();
 
     const catalogItems = (
@@ -3528,7 +3972,7 @@ async function startServer() {
           `SELECT m.*
            FROM study_materials m
            WHERE m.category = 'downloads' OR TRIM(COALESCE(m.download_folder_id, '')) != ''
-           ORDER BY m.chapter_number ASC, m.created_at DESC`
+           ORDER BY m.created_at DESC, m.chapter_number DESC`
         )
         .all() as Array<Record<string, unknown> & { course_id: string }>
     ).filter(
@@ -3812,16 +4256,16 @@ async function startServer() {
           | undefined;
         if (!adminUser) {
           const nowIso = new Date().toISOString();
-          const adminId = generateId('adm');
+          const adminId = ADMIN_OWNER_ID;
           db.prepare(`
-            INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, created_at, updated_at)
-            VALUES (?, ?, 'Prime Study Administrator', '9999999999', '', ?, 'admin', '', '10th', 'Abhay Batch', 1, ?, ?)
+            INSERT INTO users (id, student_code, full_name, mobile, email, password_hash, role, avatar_url, class_name, batch_name, is_active, batch_unlocked, created_at, updated_at)
+            VALUES (?, ?, 'Prime Study Administrator', '9999999999', '', ?, 'admin', '', '10th', 'Abhay Batch', 1, 1, ?, ?)
           `).run(adminId, nextStudentCode(), hashPassword(passcode), nowIso, nowIso);
           adminUser = db.prepare('SELECT * FROM users WHERE id = ?').get(adminId) as AuthenticatedRequest['authUser'];
         } else {
-          db.prepare("UPDATE users SET full_name = 'Prime Study Administrator', batch_name = 'Abhay Batch' WHERE id = ?").run(
-            adminUser.id
-          );
+          db.prepare(
+            "UPDATE users SET full_name = 'Prime Study Administrator', batch_name = 'Abhay Batch', is_active = 1, batch_unlocked = 1 WHERE id = ?"
+          ).run(adminUser.id);
           adminUser = db.prepare('SELECT * FROM users WHERE id = ?').get(adminUser.id) as AuthenticatedRequest['authUser'];
         }
 
@@ -3926,6 +4370,9 @@ async function startServer() {
   function queryAdminStudentsList(q: string, cloudSynced: boolean) {
     let sql = `
       SELECT u.id, u.student_code, u.full_name, u.mobile, u.email, u.avatar_url, u.class_name, u.batch_name, u.is_active, u.batch_unlocked, u.created_at,
+        COALESCE(u.presence_status, 'inactive') as presence_status,
+        COALESCE(u.presence_activity, '') as presence_activity,
+        COALESCE(u.presence_updated_at, '') as presence_updated_at,
         (SELECT COUNT(*) FROM student_progress sp
           JOIN study_materials m ON m.id = sp.material_id
           WHERE sp.user_id = u.id AND m.category = 'lectures' AND (sp.watched_seconds > 0 OR sp.completed = 1)) as watched_lectures_count,
@@ -3944,6 +4391,8 @@ async function startServer() {
           SELECT MAX(ta.submitted_at) as ts FROM test_attempts ta WHERE ta.user_id = u.id
           UNION ALL
           SELECT MAX(COALESCE(NULLIF(st.updated_at, ''), st.created_at)) as ts FROM support_tickets st WHERE st.user_id = u.id
+          UNION ALL
+          SELECT NULLIF(u.presence_updated_at, '') as ts
         )) as last_activity_at,
         (SELECT COUNT(*) FROM support_tickets st WHERE st.user_id = u.id AND st.status != 'Resolved') as open_tickets_count,
         (SELECT COUNT(*) FROM support_tickets st WHERE st.user_id = u.id) as total_tickets_count
@@ -3958,19 +4407,38 @@ async function startServer() {
     }
     sql += ' ORDER BY open_tickets_count DESC, u.created_at DESC';
     const rows = db.prepare(sql).all(...params) as Array<Record<string, unknown> & { id: string }>;
-    return rows.map((row) => ({
-      ...row,
-      avatar_url: String(row.avatar_url || ''),
-      batch_name: normalizeStudentBatchName(row.batch_name),
-      cloud_synced: cloudSynced,
-      open_tickets_count: Number(row.open_tickets_count || 0),
-      total_tickets_count: Number(row.total_tickets_count || 0),
-    }));
+    return rows
+      .map((row) => {
+        const isOnlineNow = isStudentCurrentlyOnline(row.presence_status, row.presence_updated_at);
+        const presenceUpdatedAt = String(row.presence_updated_at || '') || null;
+        return {
+          ...row,
+          avatar_url: String(row.avatar_url || ''),
+          batch_name: normalizeStudentBatchName(row.batch_name),
+          is_online: isOnlineNow,
+          presence_status: isOnlineNow ? 'active' : 'inactive',
+          presence_activity: isOnlineNow ? String(row.presence_activity || 'Using App') : '',
+          presence_updated_at: presenceUpdatedAt,
+          cloud_synced: cloudSynced,
+          open_tickets_count: Number(row.open_tickets_count || 0),
+          total_tickets_count: Number(row.total_tickets_count || 0),
+        };
+      })
+      .sort((a, b) => {
+        if (a.is_online !== b.is_online) return a.is_online ? -1 : 1;
+        if (b.open_tickets_count !== a.open_tickets_count) {
+          return b.open_tickets_count - a.open_tickets_count;
+        }
+        return String((b as Record<string, unknown>).created_at || '').localeCompare(
+          String((a as Record<string, unknown>).created_at || '')
+        );
+      });
   }
 
   app.get('/api/admin/students', requireAdmin, async (req, res) => {
     const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
-    const syncInfo = await syncAllStudentsWithSupabase(true);
+    const isLivePoll = req.query.live === '1' || req.query.live === 'true';
+    const syncInfo = await syncAllStudentsWithSupabase(!isLivePoll);
     const students = queryAdminStudentsList(q, syncInfo.cloudSynced);
     res.json({
       students,
@@ -4003,16 +4471,25 @@ async function startServer() {
   });
 
   app.get('/api/admin/students/:id/activity', requireAdmin, async (req, res) => {
-    const syncInfo = await syncAllStudentsWithSupabase(true);
+    const isLivePoll = req.query.live === '1' || req.query.live === 'true';
+    const syncInfo = await syncAllStudentsWithSupabase(!isLivePoll);
     const snapshot = buildStudentActivitySnapshot(req.params.id);
     if (!snapshot) {
       res.status(404).json({ error: 'Student not found.' });
       return;
     }
     const summaryRow = queryAdminStudentsList('', syncInfo.cloudSynced).find((s) => s.id === req.params.id);
+    const isOnlineNow = isStudentCurrentlyOnline(
+      snapshot.student.presence_status,
+      snapshot.student.presence_updated_at
+    );
     res.json({
       student: summaryRow || {
         ...snapshot.student,
+        is_online: isOnlineNow,
+        presence_status: isOnlineNow ? 'active' : 'inactive',
+        presence_activity: isOnlineNow ? snapshot.student.presence_activity || 'Using App' : '',
+        presence_updated_at: snapshot.student.presence_updated_at || null,
         watched_lectures_count: snapshot.watchedLectures.length,
         completed_lectures: snapshot.watchedLectures.filter((l) => l.completed).length,
         completed_dpps_count: snapshot.completedDpps.length,
@@ -4199,11 +4676,15 @@ async function startServer() {
   });
 
   app.patch('/api/admin/students/:id', requireAdmin, async (req, res) => {
-    const target = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'student'").get(req.params.id) as
+    const target = db.prepare("SELECT * FROM users WHERE id = ?").get(req.params.id) as
       | AuthenticatedRequest['authUser']
       | undefined;
     if (!target) {
-      res.status(404).json({ error: 'Student not found.' });
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+    if (target.role === 'admin' || target.mobile === '9999999999') {
+      res.status(400).json({ error: 'Admin account can never be suspended.' });
       return;
     }
     const isActive = req.body?.isActive !== undefined ? (req.body.isActive ? 1 : 0) : target.is_active;
@@ -4260,6 +4741,11 @@ async function startServer() {
         return;
       }
 
+      const parsedModules = Array.isArray(req.body?.modules)
+        ? normalizeCourseModules(req.body.modules, { fallbackToDefaults: false })
+        : null;
+      const modulesJson = parsedModules ? JSON.stringify(parsedModules) : '';
+
       const priceLabel = accessKey ? 'Purchase' : 'Free Course';
       const nowIso = new Date().toISOString();
       await upsertBatchEntity(cloudPasscode, 'course', {
@@ -4281,19 +4767,27 @@ async function startServer() {
         user_id: '__entity_meta__',
         type: 'entity_meta_sync',
         title,
-        message: JSON.stringify({ kind: 'course', access_key: accessKey }),
+        message: JSON.stringify({
+          kind: 'course',
+          access_key: accessKey,
+          ...(parsedModules ? { modules: parsedModules } : {}),
+        }),
         target_screen: 'admin',
         target_id: id,
         created_at: nowIso,
       }).catch(() => {});
 
       db.prepare(`
-        INSERT INTO courses (id, title, class_name, academic_session, description, banner_url, logo_url, price_label, access_key, is_active, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, 1, ?, ?)
-      `).run(id, title, className, academicSession, description, bannerUrl, priceLabel, accessKey, nowIso, nowIso);
+        INSERT INTO courses (id, title, class_name, academic_session, description, banner_url, logo_url, price_label, access_key, modules_json, is_active, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, 1, ?, ?)
+      `).run(id, title, className, academicSession, description, bannerUrl, priceLabel, accessKey, modulesJson, nowIso, nowIso);
       invalidateBatchPullCache();
 
-      res.status(201).json({ success: true, id });
+      res.status(201).json({
+        success: true,
+        id,
+        modules: parsedModules ?? cloneDefaultCourseModules(),
+      });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to create course.' });
     }
@@ -4311,7 +4805,15 @@ async function startServer() {
       }
 
       const course = db.prepare('SELECT * FROM courses WHERE id = ?').get(req.params.id) as
-        | { id: string; banner_url: string; logo_url: string; price_label: string; access_key: string; created_at: string }
+        | {
+            id: string;
+            banner_url: string;
+            logo_url: string;
+            price_label: string;
+            access_key: string;
+            modules_json?: string;
+            created_at: string;
+          }
         | undefined;
       if (!course) {
         res.status(404).json({ error: 'Course not found.' });
@@ -4342,6 +4844,17 @@ async function startServer() {
         return;
       }
 
+      let modulesJson = String(course.modules_json || '');
+      let parsedModulesForMeta: ReturnType<typeof normalizeCourseModules> | undefined;
+      if (req.body?.resetModulesToDefault === true) {
+        modulesJson = '';
+      } else if (Array.isArray(req.body?.modules)) {
+        parsedModulesForMeta = normalizeCourseModules(req.body.modules, { fallbackToDefaults: false });
+        modulesJson = JSON.stringify(parsedModulesForMeta);
+      } else if (modulesJson.trim()) {
+        parsedModulesForMeta = parseCourseModulesJson(modulesJson);
+      }
+
       const priceLabel = accessKey ? 'Purchase' : 'Free Course';
       const nowIso = new Date().toISOString();
       await upsertBatchEntity(cloudPasscode, 'course', {
@@ -4363,19 +4876,85 @@ async function startServer() {
         user_id: '__entity_meta__',
         type: 'entity_meta_sync',
         title,
-        message: JSON.stringify({ kind: 'course', access_key: accessKey }),
+        message: JSON.stringify({
+          kind: 'course',
+          access_key: accessKey,
+          ...(parsedModulesForMeta ? { modules: parsedModulesForMeta } : {}),
+        }),
         target_screen: 'admin',
         target_id: course.id,
         created_at: nowIso,
       }).catch(() => {});
 
       db.prepare(`
-        UPDATE courses SET title = ?, class_name = ?, academic_session = ?, description = ?, banner_url = ?, price_label = ?, access_key = ?, updated_at = ? WHERE id = ?
-      `).run(title, className, academicSession, description, bannerUrl, priceLabel, accessKey, nowIso, req.params.id);
+        UPDATE courses SET title = ?, class_name = ?, academic_session = ?, description = ?, banner_url = ?, price_label = ?, access_key = ?, modules_json = ?, updated_at = ? WHERE id = ?
+      `).run(title, className, academicSession, description, bannerUrl, priceLabel, accessKey, modulesJson, nowIso, req.params.id);
       invalidateBatchPullCache();
-      res.json({ success: true });
+      res.json({ success: true, modules: parseCourseModulesJson(modulesJson) });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update course.' });
+    }
+  });
+
+  app.patch('/api/admin/courses/:id/modules', requireAdmin, async (req, res) => {
+    try {
+      const cloudPasscode = getServerCloudAdminPasscode();
+      if (!cloudPasscode) {
+        res.status(401).json({
+          error: 'Admin cloud session expired. Please verify your Server Admin Passcode to continue.',
+          code: 'ADMIN_CLOUD_SESSION_EXPIRED',
+        });
+        return;
+      }
+
+      const course = db.prepare('SELECT * FROM courses WHERE id = ?').get(req.params.id) as
+        | { id: string; title: string; access_key: string; modules_json?: string }
+        | undefined;
+      if (!course) {
+        res.status(404).json({ error: 'Course not found.' });
+        return;
+      }
+
+      const resetDefaults = req.body?.resetDefaults === true;
+      if (!resetDefaults && !Array.isArray(req.body?.modules)) {
+        res.status(400).json({ error: 'Modules array is required.' });
+        return;
+      }
+
+      const normalized = resetDefaults
+        ? null
+        : normalizeCourseModules(req.body.modules, { fallbackToDefaults: false });
+      const modulesJson = normalized ? JSON.stringify(normalized) : '';
+      const nowIso = new Date().toISOString();
+
+      db.prepare('UPDATE courses SET modules_json = ?, updated_at = ? WHERE id = ?').run(
+        modulesJson,
+        nowIso,
+        course.id
+      );
+
+      await upsertBatchEntity(cloudPasscode, 'notification', {
+        id: `meta_${course.id}`,
+        user_id: '__entity_meta__',
+        type: 'entity_meta_sync',
+        title: course.title,
+        message: JSON.stringify({
+          kind: 'course',
+          access_key: course.access_key || '',
+          ...(normalized ? { modules: normalized } : {}),
+        }),
+        target_screen: 'admin',
+        target_id: course.id,
+        created_at: nowIso,
+      }).catch(() => {});
+      invalidateBatchPullCache();
+
+      res.json({
+        success: true,
+        modules: normalized ?? cloneDefaultCourseModules(),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update course modules.' });
     }
   });
 
@@ -4399,6 +4978,136 @@ async function startServer() {
     }
   });
 
+  function resolvePublicOriginForReq(req: express.Request): string {
+    const appUrlEnv = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+    const forwardedHost = (req.headers['x-forwarded-host'] as string | undefined) || '';
+    const rawHost = forwardedHost || req.headers.host || '';
+    const proto = (req.headers['x-forwarded-proto'] as string | undefined) || 'https';
+    const isLocalHost = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(rawHost);
+    if (!isLocalHost && rawHost) return `${proto}://${rawHost}`;
+    if (appUrlEnv) return appUrlEnv;
+    return '';
+  }
+
+  function guessExtFromMimeAndName(mime: string, originalFilename?: string): string {
+    if (originalFilename) {
+      const m = originalFilename.match(/\.([a-zA-Z0-9]{1,8})$/);
+      if (m) return `.${m[1].toLowerCase()}`;
+    }
+    const lower = mime.toLowerCase();
+    if (lower === 'application/pdf') return '.pdf';
+    if (lower.includes('png')) return '.png';
+    if (lower.includes('jpeg') || lower.includes('jpg')) return '.jpg';
+    if (lower.includes('webp')) return '.webp';
+    if (lower.includes('mp4')) return '.mp4';
+    if (lower.includes('webm')) return '.webm';
+    if (lower.includes('quicktime')) return '.mov';
+    if (lower.includes('msword')) return '.doc';
+    if (lower.includes('wordprocessingml')) return '.docx';
+    if (lower.includes('powerpoint') || lower.includes('presentationml')) return '.pptx';
+    if (lower.includes('text/plain')) return '.txt';
+    return '.bin';
+  }
+
+  async function persistUploadedBufferAsset(
+    buffer: Buffer,
+    contentType: string,
+    baseFilename: string,
+    req: express.Request,
+    originalFilename?: string
+  ): Promise<{ publicUrl: string; sizeBytes: number }> {
+    const cleanBase = baseFilename.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'asset';
+    const ext = guessExtFromMimeAndName(contentType, originalFilename);
+    const safeFileName = `${cleanBase}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}${ext}`;
+
+    const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+    const storageKey = serviceKey || resolveSupabaseAdminKey();
+    if (storageKey) {
+      for (const bucket of ['batch-files', 'public', 'app-updates']) {
+        try {
+          const uploadObj = () =>
+            fetch(`${SUPABASE_PROJECT_URL}/storage/v1/object/${bucket}/materials/${safeFileName}`, {
+              method: 'POST',
+              headers: {
+                apikey: storageKey,
+                Authorization: `Bearer ${storageKey}`,
+                'Content-Type': contentType || 'application/octet-stream',
+                'x-upsert': 'true',
+              },
+              body: new Uint8Array(buffer),
+            });
+          let upRes = await uploadObj();
+          if (!upRes.ok && serviceKey && bucket === 'batch-files') {
+            await fetch(`${SUPABASE_PROJECT_URL}/storage/v1/bucket`, {
+              method: 'POST',
+              headers: {
+                apikey: serviceKey,
+                Authorization: `Bearer ${serviceKey}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ id: 'batch-files', name: 'batch-files', public: true }),
+            }).catch(() => {});
+            upRes = await uploadObj();
+          }
+          if (upRes.ok) {
+            return {
+              publicUrl: `${SUPABASE_PROJECT_URL}/storage/v1/object/public/${bucket}/materials/${safeFileName}`,
+              sizeBytes: buffer.length,
+            };
+          }
+        } catch {
+          // try next bucket
+        }
+      }
+    }
+
+    const destPath = resolveSafeUploadPath(UPLOADS_DIR, safeFileName);
+    if (!destPath) {
+      throw new Error('Invalid upload filename.');
+    }
+    fs.writeFileSync(destPath, buffer);
+    const origin = resolvePublicOriginForReq(req);
+    const nameParam = originalFilename ? `?name=${encodeURIComponent(originalFilename.slice(0, 120))}` : '';
+    const filePath = `/api/files/upload/${safeFileName}${nameParam}`;
+    return {
+      publicUrl: origin ? `${origin}${filePath}` : filePath,
+      sizeBytes: buffer.length,
+    };
+  }
+
+  async function persistAdminUploadedAsset(
+    cloudPasscode: string,
+    dataUrl: string,
+    baseFilename: string,
+    req: express.Request,
+    originalFilename?: string
+  ): Promise<{ publicUrl: string; sizeBytes: number; contentType: string }> {
+    const match = dataUrl.match(/^data:([^;,]*)?(?:;[^,]*)?;base64,([A-Za-z0-9+/=\s]+)$/);
+    if (!match) {
+      throw new Error('Invalid uploaded file payload.');
+    }
+    const contentType = (match[1] || 'application/octet-stream').trim().toLowerCase();
+    const buffer = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+    if (buffer.length === 0) {
+      throw new Error('Uploaded file is empty.');
+    }
+    if (buffer.length > 50 * 1024 * 1024) {
+      throw new Error('Uploaded file size must be under 50 MB.');
+    }
+
+    if (buffer.length <= 4.2 * 1024 * 1024) {
+      try {
+        const uploaded = await uploadBatchFile(cloudPasscode, dataUrl, baseFilename, originalFilename);
+        return { publicUrl: uploaded.publicUrl, sizeBytes: uploaded.sizeBytes || buffer.length, contentType };
+      } catch {
+        // Fallback to Supabase Storage REST or local uploads directory if Edge Function rejects size/MIME
+      }
+    }
+
+    const stored = await persistUploadedBufferAsset(buffer, contentType, baseFilename, req, originalFilename);
+    return { ...stored, contentType };
+  }
+
   app.post('/api/admin/materials', requireAdmin, async (req, res) => {
     try {
       const cloudPasscode = getServerCloudAdminPasscode();
@@ -4413,8 +5122,10 @@ async function startServer() {
       const category = String(req.body?.category || '').trim();
       const allowedCategories = [
         'lectures',
+        'notes',
         'dpps',
         'pyqs',
+        'assignments',
         'important_questions',
         'revision_materials',
         'sample_papers',
@@ -4422,7 +5133,7 @@ async function startServer() {
         'ebooks',
         'downloads',
       ];
-      if (!allowedCategories.includes(category)) {
+      if (!allowedCategories.includes(category) && !isValidCourseModuleSlug(category)) {
         res.status(400).json({ error: 'Invalid content category.' });
         return;
       }
@@ -4495,19 +5206,20 @@ async function startServer() {
       const uploadedThumbBase64 =
         typeof req.body?.uploadedThumbnailBase64 === 'string' ? req.body.uploadedThumbnailBase64 : '';
       if (uploadedThumbBase64.startsWith('data:image/')) {
-        const uploadedThumb = await uploadBatchFile(cloudPasscode, uploadedThumbBase64, `${id}_thumb`);
+        const uploadedThumb = await persistAdminUploadedAsset(cloudPasscode, uploadedThumbBase64, `${id}_thumb`, req);
         thumbnailUrl = uploadedThumb.publicUrl;
       }
 
       const uploadedBase64 = typeof req.body?.uploadedFileBase64 === 'string' ? req.body.uploadedFileBase64 : '';
+      const uploadedFileName = typeof req.body?.uploadedFileName === 'string' ? req.body.uploadedFileName : undefined;
       if (uploadedBase64.startsWith('data:video/')) {
-        const uploadedVid = await uploadBatchFile(cloudPasscode, uploadedBase64, id);
+        const uploadedVid = await persistAdminUploadedAsset(cloudPasscode, uploadedBase64, id, req, uploadedFileName);
         videoUrl = uploadedVid.publicUrl;
         if (!fileSizeLabel) {
           fileSizeLabel = `${Math.max(0.1, Number((uploadedVid.sizeBytes / (1024 * 1024)).toFixed(1)))} MB Video`;
         }
       } else if (uploadedBase64.startsWith('data:')) {
-        const uploadedDoc = await uploadBatchFile(cloudPasscode, uploadedBase64, id);
+        const uploadedDoc = await persistAdminUploadedAsset(cloudPasscode, uploadedBase64, id, req, uploadedFileName);
         fileUrl = uploadedDoc.publicUrl;
         if (!fileSizeLabel) {
           fileSizeLabel = `${Math.max(0.1, Number((uploadedDoc.sizeBytes / (1024 * 1024)).toFixed(1)))} MB File`;
@@ -4515,8 +5227,16 @@ async function startServer() {
       }
 
       const uploadedNoteBase64 = typeof req.body?.uploadedNoteBase64 === 'string' ? req.body.uploadedNoteBase64 : '';
+      const uploadedNoteFileName =
+        typeof req.body?.uploadedNoteFileName === 'string' ? req.body.uploadedNoteFileName : undefined;
       if (uploadedNoteBase64.startsWith('data:')) {
-        const uploadedNote = await uploadBatchFile(cloudPasscode, uploadedNoteBase64, `${id}_note`);
+        const uploadedNote = await persistAdminUploadedAsset(
+          cloudPasscode,
+          uploadedNoteBase64,
+          `${id}_note`,
+          req,
+          uploadedNoteFileName
+        );
         attachedNoteFileUrl = uploadedNote.publicUrl;
         attachedNoteId = `note_${id}`;
         if (!attachedNoteTitle) attachedNoteTitle = `${title} Notes`;
@@ -4620,10 +5340,15 @@ async function startServer() {
         attachedNoteFileUrl
       );
 
-      if (category === 'lectures' || category === 'dpps') {
+      if (category === 'lectures' || category === 'dpps' || category === 'notes') {
         const ntfId = generateId('ntf');
-        const ntfType = category === 'lectures' ? 'new_lecture' : 'new_dpp';
-        const ntfTitle = category === 'lectures' ? `New Lecture: ${title}` : `New DPP: ${title}`;
+        const ntfType = category === 'lectures' ? 'new_lecture' : category === 'dpps' ? 'new_dpp' : 'new_notes';
+        const ntfTitle =
+          category === 'lectures'
+            ? `New Lecture: ${title}`
+            : category === 'dpps'
+              ? `New DPP: ${title}`
+              : `New Notes: ${title}`;
         const ntfMsg = `${subject}${teacherName ? ` — ${teacherName}` : ''}`;
 
         await upsertBatchEntity(cloudPasscode, 'notification', {
@@ -4721,6 +5446,10 @@ async function startServer() {
       }
 
       const category = String(req.body?.category || existing.category).trim();
+      if (!isValidCourseModuleSlug(category)) {
+        res.status(400).json({ error: 'Invalid content category.' });
+        return;
+      }
       const courseId = req.body?.courseId !== undefined ? String(req.body.courseId).trim().slice(0, 80) : existing.course_id;
       const title = String(req.body?.title ?? existing.title).trim().slice(0, 160);
       const subject = String(req.body?.subject ?? existing.subject).trim().slice(0, 60);
@@ -4781,24 +5510,33 @@ async function startServer() {
       const uploadedThumbBase64 =
         typeof req.body?.uploadedThumbnailBase64 === 'string' ? req.body.uploadedThumbnailBase64 : '';
       if (uploadedThumbBase64.startsWith('data:image/')) {
-        const uploadedThumb = await uploadBatchFile(cloudPasscode, uploadedThumbBase64, `${existing.id}_thumb`);
+        const uploadedThumb = await persistAdminUploadedAsset(cloudPasscode, uploadedThumbBase64, `${existing.id}_thumb`, req);
         thumbnailUrl = uploadedThumb.publicUrl;
       }
 
       const uploadedBase64 = typeof req.body?.uploadedFileBase64 === 'string' ? req.body.uploadedFileBase64 : '';
+      const uploadedFileName = typeof req.body?.uploadedFileName === 'string' ? req.body.uploadedFileName : undefined;
       if (uploadedBase64.startsWith('data:video/')) {
-        const uploadedVid = await uploadBatchFile(cloudPasscode, uploadedBase64, existing.id);
+        const uploadedVid = await persistAdminUploadedAsset(cloudPasscode, uploadedBase64, existing.id, req, uploadedFileName);
         videoUrl = uploadedVid.publicUrl;
         fileSizeLabel = `${Math.max(0.1, Number((uploadedVid.sizeBytes / (1024 * 1024)).toFixed(1)))} MB Video`;
       } else if (uploadedBase64.startsWith('data:')) {
-        const uploadedDoc = await uploadBatchFile(cloudPasscode, uploadedBase64, existing.id);
+        const uploadedDoc = await persistAdminUploadedAsset(cloudPasscode, uploadedBase64, existing.id, req, uploadedFileName);
         fileUrl = uploadedDoc.publicUrl;
         fileSizeLabel = `${Math.max(0.1, Number((uploadedDoc.sizeBytes / (1024 * 1024)).toFixed(1)))} MB File`;
       }
 
       const uploadedNoteBase64 = typeof req.body?.uploadedNoteBase64 === 'string' ? req.body.uploadedNoteBase64 : '';
+      const uploadedNoteFileName =
+        typeof req.body?.uploadedNoteFileName === 'string' ? req.body.uploadedNoteFileName : undefined;
       if (uploadedNoteBase64.startsWith('data:')) {
-        const uploadedNote = await uploadBatchFile(cloudPasscode, uploadedNoteBase64, `${existing.id}_note`);
+        const uploadedNote = await persistAdminUploadedAsset(
+          cloudPasscode,
+          uploadedNoteBase64,
+          `${existing.id}_note`,
+          req,
+          uploadedNoteFileName
+        );
         attachedNoteFileUrl = uploadedNote.publicUrl;
         attachedNoteId = `note_${existing.id}`;
         if (!attachedNoteTitle) attachedNoteTitle = `${title} Notes`;
@@ -4981,7 +5719,8 @@ async function startServer() {
     cloudPasscode: string,
     testId: string,
     fileObj: { name?: unknown; dataUrl?: unknown; mimeType?: unknown; sizeLabel?: unknown },
-    index: number
+    index: number,
+    req: express.Request
   ): Promise<{ id: string; name: string; url: string; mimeType: string; sizeLabel: string }> {
     const rawName = String(fileObj.name || `test_file_${index + 1}`).trim().slice(0, 140) || `test_file_${index + 1}`;
     const dataUrl = typeof fileObj.dataUrl === 'string' ? fileObj.dataUrl : '';
@@ -4995,8 +5734,8 @@ async function startServer() {
     if (buffer.length === 0) {
       throw new Error(`File "${rawName}" appears empty.`);
     }
-    if (buffer.length > 25 * 1024 * 1024) {
-      throw new Error(`File "${rawName}" exceeds the 25 MB upload limit.`);
+    if (buffer.length > 50 * 1024 * 1024) {
+      throw new Error(`File "${rawName}" exceeds the 50 MB upload limit.`);
     }
 
     const sizeLabel =
@@ -5006,28 +5745,18 @@ async function startServer() {
           ? `${(buffer.length / (1024 * 1024)).toFixed(1)} MB`
           : `${Math.max(1, Math.round(buffer.length / 1024))} KB`;
 
-    let publicUrl = '';
-    if (buffer.length <= 4.2 * 1024 * 1024) {
-      try {
-        const uploaded = await uploadBatchFile(cloudPasscode, dataUrl, `${testId}_att_${index + 1}`, rawName);
-        publicUrl = uploaded.publicUrl;
-      } catch {
-        // Fallback to local upload storage if remote storage rejects arbitrary MIME type
-      }
-    }
-    if (!publicUrl) {
-      const extMatch = rawName.match(/\.([a-zA-Z0-9]{1,8})$/);
-      const ext = extMatch ? `.${extMatch[1].toLowerCase()}` : contentType === 'application/pdf' ? '.pdf' : '.bin';
-      const safeFileName = `${testId}_att_${index + 1}_${crypto.randomBytes(4).toString('hex')}${ext}`;
-      const targetPath = path.resolve(UPLOADS_DIR, safeFileName);
-      fs.writeFileSync(targetPath, buffer);
-      publicUrl = `/api/files/upload/${safeFileName}`;
-    }
+    const stored = await persistAdminUploadedAsset(
+      cloudPasscode,
+      dataUrl,
+      `${testId}_att_${index + 1}`,
+      req,
+      rawName
+    );
 
     return {
       id: generateId('attf'),
       name: rawName,
-      url: publicUrl,
+      url: stored.publicUrl,
       mimeType: contentType,
       sizeLabel,
     };
@@ -5089,7 +5818,7 @@ async function startServer() {
       const uploadedThumbBase64 =
         typeof req.body?.uploadedThumbnailBase64 === 'string' ? req.body.uploadedThumbnailBase64 : '';
       if (uploadedThumbBase64.startsWith('data:image/')) {
-        const uploadedThumb = await uploadBatchFile(cloudPasscode, uploadedThumbBase64, `${id}_thumb`);
+        const uploadedThumb = await persistAdminUploadedAsset(cloudPasscode, uploadedThumbBase64, `${id}_thumb`, req);
         thumbnailUrl = uploadedThumb.publicUrl;
       }
       if (thumbnailUrl && !isValidHttpOrLocalUrl(thumbnailUrl)) {
@@ -5105,7 +5834,8 @@ async function startServer() {
             cloudPasscode,
             id,
             item as { name?: unknown; dataUrl?: unknown; mimeType?: unknown; sizeLabel?: unknown },
-            existingAttachments.length + i
+            existingAttachments.length + i,
+            req
           );
           newAttachments.push(saved);
         }
@@ -5281,7 +6011,7 @@ async function startServer() {
       const uploadedThumbBase64 =
         typeof req.body?.uploadedThumbnailBase64 === 'string' ? req.body.uploadedThumbnailBase64 : '';
       if (uploadedThumbBase64.startsWith('data:image/')) {
-        const uploadedThumb = await uploadBatchFile(cloudPasscode, uploadedThumbBase64, `${existing.id}_thumb`);
+        const uploadedThumb = await persistAdminUploadedAsset(cloudPasscode, uploadedThumbBase64, `${existing.id}_thumb`, req);
         thumbnailUrl = uploadedThumb.publicUrl;
       }
       if (thumbnailUrl && !isValidHttpOrLocalUrl(thumbnailUrl)) {
@@ -5297,7 +6027,8 @@ async function startServer() {
             cloudPasscode,
             existing.id,
             item as { name?: unknown; dataUrl?: unknown; mimeType?: unknown; sizeLabel?: unknown },
-            baseExistingAttachments.length + i
+            baseExistingAttachments.length + i,
+            req
           );
           newAttachments.push(saved);
         }
@@ -5923,7 +6654,7 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type, Authorization, X-Requested-With, X-Apk-Filename, X-Admin-Passcode'
+        'Content-Type, Authorization, X-Requested-With, X-Apk-Filename, X-File-Name, X-File-Mime, X-Upload-Id, X-Chunk-Index, X-Total-Chunks, X-Admin-Passcode'
       );
     }
   }
@@ -6100,6 +6831,202 @@ async function startServer() {
       }
     }
   );
+
+  app.options('/api/admin/upload-file', (req, res) => {
+    applyCapacitorApkCors(req, res);
+    res.status(204).end();
+  });
+
+  app.post(
+    '/api/admin/upload-file',
+    requireAdminForApkUpload,
+    express.raw({
+      type: () => true,
+      limit: '55mb',
+    }),
+    async (req, res) => {
+      applyCapacitorApkCors(req, res);
+      try {
+        const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        if (buf.length === 0) {
+          res.status(400).json({ error: 'Uploaded file is empty.' });
+          return;
+        }
+        if (buf.length > 50 * 1024 * 1024) {
+          res.status(400).json({ error: 'Uploaded file size must be under 50 MB.' });
+          return;
+        }
+        const rawHeaderName = String(req.headers['x-file-name'] || req.headers['x-apk-filename'] || 'study_asset').trim();
+        const contentType = String(req.headers['x-file-mime'] || req.headers['content-type'] || 'application/octet-stream')
+          .split(';')[0]
+          .trim()
+          .toLowerCase();
+        const stored = await persistUploadedBufferAsset(buf, contentType, rawHeaderName, req, rawHeaderName);
+        res.json({ success: true, publicUrl: stored.publicUrl, sizeBytes: stored.sizeBytes });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to upload study asset.' });
+      }
+    }
+  );
+
+  app.options('/api/admin/upload-chunk', (req, res) => {
+    applyCapacitorApkCors(req, res);
+    res.status(204).end();
+  });
+
+  app.post(
+    '/api/admin/upload-chunk',
+    requireAdminForApkUpload,
+    express.raw({
+      type: () => true,
+      limit: '12mb',
+    }),
+    async (req, res) => {
+      applyCapacitorApkCors(req, res);
+      let tempPath: string | null = null;
+      let isFinalChunk = false;
+      try {
+        const uploadId = String(req.headers['x-upload-id'] || '').trim();
+        if (!/^[a-zA-Z0-9_-]{8,80}$/.test(uploadId)) {
+          res.status(400).json({ error: 'Invalid upload session id.' });
+          return;
+        }
+
+        const chunkIndex = Number(req.headers['x-chunk-index']);
+        const totalChunks = Number(req.headers['x-total-chunks']);
+        if (
+          !Number.isInteger(chunkIndex) ||
+          !Number.isInteger(totalChunks) ||
+          totalChunks < 1 ||
+          totalChunks > 30 ||
+          chunkIndex < 0 ||
+          chunkIndex >= totalChunks
+        ) {
+          res.status(400).json({ error: 'Invalid upload chunk metadata.' });
+          return;
+        }
+        isFinalChunk = chunkIndex === totalChunks - 1;
+
+        const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        if (buf.length === 0 || buf.length > 10 * 1024 * 1024) {
+          res.status(400).json({ error: 'Upload chunk size is invalid.' });
+          return;
+        }
+
+        const safeTempPath = resolveSafeUploadPath(UPLOADS_DIR, `part_${uploadId}.tmp`);
+        if (!safeTempPath) {
+          res.status(400).json({ error: 'Invalid upload path.' });
+          return;
+        }
+        tempPath = safeTempPath;
+
+        const MAX_TOTAL_BYTES = 50 * 1024 * 1024;
+        if (chunkIndex === 0) {
+          if (buf.length > MAX_TOTAL_BYTES) {
+            res.status(400).json({ error: 'Uploaded file size must be under 50 MB.' });
+            return;
+          }
+          fs.writeFileSync(tempPath, buf);
+        } else {
+          if (!fs.existsSync(tempPath)) {
+            res.status(400).json({ error: 'Upload session expired or missing initial chunk. Please retry.' });
+            return;
+          }
+          const currentSize = fs.statSync(tempPath).size;
+          if (currentSize + buf.length > MAX_TOTAL_BYTES) {
+            try {
+              fs.unlinkSync(tempPath);
+            } catch {
+              // ignore cleanup error
+            }
+            res.status(400).json({ error: 'Uploaded file size must be under 50 MB.' });
+            return;
+          }
+          fs.appendFileSync(tempPath, buf);
+        }
+
+        if (!isFinalChunk) {
+          res.json({ success: true, done: false, receivedChunk: chunkIndex });
+          return;
+        }
+
+        const assembled = fs.readFileSync(tempPath);
+        try {
+          fs.unlinkSync(tempPath);
+        } catch {
+          // ignore cleanup error
+        }
+        tempPath = null;
+
+        if (assembled.length === 0) {
+          res.status(400).json({ error: 'Uploaded file is empty.' });
+          return;
+        }
+        if (assembled.length > MAX_TOTAL_BYTES) {
+          res.status(400).json({ error: 'Uploaded file size must be under 50 MB.' });
+          return;
+        }
+
+        const rawHeaderRaw = String(req.headers['x-file-name'] || 'study_asset').trim();
+        let rawHeaderName = rawHeaderRaw;
+        try {
+          rawHeaderName = decodeURIComponent(rawHeaderRaw);
+        } catch {
+          rawHeaderName = rawHeaderRaw;
+        }
+        const contentType = String(req.headers['x-file-mime'] || 'application/octet-stream')
+          .split(';')[0]
+          .trim()
+          .toLowerCase();
+
+        const stored = await persistUploadedBufferAsset(assembled, contentType, rawHeaderName, req, rawHeaderName);
+        res.json({
+          success: true,
+          done: true,
+          publicUrl: stored.publicUrl,
+          sizeBytes: stored.sizeBytes,
+          contentType,
+        });
+      } catch (err) {
+        if (isFinalChunk && tempPath && fs.existsSync(tempPath)) {
+          try {
+            fs.unlinkSync(tempPath);
+          } catch {
+            // ignore cleanup error
+          }
+        }
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to upload study asset.' });
+      }
+    }
+  );
+
+  app.options('/api/admin/push-relay', (req, res) => {
+    applyCapacitorApkCors(req, res);
+    res.status(204).end();
+  });
+
+  app.post('/api/admin/push-relay', requireAdminForApkUpload, async (req, res) => {
+    applyCapacitorApkCors(req, res);
+    try {
+      const title = String(req.body?.title || '').trim().slice(0, 140);
+      const bodyText = String(req.body?.body || req.body?.message || '').trim().slice(0, 600);
+      if (!title || !bodyText) {
+        res.status(400).json({ error: 'Notification title and body are required.' });
+        return;
+      }
+      await sendPushToAllSubscribers({
+        title,
+        body: bodyText,
+        image: typeof req.body?.image === 'string' ? req.body.image : undefined,
+        tag: typeof req.body?.tag === 'string' ? req.body.tag : undefined,
+        targetScreen: typeof req.body?.targetScreen === 'string' ? req.body.targetScreen : 'home',
+        targetId: typeof req.body?.targetId === 'string' ? req.body.targetId : '',
+      });
+      res.json({ success: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to relay push notification.' });
+    }
+  });
 
   app.post('/api/admin/app-update', requireAdmin, async (req, res) => {
     try {
@@ -6504,12 +7431,19 @@ The compiled APK will be output at:
   });
 
   const httpServer = http.createServer(app);
+  const distPath = path.resolve(process.cwd(), 'dist');
+  const distIndexExists = fs.existsSync(path.resolve(distPath, 'index.html'));
+  const runningDevCli =
+    process.env.npm_lifecycle_event === 'dev' ||
+    process.execArgv.some((arg) => arg.includes('tsx')) ||
+    process.argv.some((arg) => arg.includes('tsx'));
+  const isProd = process.env.NODE_ENV === 'production' || (!runningDevCli && distIndexExists);
 
   // Ensure Web App Manifest serves with canonical MIME types
   app.get('/manifest.webmanifest', (_req, res, next) => {
-    const prodManifest = path.resolve(process.cwd(), 'dist', 'manifest.webmanifest');
+    const prodManifest = path.resolve(distPath, 'manifest.webmanifest');
     const publicManifest = path.resolve(process.cwd(), 'public', 'manifest.webmanifest');
-    const target = fs.existsSync(prodManifest) && process.env.NODE_ENV === 'production' ? prodManifest : publicManifest;
+    const target = fs.existsSync(prodManifest) && isProd ? prodManifest : publicManifest;
     if (fs.existsSync(target)) {
       res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
       res.setHeader('Cache-Control', 'no-cache');
@@ -6519,9 +7453,9 @@ The compiled APK will be output at:
   });
 
   app.get('/manifest.json', (_req, res, next) => {
-    const prodManifest = path.resolve(process.cwd(), 'dist', 'manifest.json');
+    const prodManifest = path.resolve(distPath, 'manifest.json');
     const publicManifest = path.resolve(process.cwd(), 'public', 'manifest.json');
-    const target = fs.existsSync(prodManifest) && process.env.NODE_ENV === 'production' ? prodManifest : publicManifest;
+    const target = fs.existsSync(prodManifest) && isProd ? prodManifest : publicManifest;
     if (fs.existsSync(target)) {
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.setHeader('Cache-Control', 'no-cache');
@@ -6531,7 +7465,6 @@ The compiled APK will be output at:
   });
 
   // ==================== VITE / STATIC SERVING ====================
-  const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
     // Clean up any stale vite-plugin-pwa dev-dist artifacts so raw index.html is never precached in dev
     const devDistDir = path.resolve(process.cwd(), 'dev-dist');
@@ -6580,7 +7513,6 @@ self.addEventListener('activate', (event) => {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(process.cwd(), 'dist');
     app.get('/sw.js', (_req, res, next) => {
       const swPath = path.resolve(distPath, 'sw.js');
       if (fs.existsSync(swPath)) {
@@ -6602,10 +7534,17 @@ self.addEventListener('activate', (event) => {
   }
 
   const PORT = Number(process.env.PORT) || 3000;
+  httpServer.on('error', (err) => {
+    console.error('HTTP server error:', err);
+  });
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Prime Study server listening on http://0.0.0.0:${PORT}`);
   });
 }
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled promise rejection:', reason);
+});
 
 startServer().catch((err) => {
   console.error('Failed to start server:', err);
