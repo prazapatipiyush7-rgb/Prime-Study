@@ -3,8 +3,6 @@ import {
   ArrowRight,
   Bell,
   BookOpen,
-  ChevronLeft,
-  ChevronRight,
   KeyRound,
   Lock,
   Megaphone,
@@ -230,34 +228,6 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         {/* Course Dashboard / Featured Batch Slider */}
         <section className="space-y-2.5 animate-slideUp">
           <div className="relative bg-gradient-to-br from-[#0A192F] via-[#112240] to-[#0A192F] text-white rounded-2xl border border-[#1B3358] overflow-hidden">
-            {hasMultipleCourses && (
-              <div className="flex items-center justify-between gap-2 px-4 py-2 bg-black/25 border-b border-white/10 text-xs">
-                <span className="font-semibold text-amber-400">
-                  Courses · Slide to explore ({safeCourseIdx + 1} of {courseSlides.length})
-                </span>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => goToSlide(safeCourseIdx - 1)}
-                    disabled={safeCourseIdx === 0}
-                    aria-label="Previous course"
-                    className="min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg bg-white/10 hover:bg-white/20 text-white disabled:opacity-35 transition"
-                  >
-                    <ChevronLeft className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => goToSlide(safeCourseIdx + 1)}
-                    disabled={safeCourseIdx >= courseSlides.length - 1}
-                    aria-label="Next course"
-                    className="min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg bg-white/10 hover:bg-white/20 text-white disabled:opacity-35 transition"
-                  >
-                    <ChevronRight className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
-            )}
-
             <div
               ref={sliderRef}
               onScroll={handleSliderScroll}

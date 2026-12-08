@@ -5,11 +5,13 @@ import {
   Award,
   BarChart3,
   CheckCircle2,
+  ChevronRight,
   ClipboardList,
   Clock,
   Download,
   Edit3,
   FileText,
+  Folder,
   KeyRound,
   Loader2,
   Lock,
@@ -33,7 +35,8 @@ import {
   getOfflineCachedBlobUrl,
   saveOfflineDownloadRecord,
 } from '../lib/offlineStorage';
-import { Course, StudyMaterial, TestAttachment, TestDetail, TestResultResponse, TestSummary } from '../types';
+import { useHoldDragReorder } from '../lib/useHoldDragReorder';
+import { Course, FolderItem, StudyMaterial, TestAttachment, TestDetail, TestResultResponse, TestSummary } from '../types';
 
 interface TestsViewProps {
   initialTestId?: string;
@@ -45,6 +48,8 @@ interface TestsViewProps {
   onAddTest?: () => void;
   onEditTest?: (test: TestSummary) => void;
   onDeleteTest?: (testId: string) => Promise<void>;
+  preloadedFolders?: FolderItem[];
+  onFoldersChanged?: () => void;
 }
 
 function formatDuration(totalSeconds: number): string {
@@ -65,6 +70,8 @@ export const TestsView: React.FC<TestsViewProps> = ({
   onAddTest,
   onEditTest,
   onDeleteTest,
+  preloadedFolders,
+  onFoldersChanged,
 }) => {
   const hasAnyCourseUnlocked = courses.some((c) => c.is_locked === false);
   const hasAccess = isAdmin || isBatchUnlocked || hasAnyCourseUnlocked;
@@ -72,6 +79,163 @@ export const TestsView: React.FC<TestsViewProps> = ({
   const [sortOrder, setSortOrder] = useState<'latest' | 'oldest' | 'title_asc'>('latest');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  const filterMatchingFolders = (list?: FolderItem[]) =>
+    (list || []).filter((f) => f.category === 'tests');
+
+  const [folders, setFolders] = useState<FolderItem[]>(() => filterMatchingFolders(preloadedFolders));
+  const [currentFolderId, setCurrentFolderId] = useState<string>('');
+  const [folderBreadcrumbs, setFolderBreadcrumbs] = useState<Array<{ id: string; title: string }>>([]);
+  const [isCreatingFolder, setIsCreatingFolder] = useState(false);
+  const [newFolderTitle, setNewFolderTitle] = useState('');
+  const [creatingFolder, setCreatingFolder] = useState(false);
+  const [folderError, setFolderError] = useState<string | null>(null);
+  const [confirmDeleteFolderId, setConfirmDeleteFolderId] = useState<string | null>(null);
+  const [deletingFolderId, setDeletingFolderId] = useState<string | null>(null);
+  const [confirmDeleteTest, setConfirmDeleteTest] = useState<TestSummary | null>(null);
+  const [deletingTestId, setDeletingTestId] = useState<string | null>(null);
+  const [deleteTestError, setDeleteTestError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!Array.isArray(preloadedFolders)) return;
+    const matching = filterMatchingFolders(preloadedFolders);
+    if (matching.length === 0) return;
+    setFolders((prev) => {
+      if (
+        prev.length === matching.length &&
+        prev.every(
+          (f, idx) =>
+            f.id === matching[idx].id &&
+            f.sort_order === matching[idx].sort_order &&
+            f.title === matching[idx].title &&
+            (f.parent_folder_id || '') === (matching[idx].parent_folder_id || '')
+        )
+      ) {
+        return prev;
+      }
+      return matching;
+    });
+  }, [preloadedFolders]);
+
+  const loadFolders = async (forceRefresh = false) => {
+    try {
+      const refreshParam = forceRefresh ? '&refresh=1' : '';
+      const res = await apiRequest<{ folders: FolderItem[] }>(`/api/folders?category=tests${refreshParam}`);
+      setFolders((res.folders || []).filter((f) => f.category === 'tests'));
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleCreateFolder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newFolderTitle.trim() || creatingFolder) return;
+    setCreatingFolder(true);
+    setFolderError(null);
+    try {
+      await apiRequest('/api/admin/folders', {
+        method: 'POST',
+        body: JSON.stringify({
+          courseId: 'general',
+          category: 'tests',
+          parentFolderId: currentFolderId,
+          title: newFolderTitle.trim(),
+        }),
+      });
+      setNewFolderTitle('');
+      setIsCreatingFolder(false);
+      await loadFolders(true);
+      onFoldersChanged?.();
+    } catch (err) {
+      setFolderError(err instanceof Error ? err.message : 'Failed to create test folder.');
+    } finally {
+      setCreatingFolder(false);
+    }
+  };
+
+  const handleDeleteFolderConfirmed = async (folderId: string) => {
+    setDeletingFolderId(folderId);
+    setFolderError(null);
+    try {
+      await apiRequest(`/api/admin/folders/${folderId}`, { method: 'DELETE' });
+      setConfirmDeleteFolderId(null);
+      if (currentFolderId === folderId) {
+        navigateToCrumb(-1);
+      }
+      await loadFolders(true);
+      onFoldersChanged?.();
+      await loadTests();
+    } catch (err) {
+      setFolderError(err instanceof Error ? err.message : 'Failed to delete folder.');
+    } finally {
+      setDeletingFolderId(null);
+    }
+  };
+
+  const handleDeleteTestConfirmed = async (testId: string) => {
+    if (!onDeleteTest || deletingTestId) return;
+    setDeletingTestId(testId);
+    setDeleteTestError(null);
+    try {
+      await onDeleteTest(testId);
+      setConfirmDeleteTest(null);
+      await loadTests();
+    } catch (err) {
+      setDeleteTestError(err instanceof Error ? err.message : 'Unable to delete test.');
+    } finally {
+      setDeletingTestId(null);
+    }
+  };
+
+  const handleReorderFolders = async (nextFolders: FolderItem[]) => {
+    const prevFolders = [...folders];
+    const orderMap = new Map<string, number>();
+    const orderedIds = nextFolders.map((f, idx) => {
+      orderMap.set(f.id, idx);
+      return f.id;
+    });
+    setFolders((prev) =>
+      prev.map((f) => (orderMap.has(f.id) ? { ...f, sort_order: orderMap.get(f.id)! } : f))
+    );
+    setFolderError(null);
+    try {
+      await apiRequest('/api/admin/folders/reorder', {
+        method: 'PATCH',
+        body: JSON.stringify({ orderedIds }),
+      });
+      onFoldersChanged?.();
+    } catch (err) {
+      setFolders(prevFolders);
+      setFolderError(err instanceof Error ? err.message : 'Unable to save folder order.');
+    }
+  };
+
+  const currentFolders = folders.filter((f) => (currentFolderId ? f.parent_folder_id === currentFolderId : !f.parent_folder_id || f.parent_folder_id === ''));
+
+  const folderDrag = useHoldDragReorder<FolderItem>({
+    items: currentFolders,
+    getId: (f) => f.id,
+    enabled: Boolean(isAdmin && currentFolders.length > 1 && !confirmDeleteFolderId),
+    onCommit: handleReorderFolders,
+  });
+
+  const navigateIntoFolder = (folder: FolderItem) => {
+    setCurrentFolderId(folder.id);
+    setFolderBreadcrumbs((prev) => [...prev, { id: folder.id, title: folder.title }]);
+  };
+
+  const navigateToCrumb = (index: number) => {
+    if (index < 0) {
+      setCurrentFolderId('');
+      setFolderBreadcrumbs([]);
+    } else {
+      const target = folderBreadcrumbs[index];
+      setCurrentFolderId(target.id);
+      setFolderBreadcrumbs((prev) => prev.slice(0, index + 1));
+    }
+  };
+
+  const visibleTests = tests.filter((t) => (currentFolderId ? t.folder_id === currentFolderId : !t.folder_id || t.folder_id === ''));
 
   const [activeTest, setActiveTest] = useState<TestDetail | null>(null);
   const [answers, setAnswers] = useState<Record<string, number>>({});
@@ -303,7 +467,10 @@ export const TestsView: React.FC<TestsViewProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const res = await apiRequest<{ tests: TestSummary[] }>('/api/tests');
+      const [res] = await Promise.all([
+        apiRequest<{ tests: TestSummary[] }>('/api/tests'),
+        loadFolders(false),
+      ]);
       setTests(res.tests);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load tests.');
@@ -441,7 +608,7 @@ export const TestsView: React.FC<TestsViewProps> = ({
     );
   }
 
-  if (loading && tests.length === 0 && !activeTest) {
+  if (loading && tests.length === 0 && folders.length === 0 && !activeTest) {
     return (
       <div className="space-y-3">
         {[1, 2].map((n) => (
@@ -1104,33 +1271,13 @@ export const TestsView: React.FC<TestsViewProps> = ({
   }
 
   // Unified Test List
-  if (tests.length === 0) {
-    return (
-      <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-8 sm:p-10 text-center max-w-xl mx-auto">
-        <ClipboardList className="w-8 h-8 text-slate-400 mx-auto" />
-        <h4 className="font-display text-base font-bold text-[#0A192F] dark:text-white mt-2">No tests available yet</h4>
-        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">Published tests will appear here once added.</p>
-        {isAdmin && onAddTest && (
-          <button
-            type="button"
-            onClick={onAddTest}
-            className="mt-4 min-h-[42px] px-5 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold inline-flex items-center gap-1.5"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Add Test</span>
-          </button>
-        )}
-      </div>
-    );
-  }
-
   const toTestTimeMs = (t: TestSummary): number => {
     const raw = t.created_at || t.scheduled_date || '';
     const parsed = raw ? Date.parse(raw) : NaN;
     return Number.isFinite(parsed) ? parsed : 0;
   };
 
-  const sortedTests = [...tests].sort((a, b) => {
+  const sortedTests = [...visibleTests].sort((a, b) => {
     if (sortOrder === 'oldest') return toTestTimeMs(a) - toTestTimeMs(b);
     if (sortOrder === 'title_asc') return a.title.localeCompare(b.title);
     return toTestTimeMs(b) - toTestTimeMs(a);
@@ -1139,34 +1286,292 @@ export const TestsView: React.FC<TestsViewProps> = ({
   return (
     <>
       {attachmentModal}
-      <div className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            {sortedTests.length} {sortedTests.length === 1 ? 'test' : 'tests'}
-          </span>
-          <label className="inline-flex items-center gap-1.5 min-h-[38px] px-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-semibold text-[#0A192F] dark:text-white">
-            <ArrowUpDown className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-            <span className="text-slate-500 dark:text-slate-400">Sort:</span>
-            <select
-              aria-label="Sort Tests"
-              value={sortOrder}
-              onChange={(e) => setSortOrder(e.target.value as 'latest' | 'oldest' | 'title_asc')}
-              className="bg-transparent text-[#0A192F] dark:text-white font-semibold focus:outline-none cursor-pointer pr-1"
-            >
-              <option value="latest" className="bg-white dark:bg-slate-900 text-[#0A192F] dark:text-white">
-                Latest to Oldest
-              </option>
-              <option value="oldest" className="bg-white dark:bg-slate-900 text-[#0A192F] dark:text-white">
-                Oldest to Latest
-              </option>
-              <option value="title_asc" className="bg-white dark:bg-slate-900 text-[#0A192F] dark:text-white">
-                Title (A–Z)
-              </option>
-            </select>
-          </label>
+      {isCreatingFolder && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={handleCreateFolder}
+            className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 w-full max-w-md p-5 space-y-4 shadow-2xl animate-scaleUp"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-base font-bold text-[#0A192F] dark:text-white">
+                {currentFolderId ? 'Create Test Subfolder' : 'Create Test Folder'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setIsCreatingFolder(false)}
+                className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-500 hover:text-slate-700 dark:hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {folderError && (
+              <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 text-xs text-red-700 dark:text-red-300">
+                {folderError}
+              </div>
+            )}
+            <input
+              type="text"
+              required
+              placeholder="Folder Title (e.g. Chapter 1 Tests)"
+              value={newFolderTitle}
+              onChange={(e) => setNewFolderTitle(e.target.value)}
+              className="w-full h-11 px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs text-[#0A192F] dark:text-white font-medium"
+              autoFocus
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setIsCreatingFolder(false)}
+                className="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={creatingFolder || !newFolderTitle.trim()}
+                className="px-4 py-2.5 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold hover:bg-amber-300 transition disabled:opacity-50 inline-flex items-center gap-1.5"
+              >
+                {creatingFolder && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{creatingFolder ? 'Creating...' : 'Create Folder'}</span>
+              </button>
+            </div>
+          </form>
         </div>
-        <div className="grid md:grid-cols-2 gap-4">
-          {sortedTests.map((test) => {
+      )}
+
+      {confirmDeleteFolderId && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 w-full max-w-md p-5 space-y-4 shadow-2xl animate-scaleUp">
+            <h3 className="font-display text-base font-bold text-[#0A192F] dark:text-white">Delete Test Folder?</h3>
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              Deleting this folder will remove all subfolders and unassign tests inside it. This action cannot be undone.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteFolderId(null)}
+                className="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(deletingFolderId)}
+                onClick={() => handleDeleteFolderConfirmed(confirmDeleteFolderId)}
+                className="px-4 py-2.5 rounded-xl bg-red-600 text-white text-xs font-bold hover:bg-red-700 transition disabled:opacity-50 inline-flex items-center gap-1.5"
+              >
+                {deletingFolderId ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+                <span>Delete Folder</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {confirmDeleteTest && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 w-full max-w-md p-5 space-y-4 shadow-2xl animate-scaleUp">
+            <h3 className="font-display text-base font-bold text-[#0A192F] dark:text-white">
+              Delete "{confirmDeleteTest.title}"?
+            </h3>
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              Deleting this test will remove it for all students. This action cannot be undone.
+            </p>
+            {deleteTestError && (
+              <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300">
+                {deleteTestError}
+              </div>
+            )}
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={Boolean(deletingTestId)}
+                onClick={() => {
+                  setConfirmDeleteTest(null);
+                  setDeleteTestError(null);
+                }}
+                className="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(deletingTestId)}
+                onClick={() => void handleDeleteTestConfirmed(confirmDeleteTest.id)}
+                className="px-4 py-2.5 rounded-xl bg-red-600 text-white text-xs font-bold hover:bg-red-700 transition disabled:opacity-50 inline-flex items-center gap-1.5"
+              >
+                {deletingTestId ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+                <span>{deletingTestId ? 'Deleting...' : 'Delete Test'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div className="space-y-5">
+        {(folderBreadcrumbs.length > 0 || currentFolderId) && (
+          <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 overflow-x-auto py-1">
+            <button
+              type="button"
+              onClick={() => navigateToCrumb(-1)}
+              className="hover:text-[#0A192F] dark:hover:text-white font-semibold transition shrink-0"
+            >
+              All Tests
+            </button>
+            {folderBreadcrumbs.map((crumb, idx) => (
+              <React.Fragment key={crumb.id}>
+                <ChevronRight className="w-3.5 h-3.5 shrink-0 text-slate-400" />
+                <button
+                  type="button"
+                  onClick={() => navigateToCrumb(idx)}
+                  className={`truncate transition shrink-0 ${
+                    idx === folderBreadcrumbs.length - 1
+                      ? 'font-bold text-[#0A192F] dark:text-white'
+                      : 'hover:text-[#0A192F] dark:hover:text-white'
+                  }`}
+                >
+                  {crumb.title}
+                </button>
+              </React.Fragment>
+            ))}
+          </nav>
+        )}
+
+        {(currentFolders.length > 0 || isAdmin) && (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-display text-sm font-bold text-[#0A192F] dark:text-white">
+                {currentFolderId ? 'Subfolders' : 'Folders'} {currentFolders.length > 0 ? `(${currentFolders.length})` : ''}
+              </h3>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFolderError(null);
+                    setIsCreatingFolder(true);
+                  }}
+                  className="min-h-[36px] px-3 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold flex items-center gap-1.5 hover:bg-amber-300 transition"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>{currentFolderId ? 'Create Subfolder' : 'Create Test Folder'}</span>
+                </button>
+              )}
+            </div>
+            {currentFolders.length > 0 && (
+              <div
+                ref={folderDrag.containerRef}
+                className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3"
+              >
+                {folderDrag.displayItems.map((folder) => {
+                  const isHeld = folderDrag.draggingId === folder.id;
+                  return (
+                    <div
+                      key={folder.id}
+                      {...(isAdmin ? folderDrag.getItemProps(folder.id) : {})}
+                      className={`bg-white dark:bg-slate-900 rounded-2xl border p-4 flex items-center justify-between gap-3 transition shadow-sm ${
+                        isHeld
+                          ? 'scale-[1.03] shadow-xl ring-2 ring-amber-400 border-amber-400 z-20 cursor-grabbing opacity-95'
+                          : 'border-slate-200 dark:border-slate-800 hover:border-[#0A192F]/40 dark:hover:border-amber-400/50 cursor-pointer'
+                      }`}
+                      onClick={() => {
+                        if (folderDrag.wasRecentlyDragged()) return;
+                        navigateIntoFolder(folder);
+                      }}
+                    >
+                      <div className="flex items-center gap-3 min-w-0 flex-1">
+                        <div className="w-10 h-10 rounded-xl bg-amber-50 dark:bg-amber-950/40 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+                          <Folder className="w-5 h-5" />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <h4 className="font-display text-sm font-bold text-[#0A192F] dark:text-white truncate">
+                            {folder.title}
+                          </h4>
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400">Folder</span>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0" onClick={(e) => e.stopPropagation()}>
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteFolderId(folder.id)}
+                            className="p-2 rounded-xl text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 transition"
+                            title="Delete Folder"
+                            aria-label="Delete Folder"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
+                        <ChevronRight className="w-4 h-4 text-slate-400" />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {tests.length === 0 && folders.length === 0 ? (
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-8 sm:p-10 text-center max-w-xl mx-auto">
+            <ClipboardList className="w-8 h-8 text-slate-400 mx-auto" />
+            <h4 className="font-display text-base font-bold text-[#0A192F] dark:text-white mt-2">No tests available yet</h4>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">Published tests will appear here once added.</p>
+            {isAdmin && onAddTest && (
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={onAddTest}
+                  className="min-h-[42px] px-5 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Add Test</span>
+                </button>
+              </div>
+            )}
+          </div>
+        ) : sortedTests.length === 0 && currentFolders.length === 0 ? (
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-8 text-center text-xs text-slate-500 dark:text-slate-400">
+            <p>{currentFolderId ? 'This folder is empty.' : 'No root tests outside folders yet.'}</p>
+            {isAdmin && onAddTest && (
+              <button
+                type="button"
+                onClick={onAddTest}
+                className="mt-3 min-h-[38px] px-4 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Add Test</span>
+              </button>
+            )}
+          </div>
+        ) : sortedTests.length > 0 ? (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                {sortedTests.length} {sortedTests.length === 1 ? 'test' : 'tests'}
+              </span>
+              <label className="inline-flex items-center gap-1.5 min-h-[38px] px-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-semibold text-[#0A192F] dark:text-white">
+                <ArrowUpDown className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                <span className="text-slate-500 dark:text-slate-400">Sort:</span>
+                <select
+                  aria-label="Sort Tests"
+                  value={sortOrder}
+                  onChange={(e) => setSortOrder(e.target.value as 'latest' | 'oldest' | 'title_asc')}
+                  className="bg-transparent text-[#0A192F] dark:text-white font-semibold focus:outline-none cursor-pointer pr-1"
+                >
+                  <option value="latest" className="bg-white dark:bg-slate-900 text-[#0A192F] dark:text-white">
+                    Latest to Oldest
+                  </option>
+                  <option value="oldest" className="bg-white dark:bg-slate-900 text-[#0A192F] dark:text-white">
+                    Oldest to Latest
+                  </option>
+                  <option value="title_asc" className="bg-white dark:bg-slate-900 text-[#0A192F] dark:text-white">
+                    Title (A–Z)
+                  </option>
+                </select>
+              </label>
+            </div>
+            <div className="grid md:grid-cols-2 gap-4">
+              {sortedTests.map((test) => {
           const matchingCourse = test.course_id ? courses.find((c) => c.id === test.course_id) || null : null;
           const isLocked =
             !isAdmin &&
@@ -1391,12 +1796,12 @@ export const TestsView: React.FC<TestsViewProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={async () => {
-                          if (window.confirm(`Delete test "${test.title}"?`)) {
-                            await onDeleteTest?.(test.id);
-                          }
+                        disabled={deletingTestId === test.id}
+                        onClick={() => {
+                          setDeleteTestError(null);
+                          setConfirmDeleteTest(test);
                         }}
-                        className="px-2.5 py-1 rounded-lg bg-red-600 text-white font-semibold flex items-center gap-1 text-[11px]"
+                        className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold flex items-center gap-1 text-[11px] disabled:opacity-50 transition"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                         <span>Delete</span>
@@ -1408,7 +1813,9 @@ export const TestsView: React.FC<TestsViewProps> = ({
             </div>
           );
         })}
-        </div>
+            </div>
+          </div>
+        ) : null}
       </div>
     </>
   );

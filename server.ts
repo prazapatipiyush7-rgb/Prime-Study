@@ -8,7 +8,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { generateVAPIDKeys, sendNotification, setVapidDetails } from 'web-push';
-import { db, UPLOADS_DIR, generateId, nextStudentCode } from './server/db.ts';
+import { db, UPLOADS_DIR, generateId, nextStudentCode, closeDatabase } from './server/db.ts';
 import {
   buildValidPdfBuffer,
   clearSessionCookie,
@@ -24,6 +24,14 @@ import {
 } from './server/security.ts';
 import { createZipBuffer, type ZipEntryInput } from './server/zip.ts';
 import {
+  clearPublishedUiBundleFromSupabase,
+  getLatestUiBundleConfig,
+  publishCurrentDistUiToSupabase,
+  publishUiZipBufferToSupabase,
+  readLocalUiBundleConfig,
+  syncDistUiBundleToSupabaseIfChanged,
+} from './server/uiBundlePublisher.ts';
+import {
   deleteBatchEntity,
   invalidateBatchPullCache,
   pullBatchContent,
@@ -33,8 +41,10 @@ import {
 } from './src/lib/supabaseBatch.ts';
 import {
   SUPABASE_PROJECT_URL,
+  deleteEntityMetaDirectFromSupabase,
   fetchUserProfileFromSupabase,
   getSupabasePublicAnonKey,
+  syncEntityMetaDirectToSupabase,
   syncStudentActivityDirectToSupabase,
   syncUserProfileToSupabase,
 } from './src/lib/supabaseClient.ts';
@@ -59,6 +69,7 @@ function readStoredCloudAdminPasscode(): string {
 
 let activeCloudAdminPasscode = process.env.ADMIN_PASSCODE?.trim() || readStoredCloudAdminPasscode();
 let inflightSqliteSync: Promise<void> | null = null;
+let hasInitialBatchSqliteSync = false;
 
 function getServerCloudAdminPasscode(): string {
   if (!activeCloudAdminPasscode) {
@@ -382,6 +393,36 @@ interface StudentActivitySnapshot {
     status: string;
     purchased_at: string;
   }>;
+  downloads?: Array<{
+    id: string;
+    material_id: string;
+    item_type: string;
+    course_id: string;
+    category: string;
+    subject: string;
+    title: string;
+    description: string;
+    file_url: string;
+    video_url: string;
+    thumbnail_url: string;
+    file_size_label: string;
+    mime_type: string;
+    parent_id: string;
+    folder_id: string;
+    downloaded_at: string;
+  }>;
+  certificates?: Array<{
+    id: string;
+    course_id: string;
+    title: string;
+    certificate_code: string;
+    issued_at: string;
+  }>;
+  liveClassReminders?: Array<{
+    live_class_id: string;
+    created_at: string;
+  }>;
+  readNotificationIds?: string[];
   syncedAt: string;
 }
 
@@ -547,6 +588,63 @@ function buildStudentActivitySnapshot(userId: string): StudentActivitySnapshot |
     purchased_at: string;
   }>;
 
+  const downloadRows = db
+    .prepare(
+      `SELECT id, material_id, item_type, course_id, category, subject, title, description, file_url, video_url, thumbnail_url, file_size_label, mime_type, parent_id, folder_id, downloaded_at
+       FROM downloads
+       WHERE user_id = ?
+       ORDER BY downloaded_at DESC`
+    )
+    .all(userId) as Array<{
+    id: string;
+    material_id: string;
+    item_type: string;
+    course_id: string;
+    category: string;
+    subject: string;
+    title: string;
+    description: string;
+    file_url: string;
+    video_url: string;
+    thumbnail_url: string;
+    file_size_label: string;
+    mime_type: string;
+    parent_id: string;
+    folder_id: string;
+    downloaded_at: string;
+  }>;
+
+  const certificateRows = db
+    .prepare(
+      `SELECT id, course_id, title, certificate_code, issued_at
+       FROM certificates
+       WHERE user_id = ?
+       ORDER BY issued_at DESC`
+    )
+    .all(userId) as Array<{
+    id: string;
+    course_id: string;
+    title: string;
+    certificate_code: string;
+    issued_at: string;
+  }>;
+
+  const reminderRows = db
+    .prepare(
+      `SELECT live_class_id, created_at
+       FROM live_class_reminders
+       WHERE user_id = ?
+       ORDER BY created_at DESC`
+    )
+    .all(userId) as Array<{
+    live_class_id: string;
+    created_at: string;
+  }>;
+
+  const readNotifRows = db
+    .prepare('SELECT notification_id FROM notification_reads WHERE user_id = ?')
+    .all(userId) as Array<{ notification_id: string }>;
+
   return {
     student: {
       ...user,
@@ -559,6 +657,10 @@ function buildStudentActivitySnapshot(userId: string): StudentActivitySnapshot |
     completedDpps,
     supportTickets: ticketRows,
     purchases: purchaseRows,
+    downloads: downloadRows,
+    certificates: certificateRows,
+    liveClassReminders: reminderRows,
+    readNotificationIds: readNotifRows.map((r) => r.notification_id),
     syncedAt: new Date().toISOString(),
   };
 }
@@ -947,6 +1049,84 @@ function mergeRemoteStudentSnapshotIntoSqlite(snapshot: StudentActivitySnapshot)
       );
     }
   }
+
+  for (const cert of snapshot.certificates || []) {
+    if (!cert?.title) continue;
+    const exists = db
+      .prepare('SELECT id FROM certificates WHERE user_id = ? AND (id = ? OR title = ?)')
+      .get(targetUserId, cert.id || '', cert.title);
+    if (!exists) {
+      db.prepare(
+        `INSERT INTO certificates (id, user_id, course_id, title, certificate_code, issued_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      ).run(
+        cert.id || generateId('cert'),
+        targetUserId,
+        cert.course_id || '',
+        cert.title,
+        cert.certificate_code || `PRM-CERT-${Date.now().toString().slice(-6)}`,
+        cert.issued_at || nowIso
+      );
+    }
+  }
+
+  const shouldMirrorFullState = !existingRecord || Boolean(snapshot.syncedAt && snapshot.syncedAt > (existingRecord.updated_at || ''));
+  if (Array.isArray(snapshot.downloads)) {
+    if (shouldMirrorFullState) {
+      db.prepare('DELETE FROM downloads WHERE user_id = ?').run(targetUserId);
+    }
+    const insertDownload = db.prepare(
+      `INSERT INTO downloads (id, user_id, material_id, item_type, course_id, category, subject, title, description, file_url, video_url, thumbnail_url, file_size_label, mime_type, parent_id, folder_id, downloaded_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(user_id, material_id) DO NOTHING`
+    );
+    for (const dl of snapshot.downloads) {
+      if (!dl?.material_id) continue;
+      insertDownload.run(
+        dl.id || generateId('dl'),
+        targetUserId,
+        dl.material_id,
+        dl.item_type || 'material',
+        dl.course_id || '',
+        dl.category || 'dpps',
+        dl.subject || 'General',
+        dl.title || 'Study Material',
+        dl.description || '',
+        dl.file_url || '',
+        dl.video_url || '',
+        dl.thumbnail_url || '',
+        dl.file_size_label || '',
+        dl.mime_type || '',
+        dl.parent_id || '',
+        dl.folder_id || '',
+        dl.downloaded_at || nowIso
+      );
+    }
+  }
+
+  if (Array.isArray(snapshot.liveClassReminders)) {
+    if (shouldMirrorFullState) {
+      db.prepare('DELETE FROM live_class_reminders WHERE user_id = ?').run(targetUserId);
+    }
+    const insertReminder = db.prepare(
+      'INSERT OR IGNORE INTO live_class_reminders (id, live_class_id, user_id, created_at) VALUES (?, ?, ?, ?)'
+    );
+    for (const rem of snapshot.liveClassReminders) {
+      if (!rem?.live_class_id) continue;
+      insertReminder.run(generateId('rem'), rem.live_class_id, targetUserId, rem.created_at || nowIso);
+    }
+  }
+
+  if (Array.isArray(snapshot.readNotificationIds)) {
+    const insertRead = db.prepare(
+      'INSERT OR IGNORE INTO notification_reads (notification_id, user_id, read_at) VALUES (?, ?, ?)'
+    );
+    for (const nid of snapshot.readNotificationIds) {
+      if (nid) {
+        insertRead.run(nid, targetUserId, snapshot.syncedAt || nowIso);
+      }
+    }
+  }
 }
 
 function upsertMergedSupportTicket(
@@ -1077,7 +1257,7 @@ async function syncAllStudentsWithSupabase(pushLocal = false): Promise<{
   let pushedCount = 0;
   try {
     await syncBatchContentToSqlite(true);
-    const cloud = await pullBatchContent(true);
+    const cloud = await pullBatchContent(false);
     const syncRows = cloud.notifications.filter((n) => n.type === 'student_activity_sync');
     for (const row of syncRows) {
       try {
@@ -1135,8 +1315,11 @@ async function syncAllStudentsWithSupabase(pushLocal = false): Promise<{
 }
 
 async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
-  if (inflightSqliteSync && !forceRefresh) {
-    return inflightSqliteSync;
+  if (inflightSqliteSync) {
+    if (!forceRefresh) {
+      return inflightSqliteSync;
+    }
+    await inflightSqliteSync.catch(() => {});
   }
 
   const runSync = async () => {
@@ -1147,6 +1330,7 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
       string,
       {
         thumbnail_url?: string;
+        folder_id?: string;
         attachments?: Array<{ id: string; name: string; url: string; mimeType: string; sizeLabel?: string }>;
       }
     >();
@@ -1157,6 +1341,7 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
       category: string;
       parent_folder_id: string;
       title: string;
+      sort_order: number;
       created_at: string;
     }> = [];
     const materialMetaMap = new Map<
@@ -1189,14 +1374,15 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
             access_key?: string;
             modules?: unknown;
             thumbnail_url?: string;
+            folder_id?: string;
             attachments?: Array<{ id: string; name: string; url: string; mimeType: string; sizeLabel?: string }>;
             id?: string;
             course_id?: string;
             category?: string;
             parent_folder_id?: string;
             title?: string;
+            sort_order?: number;
             created_at?: string;
-            folder_id?: string;
             download_folder_id?: string;
             attached_note_id?: string;
             attached_note_title?: string;
@@ -1220,6 +1406,7 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
           } else if (metaKind === 'test') {
             testMetaMap.set(n.target_id, {
               thumbnail_url: parsed.thumbnail_url || '',
+              folder_id: parsed.folder_id || '',
               attachments: Array.isArray(parsed.attachments) ? parsed.attachments : [],
             });
           } else if (metaKind === 'notification') {
@@ -1231,6 +1418,7 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
               category: String(parsed.category || ''),
               parent_folder_id: String(parsed.parent_folder_id || ''),
               title: String(parsed.title || ''),
+              sort_order: typeof parsed.sort_order === 'number' && Number.isFinite(parsed.sort_order) ? parsed.sort_order : Number(parsed.sort_order || 0) || 0,
               created_at: String(parsed.created_at || n.created_at || new Date().toISOString()),
             });
           } else if (metaKind === 'material_meta') {
@@ -1288,16 +1476,19 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
 
       db.exec('DELETE FROM folders;');
       const upsertFolder = db.prepare(`
-        INSERT OR REPLACE INTO folders (id, course_id, category, parent_folder_id, title, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT OR REPLACE INTO folders (id, course_id, category, parent_folder_id, title, sort_order, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
       `);
       for (const f of [...(cloud.folders || []), ...cloudMetaFolders]) {
+        const rawOrder = (f as { sort_order?: unknown }).sort_order;
+        const sortOrder = typeof rawOrder === 'number' && Number.isFinite(rawOrder) ? rawOrder : Number(rawOrder || 0) || 0;
         upsertFolder.run(
           String(f.id),
           String(f.course_id || ''),
           String(f.category || ''),
           String(f.parent_folder_id || ''),
           normalizeBrandText(f.title || ''),
+          sortOrder,
           String(f.created_at || new Date().toISOString())
         );
       }
@@ -1359,17 +1550,19 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
 
       db.exec('DELETE FROM tests;');
       const upsertTest = db.prepare(`
-        INSERT OR REPLACE INTO tests (id, course_id, title, subject, description, thumbnail_url, duration_minutes, total_marks, scheduled_date, questions_json, attachments_json, is_published, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT OR REPLACE INTO tests (id, course_id, folder_id, title, subject, description, thumbnail_url, duration_minutes, total_marks, scheduled_date, questions_json, attachments_json, is_published, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const t of cloud.tests) {
         const qJson = typeof t.questions_json === 'string' ? t.questions_json : JSON.stringify(t.questions_json || []);
         const meta = testMetaMap.get(String(t.id));
         const thumbUrl = String(meta?.thumbnail_url ?? t.thumbnail_url ?? '').trim();
+        const folderId = String(meta?.folder_id ?? (t as unknown as Record<string, unknown>).folder_id ?? '').trim();
         const attachmentsJson = JSON.stringify(Array.isArray(meta?.attachments) ? meta.attachments : []);
         upsertTest.run(
           String(t.id),
           String(t.course_id || ''),
+          folderId,
           normalizeBrandText(t.title || ''),
           String(t.subject || ''),
           normalizeBrandText(t.description || ''),
@@ -1429,6 +1622,7 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
       }
 
       db.exec('COMMIT');
+      hasInitialBatchSqliteSync = true;
     } catch (txErr) {
       try {
         db.exec('ROLLBACK');
@@ -1688,9 +1882,6 @@ async function startServer() {
     next();
   });
   app.use('/api', verifyCsrfIfCookieAuth);
-
-  // Hydrate SQLite from Supabase cloud right on boot so fresh deployments immediately have content & student records
-  syncAllStudentsWithSupabase(false).catch(() => {});
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, timestamp: Date.now() });
@@ -2662,7 +2853,7 @@ async function startServer() {
       return;
     }
 
-    // Handle uploaded base64 avatar image safely
+    // Handle uploaded base64 avatar image safely — prefer Supabase Storage for persistence
     if (avatarUrl.startsWith('data:image/')) {
       const match = avatarUrl.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/);
       if (!match) {
@@ -2676,13 +2867,22 @@ async function startServer() {
         return;
       }
       const filename = `avatar_${user.id}_${Date.now()}.${ext}`;
-      const target = resolveSafeUploadPath(UPLOADS_DIR, filename);
-      if (!target) {
-        res.status(400).json({ error: 'Invalid upload filename.' });
-        return;
+      const mime = `image/${ext === 'jpg' ? 'jpeg' : ext}`;
+      const cloudPasscode = getServerCloudAdminPasscode();
+      let uploadedAvatarUrl = '';
+      if (cloudPasscode && buffer.length <= 4.2 * 1024 * 1024) {
+        try {
+          const uploaded = await uploadBatchFile(cloudPasscode, avatarUrl, `avatar_${user.id}`, filename);
+          uploadedAvatarUrl = uploaded.publicUrl;
+        } catch {
+          // fallback to direct bucket / local upload below
+        }
       }
-      fs.writeFileSync(target, buffer);
-      avatarUrl = `/api/files/upload/${filename}`;
+      if (!uploadedAvatarUrl) {
+        const stored = await persistUploadedBufferAsset(buffer, mime, `avatar_${user.id}`, req, filename);
+        uploadedAvatarUrl = stored.publicUrl;
+      }
+      avatarUrl = uploadedAvatarUrl;
     } else if (avatarUrl && !isValidHttpOrLocalUrl(avatarUrl)) {
       res.status(400).json({ error: 'Invalid avatar URL.' });
       return;
@@ -2694,7 +2894,7 @@ async function startServer() {
     `).run(fullName, avatarUrl, nowIso, user.id);
 
     if (user.role === 'student') {
-      syncSingleStudentToSupabase(user.id).catch(() => {});
+      await syncStudentWithTimeout(user.id);
     }
 
     const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id) as AuthenticatedRequest['authUser'];
@@ -2761,7 +2961,12 @@ async function startServer() {
 
   app.get('/api/folders', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      await syncBatchContentToSqlite(req.query.refresh === '1').catch(() => {});
+      const forceRefresh = req.query.refresh === '1';
+      if (forceRefresh || !hasInitialBatchSqliteSync) {
+        await syncBatchContentToSqlite(forceRefresh).catch(() => {});
+      } else {
+        void syncBatchContentToSqlite(false).catch(() => {});
+      }
       const courseId = typeof req.query.course_id === 'string' ? req.query.course_id.trim() : '';
       const category = typeof req.query.category === 'string' ? req.query.category.trim() : '';
       let sql = 'SELECT * FROM folders WHERE 1=1';
@@ -2774,7 +2979,7 @@ async function startServer() {
         sql += ' AND category = ?';
         params.push(category);
       }
-      sql += ' ORDER BY created_at DESC';
+      sql += ' ORDER BY sort_order ASC, created_at DESC';
       const folders = db.prepare(sql).all(...params);
       res.json({ folders });
     } catch (err) {
@@ -2794,40 +2999,173 @@ async function startServer() {
       }
       const id = generateId('fld');
       const nowIso = new Date().toISOString();
+      const minOrderRow = db
+        .prepare(
+          'SELECT MIN(sort_order) as min_order FROM folders WHERE course_id = ? AND category = ? AND parent_folder_id = ?'
+        )
+        .get(courseId, category, parentFolderId) as { min_order: number | null } | undefined;
+      const sortOrder =
+        typeof minOrderRow?.min_order === 'number' && Number.isFinite(minOrderRow.min_order)
+          ? minOrderRow.min_order - 1
+          : 0;
       db.prepare(`
-        INSERT INTO folders (id, course_id, category, parent_folder_id, title, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `).run(id, courseId, category, parentFolderId, title, nowIso);
+        INSERT INTO folders (id, course_id, category, parent_folder_id, title, sort_order, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(id, courseId, category, parentFolderId, title, sortOrder, nowIso);
 
       const cloudPasscode = getServerCloudAdminPasscode();
+      const folderPayload = {
+        kind: 'folder',
+        id,
+        course_id: courseId,
+        category,
+        parent_folder_id: parentFolderId,
+        title,
+        sort_order: sortOrder,
+        created_at: nowIso,
+      };
+      let syncedCloud = false;
       if (cloudPasscode) {
-        await upsertBatchEntity(cloudPasscode, 'notification', {
+        syncedCloud = await upsertBatchEntity(cloudPasscode, 'notification', {
           id: `meta_${id}`,
           user_id: '__entity_meta__',
           type: 'entity_meta_sync',
           title,
-          message: JSON.stringify({
-            kind: 'folder',
-            id,
-            course_id: courseId,
-            category,
-            parent_folder_id: parentFolderId,
-            title,
-            created_at: nowIso,
-          }),
+          message: JSON.stringify(folderPayload),
           target_screen: 'admin',
           target_id: id,
           created_at: nowIso,
-        }).catch(() => {});
-        invalidateBatchPullCache();
+        })
+          .then(() => true)
+          .catch(() => false);
       }
+      if (!syncedCloud) {
+        await syncEntityMetaDirectToSupabase({
+          id: `meta_${id}`,
+          title,
+          payload: folderPayload,
+          targetId: id,
+          createdAt: nowIso,
+        }).catch(() => false);
+      }
+      invalidateBatchPullCache();
 
       res.status(201).json({
         success: true,
-        folder: { id, course_id: courseId, category, parent_folder_id: parentFolderId, title, created_at: nowIso },
+        folder: {
+          id,
+          course_id: courseId,
+          category,
+          parent_folder_id: parentFolderId,
+          title,
+          sort_order: sortOrder,
+          created_at: nowIso,
+        },
       });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to create folder.' });
+    }
+  });
+
+  app.patch('/api/admin/folders/reorder', requireAdmin, async (req, res) => {
+    try {
+      const rawIds: unknown[] = Array.isArray(req.body?.orderedIds) ? req.body.orderedIds : [];
+      const orderedIds: string[] = Array.from(
+        new Set<string>(rawIds.map((val) => String(val || '').trim().slice(0, 80)).filter(Boolean))
+      ).slice(0, 500);
+      if (orderedIds.length === 0) {
+        res.status(400).json({ error: 'orderedIds array is required.' });
+        return;
+      }
+
+      const selectFolderStmt = db.prepare('SELECT * FROM folders WHERE id = ?');
+      const updateOrderStmt = db.prepare('UPDATE folders SET sort_order = ? WHERE id = ?');
+      const updatedFolders: Array<{
+        id: string;
+        course_id: string;
+        category: string;
+        parent_folder_id: string;
+        title: string;
+        sort_order: number;
+        created_at: string;
+      }> = [];
+
+      db.exec('BEGIN');
+      try {
+        orderedIds.forEach((fid, idx) => {
+          const existing = selectFolderStmt.get(fid) as
+            | {
+                id: string;
+                course_id: string;
+                category: string;
+                parent_folder_id: string;
+                title: string;
+                sort_order?: number;
+                created_at: string;
+              }
+            | undefined;
+          if (!existing) return;
+          updateOrderStmt.run(idx, fid);
+          updatedFolders.push({
+            id: existing.id,
+            course_id: String(existing.course_id || ''),
+            category: String(existing.category || ''),
+            parent_folder_id: String(existing.parent_folder_id || ''),
+            title: String(existing.title || ''),
+            sort_order: idx,
+            created_at: String(existing.created_at || new Date().toISOString()),
+          });
+        });
+        db.exec('COMMIT');
+      } catch (txErr) {
+        db.exec('ROLLBACK');
+        throw txErr;
+      }
+
+      const cloudPasscode = getServerCloudAdminPasscode();
+      await Promise.all(
+        updatedFolders.map(async (f) => {
+          const folderPayload = {
+            kind: 'folder',
+            id: f.id,
+            course_id: f.course_id,
+            category: f.category,
+            parent_folder_id: f.parent_folder_id,
+            title: f.title,
+            sort_order: f.sort_order,
+            created_at: f.created_at,
+          };
+          let syncedCloud = false;
+          if (cloudPasscode) {
+            syncedCloud = await upsertBatchEntity(cloudPasscode, 'notification', {
+              id: `meta_${f.id}`,
+              user_id: '__entity_meta__',
+              type: 'entity_meta_sync',
+              title: f.title,
+              message: JSON.stringify(folderPayload),
+              target_screen: 'admin',
+              target_id: f.id,
+              created_at: f.created_at,
+            })
+              .then(() => true)
+              .catch(() => false);
+          }
+          if (!syncedCloud) {
+            await syncEntityMetaDirectToSupabase({
+              id: `meta_${f.id}`,
+              title: f.title,
+              payload: folderPayload,
+              targetId: f.id,
+              createdAt: f.created_at,
+            }).catch(() => false);
+          }
+        })
+      );
+
+      invalidateBatchPullCache();
+      res.json({ success: true, folders: updatedFolders });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to reorder folders.' });
     }
   });
 
@@ -2851,15 +3189,22 @@ async function startServer() {
 
       const cloudPasscode = getServerCloudAdminPasscode();
       for (const fid of allToDelete) {
-        db.prepare('UPDATE study_materials SET folder_id = "" WHERE folder_id = ?').run(fid);
-        db.prepare('UPDATE study_materials SET download_folder_id = "" WHERE download_folder_id = ?').run(fid);
-        db.prepare('UPDATE downloads SET folder_id = "" WHERE folder_id = ?').run(fid);
+        db.prepare("UPDATE study_materials SET folder_id = '' WHERE folder_id = ?").run(fid);
+        db.prepare("UPDATE study_materials SET download_folder_id = '' WHERE download_folder_id = ?").run(fid);
+        db.prepare("UPDATE downloads SET folder_id = '' WHERE folder_id = ?").run(fid);
+        db.prepare("UPDATE tests SET folder_id = '' WHERE folder_id = ?").run(fid);
         db.prepare('DELETE FROM folders WHERE id = ?').run(fid);
+        let deletedCloud = false;
         if (cloudPasscode) {
-          await deleteBatchEntity(cloudPasscode, 'notification', `meta_${fid}`).catch(() => {});
+          deletedCloud = await deleteBatchEntity(cloudPasscode, 'notification', `meta_${fid}`)
+            .then(() => true)
+            .catch(() => false);
+        }
+        if (!deletedCloud) {
+          await deleteEntityMetaDirectFromSupabase(`meta_${fid}`).catch(() => false);
         }
       }
-      if (cloudPasscode) invalidateBatchPullCache();
+      invalidateBatchPullCache();
       res.json({ success: true, deletedCount: allToDelete.size });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to delete folder.' });
@@ -3207,6 +3552,7 @@ async function startServer() {
         return {
           id: t.id,
           course_id: t.course_id,
+          folder_id: (t as any).folder_id || '',
           title: t.title,
           subject: t.subject,
           description: t.description,
@@ -3297,6 +3643,7 @@ async function startServer() {
         test: {
           id: row.id,
           course_id: row.course_id,
+          folder_id: (row as any).folder_id || '',
           title: row.title,
           subject: row.subject,
           description: row.description,
@@ -3667,7 +4014,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/live-classes/:id/reminder', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/live-classes/:id/reminder', requireAuth, async (req: AuthenticatedRequest, res) => {
     const lc = db.prepare('SELECT id, course_id, title FROM live_classes WHERE id = ?').get(req.params.id) as
       | { id: string; course_id: string; title: string }
       | undefined;
@@ -3689,13 +4036,17 @@ async function startServer() {
       .prepare('SELECT id FROM live_class_reminders WHERE live_class_id = ? AND user_id = ?')
       .get(lc.id, req.authUser!.id) as { id: string } | undefined;
 
+    const nowIso = new Date().toISOString();
     if (existing) {
       db.prepare('DELETE FROM live_class_reminders WHERE id = ?').run(existing.id);
+      db.prepare('UPDATE users SET updated_at = ? WHERE id = ?').run(nowIso, req.authUser!.id);
+      if (req.authUser!.role === 'student') {
+        await syncStudentWithTimeout(req.authUser!.id, 2000);
+      }
       res.json({ hasReminder: false });
       return;
     }
 
-    const nowIso = new Date().toISOString();
     db.prepare('INSERT INTO live_class_reminders (id, live_class_id, user_id, created_at) VALUES (?, ?, ?, ?)').run(
       generateId('rem'),
       lc.id,
@@ -3713,6 +4064,10 @@ async function startServer() {
       lc.id,
       nowIso
     );
+    db.prepare('UPDATE users SET updated_at = ? WHERE id = ?').run(nowIso, req.authUser!.id);
+    if (req.authUser!.role === 'student') {
+      await syncStudentWithTimeout(req.authUser!.id, 2000);
+    }
 
     res.json({ hasReminder: true });
   });
@@ -3963,7 +4318,7 @@ async function startServer() {
     ).filter((r) => !r.course_id || isEntityUnlockedForUser(req.authUser, r.course_id, unlockedSet, coursesById));
 
     const downloadFolders = db
-      .prepare("SELECT * FROM folders WHERE category = 'downloads' ORDER BY created_at DESC")
+      .prepare("SELECT * FROM folders WHERE category = 'downloads' ORDER BY sort_order ASC, created_at DESC")
       .all();
 
     const catalogItems = (
@@ -3987,7 +4342,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/downloads', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/downloads', requireAuth, async (req: AuthenticatedRequest, res) => {
     const body = req.body || {};
     const materialId = String(body.materialId || body.itemId || generateId('dl'));
     const itemType = String(body.itemType || body.item_type || 'material');
@@ -4044,15 +4399,24 @@ async function startServer() {
       folderId,
       nowIso
     );
+    db.prepare('UPDATE users SET updated_at = ? WHERE id = ?').run(nowIso, req.authUser!.id);
+    if (req.authUser!.role === 'student') {
+      await syncStudentWithTimeout(req.authUser!.id, 2000);
+    }
     res.json({ success: true, materialId });
   });
 
-  app.delete('/api/downloads/:materialId', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.delete('/api/downloads/:materialId', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const nowIso = new Date().toISOString();
     db.prepare('DELETE FROM downloads WHERE user_id = ? AND (material_id = ? OR id = ?)').run(
       req.authUser!.id,
       req.params.materialId,
       req.params.materialId
     );
+    db.prepare('UPDATE users SET updated_at = ? WHERE id = ?').run(nowIso, req.authUser!.id);
+    if (req.authUser!.role === 'student') {
+      await syncStudentWithTimeout(req.authUser!.id, 2000);
+    }
     res.json({ success: true });
   });
 
@@ -4079,14 +4443,19 @@ async function startServer() {
     }
   });
 
-  app.post('/api/notifications/:id/read', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/notifications/:id/read', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const nowIso = new Date().toISOString();
     db.prepare(
       'INSERT OR IGNORE INTO notification_reads (notification_id, user_id, read_at) VALUES (?, ?, ?)'
-    ).run(req.params.id, req.authUser!.id, new Date().toISOString());
+    ).run(req.params.id, req.authUser!.id, nowIso);
+    db.prepare('UPDATE users SET updated_at = ? WHERE id = ?').run(nowIso, req.authUser!.id);
+    if (req.authUser!.role === 'student') {
+      await syncStudentWithTimeout(req.authUser!.id, 2000);
+    }
     res.json({ success: true });
   });
 
-  app.post('/api/notifications/read-all', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/notifications/read-all', requireAuth, async (req: AuthenticatedRequest, res) => {
     const rows = db
       .prepare('SELECT id FROM notifications WHERE user_id IS NULL OR user_id = ?')
       .all(req.authUser!.id) as Array<{ id: string }>;
@@ -4096,6 +4465,10 @@ async function startServer() {
     );
     for (const r of rows) {
       stmt.run(r.id, req.authUser!.id, nowIso);
+    }
+    db.prepare('UPDATE users SET updated_at = ? WHERE id = ?').run(nowIso, req.authUser!.id);
+    if (req.authUser!.role === 'student') {
+      await syncStudentWithTimeout(req.authUser!.id, 2000);
     }
     res.json({ success: true });
   });
@@ -4220,6 +4593,14 @@ async function startServer() {
       `).run(adminId, nextStudentCode(), fullName, mobile, passwordHash, nowIso, nowIso);
     }
 
+    if (passcode) {
+      setServerCloudAdminPasscode(passcode);
+    }
+    syncDistUiBundleToSupabaseIfChanged({
+      cloudPasscode: getServerCloudAdminPasscode(),
+      rebuildIfStale: true,
+    }).catch(() => {});
+
     const adminUser = db.prepare('SELECT * FROM users WHERE id = ?').get(adminId) as AuthenticatedRequest['authUser'];
     const token = signSessionToken({ userId: adminId, role: 'admin' });
     setSessionCookie(res, token);
@@ -4286,6 +4667,10 @@ async function startServer() {
               }
             }
             await syncAllStudentsWithSupabase(true);
+            await syncDistUiBundleToSupabaseIfChanged({
+              cloudPasscode: passcode,
+              rebuildIfStale: true,
+            });
           } catch {
             // Non-blocking background normalization
           }
@@ -4339,6 +4724,10 @@ async function startServer() {
       }
 
       setServerCloudAdminPasscode(passcode);
+      syncDistUiBundleToSupabaseIfChanged({
+        cloudPasscode: passcode,
+        rebuildIfStale: true,
+      }).catch(() => {});
       const freshToken = signSessionToken({ userId: req.authUser!.id, role: 'admin' });
       setSessionCookie(res, freshToken);
       res.json({
@@ -5274,6 +5663,9 @@ async function startServer() {
       }
 
       const nowIso = new Date().toISOString();
+      const rawCreatedAt = String(req.body?.createdAt || '').trim();
+      const itemCreatedAt =
+        rawCreatedAt && !Number.isNaN(Date.parse(rawCreatedAt)) ? new Date(rawCreatedAt).toISOString() : nowIso;
       const storedDuration = category === 'lectures' ? durationSeconds : 0;
 
       await upsertBatchEntity(cloudPasscode, 'material', {
@@ -5291,7 +5683,7 @@ async function startServer() {
         file_size_label: fileSizeLabel,
         chapter_number: chapterNumber,
         content_body: contentBody,
-        created_at: nowIso,
+        created_at: itemCreatedAt,
       });
 
       if (folderId || downloadFolderId || attachedNoteFileUrl || attachedNoteTitle) {
@@ -5310,7 +5702,7 @@ async function startServer() {
           }),
           target_screen: 'admin',
           target_id: id,
-          created_at: nowIso,
+          created_at: itemCreatedAt,
         }).catch(() => {});
       }
 
@@ -5332,7 +5724,7 @@ async function startServer() {
         fileSizeLabel,
         chapterNumber,
         contentBody,
-        nowIso,
+        itemCreatedAt,
         folderId,
         downloadFolderId,
         attachedNoteId,
@@ -5562,6 +5954,9 @@ async function startServer() {
         return;
       }
 
+      const rawCreatedAt = req.body?.createdAt !== undefined ? String(req.body.createdAt).trim() : '';
+      const itemCreatedAt =
+        rawCreatedAt && !Number.isNaN(Date.parse(rawCreatedAt)) ? new Date(rawCreatedAt).toISOString() : existing.created_at;
       const storedDuration = category === 'lectures' ? durationSeconds : 0;
       const updated = {
         id: existing.id,
@@ -5578,7 +5973,7 @@ async function startServer() {
         file_size_label: fileSizeLabel,
         chapter_number: chapterNumber,
         content_body: contentBody,
-        created_at: existing.created_at,
+        created_at: itemCreatedAt,
         folder_id: folderId,
         download_folder_id: downloadFolderId,
         attached_note_id: attachedNoteId,
@@ -5607,7 +6002,7 @@ async function startServer() {
 
       db.prepare(`
         UPDATE study_materials
-        SET course_id = ?, category = ?, subject = ?, title = ?, description = ?, teacher_name = ?, file_url = ?, video_url = ?, thumbnail_url = ?, duration_seconds = ?, file_size_label = ?, chapter_number = ?, content_body = ?, folder_id = ?, download_folder_id = ?, attached_note_id = ?, attached_note_title = ?, attached_note_file_url = ?
+        SET course_id = ?, category = ?, subject = ?, title = ?, description = ?, teacher_name = ?, file_url = ?, video_url = ?, thumbnail_url = ?, duration_seconds = ?, file_size_label = ?, chapter_number = ?, content_body = ?, created_at = ?, folder_id = ?, download_folder_id = ?, attached_note_id = ?, attached_note_title = ?, attached_note_file_url = ?
         WHERE id = ?
       `).run(
         courseId,
@@ -5623,6 +6018,7 @@ async function startServer() {
         fileSizeLabel,
         chapterNumber,
         contentBody,
+        itemCreatedAt,
         folderId,
         downloadFolderId,
         attachedNoteId,
@@ -5795,6 +6191,7 @@ async function startServer() {
       }
 
       const courseId = String(req.body?.courseId || '').trim().slice(0, 80);
+      const folderId = String(req.body?.folderId || '').trim().slice(0, 80);
       const title = String(req.body?.title || '').trim().slice(0, 140);
       const subject = String(req.body?.subject || '').trim().slice(0, 60);
       const description = String(req.body?.description || '').trim().slice(0, 500);
@@ -5862,6 +6259,7 @@ async function startServer() {
       await upsertBatchEntity(cloudPasscode, 'test', {
         id,
         course_id: courseId,
+        folder_id: folderId,
         title,
         subject,
         description,
@@ -5883,6 +6281,7 @@ async function startServer() {
           entityType: 'test',
           thumbnail_url: thumbnailUrl,
           attachments: finalAttachments,
+          folder_id: folderId,
         }),
         target_screen: 'admin',
         target_id: id,
@@ -5911,11 +6310,12 @@ async function startServer() {
       });
 
       db.prepare(`
-        INSERT INTO tests (id, course_id, title, subject, description, thumbnail_url, duration_minutes, total_marks, scheduled_date, questions_json, attachments_json, is_published, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+        INSERT INTO tests (id, course_id, folder_id, title, subject, description, thumbnail_url, duration_minutes, total_marks, scheduled_date, questions_json, attachments_json, is_published, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
       `).run(
         id,
         courseId,
+        folderId,
         title,
         subject,
         description,
@@ -5983,6 +6383,7 @@ async function startServer() {
       }
 
       const courseId = req.body?.courseId !== undefined ? String(req.body.courseId).trim().slice(0, 80) : existing.course_id;
+      const folderId = req.body?.folderId !== undefined ? String(req.body.folderId).trim().slice(0, 80) : String((existing as any).folder_id || '');
       const title = String(req.body?.title ?? existing.title).trim().slice(0, 140);
       const subject = String(req.body?.subject ?? existing.subject).trim().slice(0, 60);
       const description = String(req.body?.description ?? existing.description).trim().slice(0, 500);
@@ -6054,6 +6455,7 @@ async function startServer() {
       await upsertBatchEntity(cloudPasscode, 'test', {
         id: existing.id,
         course_id: courseId,
+        folder_id: folderId,
         title,
         subject,
         description,
@@ -6075,6 +6477,7 @@ async function startServer() {
           entityType: 'test',
           thumbnail_url: thumbnailUrl,
           attachments: finalAttachments,
+          folder_id: folderId,
         }),
         target_screen: 'admin',
         target_id: existing.id,
@@ -6083,10 +6486,11 @@ async function startServer() {
 
       db.prepare(`
         UPDATE tests
-        SET course_id = ?, title = ?, subject = ?, description = ?, thumbnail_url = ?, duration_minutes = ?, total_marks = ?, scheduled_date = ?, questions_json = ?, attachments_json = ?
+        SET course_id = ?, folder_id = ?, title = ?, subject = ?, description = ?, thumbnail_url = ?, duration_minutes = ?, total_marks = ?, scheduled_date = ?, questions_json = ?, attachments_json = ?
         WHERE id = ?
       `).run(
         courseId,
+        folderId,
         title,
         subject,
         description,
@@ -6898,7 +7302,7 @@ async function startServer() {
           !Number.isInteger(chunkIndex) ||
           !Number.isInteger(totalChunks) ||
           totalChunks < 1 ||
-          totalChunks > 30 ||
+          totalChunks > 60 ||
           chunkIndex < 0 ||
           chunkIndex >= totalChunks
         ) {
@@ -7172,6 +7576,146 @@ async function startServer() {
       });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to delete app update.' });
+    }
+  });
+
+  // ==================== SUPABASE LIVE UI SYNC (OTA BUNDLE) ====================
+  app.get('/api/ui-bundle', async (req, res) => {
+    try {
+      const force = req.query.refresh === '1';
+      const bundle = await getLatestUiBundleConfig(force);
+      res.json({ bundle: bundle || readLocalUiBundleConfig(), currentAppVersion: CURRENT_APP_VERSION });
+    } catch {
+      res.json({ bundle: readLocalUiBundleConfig(), currentAppVersion: CURRENT_APP_VERSION });
+    }
+  });
+
+  app.get('/api/admin/ui-bundle', requireAdmin, async (_req, res) => {
+    try {
+      const cloudPasscode = getServerCloudAdminPasscode();
+      if (cloudPasscode) {
+        const autoSync = await syncDistUiBundleToSupabaseIfChanged({
+          cloudPasscode,
+          rebuildIfStale: true,
+        }).catch(() => null);
+        if (autoSync?.synced && autoSync.bundle) {
+          const distReady = fs.existsSync(path.resolve(process.cwd(), 'dist', 'index.html'));
+          res.json({ bundle: autoSync.bundle, distReady, currentAppVersion: CURRENT_APP_VERSION });
+          return;
+        }
+      }
+      const bundle = await getLatestUiBundleConfig(true);
+      const distReady = fs.existsSync(path.resolve(process.cwd(), 'dist', 'index.html'));
+      res.json({ bundle, distReady, currentAppVersion: CURRENT_APP_VERSION });
+    } catch {
+      const distReady = fs.existsSync(path.resolve(process.cwd(), 'dist', 'index.html'));
+      res.json({ bundle: readLocalUiBundleConfig(), distReady, currentAppVersion: CURRENT_APP_VERSION });
+    }
+  });
+
+  app.post('/api/admin/ui-bundle/publish', requireAdmin, async (req, res) => {
+    try {
+      const distDir = path.resolve(process.cwd(), 'dist');
+      const cloudPasscode =
+        getServerCloudAdminPasscode() || String(req.headers['x-admin-passcode'] || '').trim();
+      const version = typeof req.body?.version === 'string' ? req.body.version : undefined;
+      const notes = typeof req.body?.notes === 'string' ? req.body.notes : undefined;
+      const zipBase64Raw = typeof req.body?.zipBase64 === 'string' ? req.body.zipBase64.trim() : '';
+      const bundleUrl = typeof req.body?.bundleUrl === 'string' ? req.body.bundleUrl.trim() : '';
+
+      if (zipBase64Raw) {
+        const cleanB64 = zipBase64Raw.includes(',') ? zipBase64Raw.split(',').pop() || '' : zipBase64Raw;
+        const zipBuf = Buffer.from(cleanB64, 'base64');
+        if (zipBuf.length < 64) {
+          res.status(400).json({ error: 'Uploaded UI bundle ZIP is empty or invalid.' });
+          return;
+        }
+        const result = await publishUiZipBufferToSupabase({
+          cloudPasscode,
+          version,
+          notes: notes || 'Uploaded custom UI bundle via Update UI',
+          zipBuf,
+        });
+        res.json({
+          success: true,
+          bundle: result.bundle,
+          savedToCloudSync: result.savedToCloudSync,
+          storageLabel: result.storageLabel,
+        });
+        return;
+      }
+
+      if (bundleUrl) {
+        if (!/^https?:\/\//i.test(bundleUrl)) {
+          res.status(400).json({ error: 'Bundle URL must start with http:// or https://.' });
+          return;
+        }
+        const result = await publishUiZipBufferToSupabase({
+          cloudPasscode,
+          version,
+          notes: notes || 'Linked external UI bundle via Update UI',
+          bundleUrl,
+        });
+        res.json({
+          success: true,
+          bundle: result.bundle,
+          savedToCloudSync: result.savedToCloudSync,
+          storageLabel: result.storageLabel,
+        });
+        return;
+      }
+
+      const needsBuild = !fs.existsSync(path.join(distDir, 'index.html')) || req.body?.rebuild === true;
+      if (needsBuild && fs.existsSync(path.resolve(process.cwd(), 'src'))) {
+        const synced = await syncDistUiBundleToSupabaseIfChanged({
+          cloudPasscode,
+          force: true,
+          version,
+          notes: notes || 'Live UI update synced via Supabase',
+          distDir,
+        });
+        if (!synced.bundle) {
+          throw new Error('UI bundle build finished but no bundle metadata was produced.');
+        }
+        res.json({
+          success: true,
+          bundle: synced.bundle,
+          savedToCloudSync: synced.synced,
+          storageLabel: synced.storageLabel || 'Supabase Storage',
+        });
+        return;
+      }
+
+      const result = await publishCurrentDistUiToSupabase({
+        cloudPasscode,
+        version,
+        notes,
+        distDir,
+      });
+
+      res.json({
+        success: true,
+        bundle: result.bundle,
+        savedToCloudSync: result.savedToCloudSync,
+        storageLabel: result.storageLabel,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to publish UI bundle to Supabase.',
+      });
+    }
+  });
+
+  app.delete('/api/admin/ui-bundle', requireAdmin, async (req, res) => {
+    try {
+      const cloudPasscode =
+        getServerCloudAdminPasscode() || String(req.headers['x-admin-passcode'] || '').trim();
+      const deletedFromCloudSync = await clearPublishedUiBundleFromSupabase(cloudPasscode);
+      res.json({ success: true, deletedFromCloudSync });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to reset published Supabase UI bundle.',
+      });
     }
   });
 
@@ -7465,7 +8009,8 @@ The compiled APK will be output at:
   });
 
   // ==================== VITE / STATIC SERVING ====================
-  if (!isProd) {
+  const useProdStatic = isProd && distIndexExists;
+  if (!useProdStatic && fs.existsSync(path.resolve(process.cwd(), 'src'))) {
     // Clean up any stale vite-plugin-pwa dev-dist artifacts so raw index.html is never precached in dev
     const devDistDir = path.resolve(process.cwd(), 'dev-dist');
     if (fs.existsSync(devDistDir)) {
@@ -7512,7 +8057,7 @@ self.addEventListener('activate', (event) => {
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
+  } else if (distIndexExists) {
     app.get('/sw.js', (_req, res, next) => {
       const swPath = path.resolve(distPath, 'sw.js');
       if (fs.existsSync(swPath)) {
@@ -7531,19 +8076,78 @@ self.addEventListener('activate', (event) => {
       }
       res.sendFile(path.resolve(distPath, 'index.html'));
     });
+  } else {
+    app.get('*', (req, res) => {
+      if (req.path.startsWith('/api/')) {
+        res.status(404).json({ error: 'API endpoint not found.' });
+        return;
+      }
+      res.status(503).send('Prime Study build artifacts are missing. Run npm run build.');
+    });
   }
 
+  app.use((err: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    console.error('Unhandled request error:', err);
+    if (res.headersSent) return;
+    if (req.path.startsWith('/api/')) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Internal server error.' });
+      return;
+    }
+    res.status(500).send('Internal Server Error');
+  });
+
   const PORT = Number(process.env.PORT) || 3000;
-  httpServer.on('error', (err) => {
+  httpServer.on('error', (err: NodeJS.ErrnoException) => {
     console.error('HTTP server error:', err);
+    if (err?.code === 'EADDRINUSE' || err?.code === 'EACCES') {
+      process.exit(1);
+    }
   });
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Prime Study server listening on http://0.0.0.0:${PORT}`);
+    // Hydrate SQLite from Supabase cloud after socket is listening so Cloud Run startup probe never waits
+    setImmediate(() => {
+      syncAllStudentsWithSupabase(false)
+        .catch((syncErr) => {
+          console.warn('Initial background Supabase sync warning:', syncErr);
+        })
+        .finally(() => {
+          syncDistUiBundleToSupabaseIfChanged({
+            cloudPasscode: getServerCloudAdminPasscode(),
+            rebuildIfStale: !isProd,
+          }).catch((uiErr) => {
+            console.warn('Background UI bundle sync skipped:', uiErr);
+          });
+        });
+    });
   });
+
+  let shuttingDown = false;
+  const gracefulShutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}, shutting down Prime Study server...`);
+    const forceTimer = setTimeout(() => {
+      closeDatabase();
+      process.exit(0);
+    }, 4000);
+    forceTimer.unref();
+    httpServer.close(() => {
+      clearTimeout(forceTimer);
+      closeDatabase();
+      process.exit(0);
+    });
+  };
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 }
 
 process.on('unhandledRejection', (reason) => {
   console.error('Unhandled promise rejection:', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught exception:', err);
 });
 
 startServer().catch((err) => {

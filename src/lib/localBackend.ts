@@ -18,6 +18,7 @@ import {
   TestDetail,
   TestQuestion,
   TestSummary,
+  UiBundleConfig,
   User,
 } from '../types';
 import {
@@ -52,6 +53,7 @@ import {
   saveAppUpdateDirectToSupabaseTable,
 } from './appUpdates';
 import { CURRENT_APP_VERSION, isSafeApkDownloadUrl } from './appVersion';
+import { fetchLatestUiBundleFromSupabase } from './uiBundle';
 import {
   cloneDefaultCourseModules,
   normalizeCourseModules,
@@ -133,6 +135,7 @@ interface StoredOtp {
 interface StoredTest {
   id: string;
   course_id: string;
+  folder_id?: string;
   title: string;
   subject: string;
   description: string;
@@ -540,6 +543,10 @@ interface LocalStudentActivitySnapshot {
   testAttempts: StudentTestAttempt[];
   completedDpps: StudentCompletedDpp[];
   supportTickets?: StoredSupportTicket[];
+  downloads?: StoredDownload[];
+  certificates?: (CertificateItem & { user_id?: string })[];
+  liveClassReminders?: { live_class_id: string }[];
+  readNotificationIds?: string[];
   syncedAt: string;
 }
 
@@ -619,6 +626,22 @@ function buildLocalStudentSnapshot(db: MemoryDatabase, userId: string): LocalStu
     }))
     .sort((a, b) => b.created_at.localeCompare(a.created_at));
 
+  const downloads = db.downloads
+    .filter((d) => d.user_id === user.id)
+    .sort((a, b) => b.downloaded_at.localeCompare(a.downloaded_at));
+
+  const certificates = db.certificates
+    .filter((c) => c.user_id === user.id)
+    .sort((a, b) => b.issued_at.localeCompare(a.issued_at));
+
+  const liveClassReminders = db.reminders
+    .filter((r) => r.user_id === user.id)
+    .map((r) => ({ live_class_id: r.live_class_id }));
+
+  const readNotificationIds = db.notificationReads
+    .filter((r) => r.user_id === user.id)
+    .map((r) => r.notification_id);
+
   return {
     student: {
       id: user.id,
@@ -642,6 +665,10 @@ function buildLocalStudentSnapshot(db: MemoryDatabase, userId: string): LocalStu
     testAttempts,
     completedDpps,
     supportTickets,
+    downloads,
+    certificates,
+    liveClassReminders,
+    readNotificationIds,
     syncedAt: new Date().toISOString(),
   };
 }
@@ -909,6 +936,58 @@ function mergeRemoteSnapshotIntoMemory(db: MemoryDatabase, snapshot: LocalStuden
     if (!tkt?.id) continue;
     mergeLocalSupportTicket(db, targetUserId, tkt);
   }
+
+  for (const cert of snapshot.certificates || []) {
+    if (!cert?.title) continue;
+    if (!db.certificates.some((c) => c.user_id === targetUserId && (c.id === cert.id || c.title === cert.title))) {
+      db.certificates.push({
+        id: cert.id || genId('cert'),
+        user_id: targetUserId,
+        course_id: cert.course_id || '',
+        course_title: cert.course_title || db.courses[0]?.title || DEFAULT_COURSE_TITLE,
+        title: cert.title,
+        certificate_code: cert.certificate_code || `PRM-CERT-${Date.now().toString().slice(-6)}`,
+        issued_at: cert.issued_at || new Date().toISOString(),
+      });
+    }
+  }
+
+  const remoteMirrorNewer = Boolean(snapshot.syncedAt && snapshot.syncedAt > (user.updatedAt || ''));
+  if (Array.isArray(snapshot.downloads)) {
+    if (remoteMirrorNewer) {
+      db.downloads = db.downloads.filter((d) => d.user_id !== targetUserId);
+    }
+    for (const dl of snapshot.downloads) {
+      if (!dl?.material_id) continue;
+      if (!db.downloads.some((d) => d.user_id === targetUserId && d.material_id === dl.material_id)) {
+        db.downloads.push({
+          ...dl,
+          id: dl.id || genId('dl'),
+          user_id: targetUserId,
+        });
+      }
+    }
+  }
+
+  if (Array.isArray(snapshot.liveClassReminders)) {
+    if (remoteMirrorNewer) {
+      db.reminders = db.reminders.filter((r) => r.user_id !== targetUserId);
+    }
+    for (const rem of snapshot.liveClassReminders) {
+      if (!rem?.live_class_id) continue;
+      if (!db.reminders.some((r) => r.user_id === targetUserId && r.live_class_id === rem.live_class_id)) {
+        db.reminders.push({ user_id: targetUserId, live_class_id: rem.live_class_id });
+      }
+    }
+  }
+
+  if (Array.isArray(snapshot.readNotificationIds)) {
+    for (const nid of snapshot.readNotificationIds) {
+      if (nid && !db.notificationReads.some((r) => r.user_id === targetUserId && r.notification_id === nid)) {
+        db.notificationReads.push({ user_id: targetUserId, notification_id: nid });
+      }
+    }
+  }
 }
 
 function mergeLocalSupportTicket(
@@ -1030,7 +1109,7 @@ async function syncCloudToMemoryDb(db: MemoryDatabase, forceRefresh = false): Pr
   const cloud = await pullBatchContent(forceRefresh);
 
   const courseMetaMap = new Map<string, { access_key?: string; modules?: ReturnType<typeof normalizeCourseModules> }>();
-  const testMetaMap = new Map<string, { thumbnail_url?: string; attachments?: TestAttachment[] }>();
+  const testMetaMap = new Map<string, { thumbnail_url?: string; folder_id?: string; attachments?: TestAttachment[] }>();
   const notifMetaMap = new Map<string, { thumbnail_url?: string }>();
   const cloudMetaFolders: FolderItem[] = [];
   const materialMetaMap = new Map<
@@ -1059,6 +1138,7 @@ async function syncCloudToMemoryDb(db: MemoryDatabase, forceRefresh = false): Pr
           category?: string;
           parent_folder_id?: string;
           title?: string;
+          sort_order?: number;
           created_at?: string;
           folder_id?: string;
           download_folder_id?: string;
@@ -1077,6 +1157,7 @@ async function syncCloudToMemoryDb(db: MemoryDatabase, forceRefresh = false): Pr
         } else if (kind === 'test') {
           testMetaMap.set(String(row.target_id), {
             thumbnail_url: String(parsed.thumbnail_url || ''),
+            folder_id: String(parsed.folder_id || ''),
             attachments: Array.isArray(parsed.attachments) ? parsed.attachments : [],
           });
         } else if (kind === 'notification') {
@@ -1088,6 +1169,7 @@ async function syncCloudToMemoryDb(db: MemoryDatabase, forceRefresh = false): Pr
             category: (String(parsed.category || 'downloads') as MaterialCategory),
             parent_folder_id: String(parsed.parent_folder_id || ''),
             title: String(parsed.title || ''),
+            sort_order: typeof parsed.sort_order === 'number' && Number.isFinite(parsed.sort_order) ? parsed.sort_order : Number(parsed.sort_order || 0) || 0,
             created_at: String(parsed.created_at || row.created_at || new Date().toISOString()),
           });
         } else if (kind === 'material_meta') {
@@ -1131,12 +1213,14 @@ async function syncCloudToMemoryDb(db: MemoryDatabase, forceRefresh = false): Pr
 
   const mergedFolderMap = new Map<string, FolderItem>();
   for (const f of cloud.folders || []) {
+    const rawOrder = (f as { sort_order?: unknown }).sort_order;
     mergedFolderMap.set(String(f.id), {
       id: String(f.id),
       course_id: String(f.course_id || ''),
       category: (String(f.category || 'downloads') as MaterialCategory),
       parent_folder_id: String(f.parent_folder_id || ''),
       title: normalizeBrandText(f.title || ''),
+      sort_order: typeof rawOrder === 'number' && Number.isFinite(rawOrder) ? rawOrder : Number(rawOrder || 0) || 0,
       created_at: String(f.created_at || new Date().toISOString()),
     });
   }
@@ -1209,6 +1293,7 @@ async function syncCloudToMemoryDb(db: MemoryDatabase, forceRefresh = false): Pr
     return {
       id: String(t.id),
       course_id: String(t.course_id || ''),
+      folder_id: String(meta?.folder_id ?? (t as unknown as Record<string, unknown>).folder_id ?? '').trim(),
       title: normalizeBrandText(t.title || ''),
       subject: String(t.subject || ''),
       description: normalizeBrandText(t.description || ''),
@@ -1937,7 +2022,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
   if (pathname === '/api/profile' && method === 'PUT') {
     const user = requireCurrentUser(db);
     const fullName = String(body.fullName || user.fullName).trim();
-    const avatarUrl = typeof body.avatarUrl === 'string' ? body.avatarUrl : user.avatarUrl;
+    let avatarUrl = typeof body.avatarUrl === 'string' ? body.avatarUrl : user.avatarUrl;
     const submittedMobile = body.newMobile ?? body.mobile;
     if (
       submittedMobile !== undefined &&
@@ -1948,6 +2033,22 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     }
     if (fullName.length < 2) {
       throw new Error('Full name must be at least 2 characters.');
+    }
+    if (avatarUrl.startsWith('data:image/')) {
+      try {
+        const uploaded = await uploadLargeBatchAsset(
+          activeAdminPasscodeMemory.trim(),
+          avatarUrl,
+          `avatar_${user.id}`,
+          `avatar_${user.id}.png`,
+          resolveRemoteServerOrigin()
+        );
+        if (uploaded.publicUrl) {
+          avatarUrl = uploaded.publicUrl;
+        }
+      } catch {
+        // retain local avatar image when cloud upload isn't available offline
+      }
     }
     user.fullName = fullName;
     user.avatarUrl = avatarUrl;
@@ -2000,7 +2101,11 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     const catFilter = String(params.get('category') || '').trim();
     const folders = db.folders
       .filter((f) => (!courseFilter || f.course_id === courseFilter) && (!catFilter || f.category === catFilter))
-      .sort((a, b) => (Date.parse(b.created_at || '') || 0) - (Date.parse(a.created_at || '') || 0));
+      .sort(
+        (a, b) =>
+          (a.sort_order ?? 0) - (b.sort_order ?? 0) ||
+          (Date.parse(b.created_at || '') || 0) - (Date.parse(a.created_at || '') || 0)
+      );
     return { folders } as T;
   }
 
@@ -2014,12 +2119,17 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       throw new Error('Category and folder title are required.');
     }
     const id = genId('fld');
+    const siblingOrders = db.folders
+      .filter((f) => f.course_id === courseId && f.category === category && (f.parent_folder_id || '') === parentFolderId)
+      .map((f) => f.sort_order ?? 0);
+    const sortOrder = siblingOrders.length > 0 ? Math.min(...siblingOrders) - 1 : 0;
     const folder: FolderItem = {
       id,
       course_id: courseId,
       category: (category as MaterialCategory),
       parent_folder_id: parentFolderId,
       title,
+      sort_order: sortOrder,
       created_at: nowIso,
     };
     await upsertBatchEntity(passcode, 'notification', {
@@ -2034,6 +2144,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         category,
         parent_folder_id: parentFolderId,
         title,
+        sort_order: sortOrder,
         created_at: nowIso,
       }),
       target_screen: 'admin',
@@ -2044,6 +2155,50 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     await persistNativeState();
     invalidateBatchPullCache();
     return { success: true, folder } as T;
+  }
+
+  if (pathname === '/api/admin/folders/reorder' && method === 'PATCH') {
+    const passcode = requireCloudAdminPasscode(db);
+    const rawIds: unknown[] = Array.isArray(body.orderedIds) ? body.orderedIds : [];
+    const orderedIds: string[] = Array.from(
+      new Set<string>(rawIds.map((val) => String(val || '').trim().slice(0, 80)).filter(Boolean))
+    ).slice(0, 500);
+    if (orderedIds.length === 0) {
+      throw new Error('orderedIds array is required.');
+    }
+    const updatedFolders: FolderItem[] = [];
+    orderedIds.forEach((fid, idx) => {
+      const existing = db.folders.find((f) => f.id === fid);
+      if (!existing) return;
+      existing.sort_order = idx;
+      updatedFolders.push({ ...existing });
+    });
+    await Promise.all(
+      updatedFolders.map((f) =>
+        upsertBatchEntity(passcode, 'notification', {
+          id: `meta_${f.id}`,
+          user_id: '__entity_meta__',
+          type: 'entity_meta_sync',
+          title: f.title,
+          message: JSON.stringify({
+            kind: 'folder',
+            id: f.id,
+            course_id: f.course_id,
+            category: f.category,
+            parent_folder_id: f.parent_folder_id,
+            title: f.title,
+            sort_order: f.sort_order ?? 0,
+            created_at: f.created_at,
+          }),
+          target_screen: 'admin',
+          target_id: f.id,
+          created_at: f.created_at,
+        }).catch(() => {})
+      )
+    );
+    await persistNativeState();
+    invalidateBatchPullCache();
+    return { success: true, folders: updatedFolders } as T;
   }
 
   if (pathname.startsWith('/api/admin/folders/') && method === 'DELETE') {
@@ -2067,6 +2222,9 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       }
       for (const dl of db.downloads) {
         if (dl.folder_id === fid) dl.folder_id = '';
+      }
+      for (const t of db.tests) {
+        if (t.folder_id === fid) t.folder_id = '';
       }
       await deleteBatchEntity(passcode, 'notification', `meta_${fid}`).catch(() => {});
     }
@@ -2177,6 +2335,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         return {
           id: t.id,
           course_id: t.course_id,
+          folder_id: t.folder_id || '',
           title: t.title,
           subject: t.subject,
           description: t.description,
@@ -2399,6 +2558,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     const detail: TestDetail = {
       id: test.id,
       course_id: test.course_id,
+      folder_id: test.folder_id || '',
       title: test.title,
       subject: test.subject,
       description: test.description,
@@ -2455,7 +2615,11 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       db.reminders.push({ user_id: user.id, live_class_id: lcId });
       hasReminder = true;
     }
+    user.updatedAt = nowIso;
     await persistNativeState();
+    if (user.role === 'student') {
+      await syncLocalStudentWithTimeout(db, user.id, 2000);
+    }
     return { hasReminder } as T;
   }
 
@@ -2604,7 +2768,13 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       })
       .sort((a, b) => b.downloaded_at.localeCompare(a.downloaded_at));
 
-    const downloadFolders = db.folders.filter((f) => f.category === 'downloads');
+    const downloadFolders = db.folders
+      .filter((f) => f.category === 'downloads')
+      .sort(
+        (a, b) =>
+          (a.sort_order ?? 0) - (b.sort_order ?? 0) ||
+          (Date.parse(b.created_at || '') || 0) - (Date.parse(a.created_at || '') || 0)
+      );
     const catalogItems = db.materials.filter(
       (m) =>
         (m.category === 'downloads' || Boolean(m.download_folder_id && m.download_folder_id.trim())) &&
@@ -2656,7 +2826,11 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     } else {
       db.downloads.push(nextRecord);
     }
+    user.updatedAt = nowIso;
     await persistNativeState();
+    if (user.role === 'student') {
+      await syncLocalStudentWithTimeout(db, user.id, 2000);
+    }
     return { success: true, materialId } as T;
   }
 
@@ -2664,7 +2838,11 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     const user = requireCurrentUser(db);
     const matId = pathname.split('/').pop()!;
     db.downloads = db.downloads.filter((d) => !(d.user_id === user.id && (d.material_id === matId || d.id === matId)));
+    user.updatedAt = nowIso;
     await persistNativeState();
+    if (user.role === 'student') {
+      await syncLocalStudentWithTimeout(db, user.id, 2000);
+    }
     return { success: true } as T;
   }
 
@@ -2695,7 +2873,11 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         db.notificationReads.push({ user_id: user.id, notification_id: n.id });
       }
     }
+    user.updatedAt = nowIso;
     await persistNativeState();
+    if (user.role === 'student') {
+      await syncLocalStudentWithTimeout(db, user.id, 2000);
+    }
     return { success: true } as T;
   }
 
@@ -2704,7 +2886,11 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     const notifId = pathname.split('/')[3];
     if (!db.notificationReads.some((r) => r.user_id === user.id && r.notification_id === notifId)) {
       db.notificationReads.push({ user_id: user.id, notification_id: notifId });
+      user.updatedAt = nowIso;
       await persistNativeState();
+      if (user.role === 'student') {
+        await syncLocalStudentWithTimeout(db, user.id, 2000);
+      }
     }
     return { success: true } as T;
   }
@@ -3373,6 +3559,10 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       }
     }
 
+    const rawCreatedAt = String(body.createdAt ?? body.created_at ?? '').trim();
+    const itemCreatedAt =
+      rawCreatedAt && !Number.isNaN(Date.parse(rawCreatedAt)) ? new Date(rawCreatedAt).toISOString() : nowIso;
+
     const mat: StudyMaterial = {
       id,
       course_id: courseId,
@@ -3393,7 +3583,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       attached_note_id: attachedNoteId,
       attached_note_title: attachedNoteTitle,
       attached_note_file_url: attachedNoteFileUrl,
-      created_at: nowIso,
+      created_at: itemCreatedAt,
     };
 
     await upsertBatchEntity(passcode, 'material', {
@@ -3568,6 +3758,10 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       attachedNoteTitle = `${title} Notes`;
     }
 
+    const rawCreatedAt = String(body.createdAt ?? body.created_at ?? '').trim();
+    const itemCreatedAt =
+      rawCreatedAt && !Number.isNaN(Date.parse(rawCreatedAt)) ? new Date(rawCreatedAt).toISOString() : existing.created_at;
+
     const durationSeconds = Number(body.durationSeconds ?? existing.duration_seconds ?? 0);
     const updated: StudyMaterial = {
       ...existing,
@@ -3589,6 +3783,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       attached_note_id: attachedNoteId,
       attached_note_title: attachedNoteTitle,
       attached_note_file_url: attachedNoteFileUrl,
+      created_at: itemCreatedAt,
     };
 
     await upsertBatchEntity(passcode, 'material', {
@@ -3715,9 +3910,11 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     }
     const finalAttachments = [...existingAttachments, ...uploadedAttachments];
 
+    const folderId = String(body.folderId ?? body.folder_id ?? '').trim();
     const test: StoredTest = {
       id,
       course_id: String(body.courseId ?? body.course_id ?? '').trim(),
+      folder_id: folderId,
       title,
       subject,
       description: String(body.description || '').trim(),
@@ -3753,6 +3950,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     await upsertBatchEntity(passcode, 'test', {
       id: test.id,
       course_id: test.course_id,
+      folder_id: folderId,
       title: test.title,
       subject: test.subject,
       description: test.description,
@@ -3763,7 +3961,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       is_published: 1,
       created_at: test.created_at,
     });
-    if (thumbnailUrl || finalAttachments.length > 0) {
+    if (thumbnailUrl || finalAttachments.length > 0 || folderId) {
       await upsertBatchEntity(passcode, 'notification', {
         id: `meta_${test.id}`,
         user_id: '__entity_meta__',
@@ -3774,6 +3972,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
           entityType: 'test',
           thumbnail_url: thumbnailUrl,
           attachments: finalAttachments,
+          folder_id: folderId,
         }),
         target_screen: 'admin',
         target_id: test.id,
@@ -3897,9 +4096,12 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     }
     const finalAttachments = [...baseExistingAttachments, ...uploadedAttachments];
 
+    const nextFolderId =
+      body.folderId !== undefined ? String(body.folderId).trim() : (existing.folder_id || '');
     const updated: StoredTest = {
       ...existing,
       course_id: String(body.courseId ?? existing.course_id).trim(),
+      folder_id: nextFolderId,
       title,
       subject,
       description: String(body.description ?? existing.description).trim(),
@@ -3914,6 +4116,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     await upsertBatchEntity(passcode, 'test', {
       id: updated.id,
       course_id: updated.course_id,
+      folder_id: nextFolderId,
       title: updated.title,
       subject: updated.subject,
       description: updated.description,
@@ -3924,7 +4127,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       is_published: 1,
       created_at: updated.created_at,
     });
-    if (thumbnailUrl || finalAttachments.length > 0) {
+    if (thumbnailUrl || finalAttachments.length > 0 || nextFolderId) {
       await upsertBatchEntity(passcode, 'notification', {
         id: `meta_${updated.id}`,
         user_id: '__entity_meta__',
@@ -3935,6 +4138,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
           entityType: 'test',
           thumbnail_url: thumbnailUrl,
           attachments: finalAttachments,
+          folder_id: nextFolderId,
         }),
         target_screen: 'admin',
         target_id: updated.id,
@@ -4321,6 +4525,98 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       deletedFromSupabaseTable: deletedTable,
       deletedFromCloudSync: deletedCloud,
     } as T;
+  }
+
+  if (pathname === '/api/ui-bundle' && method === 'GET') {
+    const bundle = await fetchLatestUiBundleFromSupabase(params.get('refresh') === '1');
+    return { bundle, currentAppVersion: CURRENT_APP_VERSION } as T;
+  }
+
+  if (pathname === '/api/admin/ui-bundle' && method === 'GET') {
+    requireAdminUser(db);
+    const bundle = await fetchLatestUiBundleFromSupabase(true);
+    return { bundle, distReady: false, currentAppVersion: CURRENT_APP_VERSION } as T;
+  }
+
+  if (pathname === '/api/admin/ui-bundle/publish' && method === 'POST') {
+    const passcode = requireCloudAdminPasscode(db);
+    const zipBase64Raw = typeof body.zipBase64 === 'string' ? body.zipBase64.trim() : '';
+    const rawBundleUrl = typeof body.bundleUrl === 'string' ? body.bundleUrl.trim() : '';
+    const notes = String(body.notes || 'Live UI update synced via Supabase').trim().slice(0, 500);
+    const now = new Date();
+    const autoVersion = `${now.getUTCFullYear()}.${String(now.getUTCMonth() + 1).padStart(2, '0')}.${String(now.getUTCDate()).padStart(2, '0')}.${String(now.getUTCHours()).padStart(2, '0')}${String(now.getUTCMinutes()).padStart(2, '0')}${String(now.getUTCSeconds()).padStart(2, '0')}`;
+    const version = String(body.version || autoVersion).trim().slice(0, 48) || autoVersion;
+    const publishedAt = now.toISOString();
+
+    if (!zipBase64Raw && !rawBundleUrl) {
+      throw new Error(
+        'Upload a built dist .zip UI bundle (or paste a bundle URL) to update the UI directly from mobile, or click "Update UI" from the web Admin Panel.'
+      );
+    }
+
+    let bundleUrl = rawBundleUrl;
+    let storageLabel = 'Direct UI Bundle URL';
+    let sizeBytes = 0;
+
+    if (zipBase64Raw) {
+      const dataUrl = zipBase64Raw.startsWith('data:')
+        ? zipBase64Raw
+        : `data:application/zip;base64,${zipBase64Raw}`;
+      const cleanB64 = dataUrl.includes(',') ? dataUrl.split(',').pop() || '' : dataUrl;
+      sizeBytes = Math.floor((cleanB64.length * 3) / 4);
+      const uploaded = await uploadBatchFile(passcode, dataUrl, `ui_bundle_${version}`, `ui_bundle_${version}.zip`);
+      bundleUrl = uploaded.publicUrl;
+      storageLabel = 'Supabase Storage (Cloud ZIP)';
+    }
+
+    if (!bundleUrl || !/^https?:\/\//i.test(bundleUrl)) {
+      throw new Error('A valid http(s) UI bundle URL or .zip upload is required.');
+    }
+
+    const metaPayload: UiBundleConfig = {
+      id: 'latest',
+      version,
+      bundle_url: bundleUrl,
+      bundle_format: 'zip',
+      sha256: '',
+      size_bytes: sizeBytes,
+      notes,
+      published_at: publishedAt,
+    };
+
+    await upsertBatchEntity(passcode, 'notification', {
+      id: 'meta_ui_bundle_latest',
+      user_id: '__entity_meta__',
+      type: 'entity_meta_sync',
+      title: `Live UI v${version}`,
+      message: JSON.stringify({
+        kind: 'ui_bundle',
+        ...metaPayload,
+      }),
+      target_screen: 'admin',
+      target_id: 'ui_bundle_latest',
+      created_at: publishedAt,
+    });
+    invalidateBatchPullCache();
+    return {
+      success: true,
+      bundle: metaPayload,
+      savedToCloudSync: true,
+      storageLabel,
+    } as T;
+  }
+
+  if (pathname === '/api/admin/ui-bundle' && method === 'DELETE') {
+    const passcode = requireCloudAdminPasscode(db);
+    let deletedCloud = false;
+    try {
+      await deleteBatchEntity(passcode, 'notification', 'meta_ui_bundle_latest');
+      deletedCloud = true;
+    } catch {
+      deletedCloud = false;
+    }
+    invalidateBatchPullCache();
+    return { success: true, deletedFromCloudSync: deletedCloud } as T;
   }
 
   throw new Error(`Unsupported local endpoint: ${method} ${pathname}`);

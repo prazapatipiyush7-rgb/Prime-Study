@@ -32,6 +32,7 @@ import {
   sanitizeCourseModuleSlug,
 } from '../lib/courseModules';
 import { saveAuthSessionToken } from '../lib/persistentSession';
+import { useHoldDragReorder } from '../lib/useHoldDragReorder';
 import { Course, CourseModuleConfig, CourseModuleIconKey, MaterialCategory } from '../types';
 import { DEFAULT_COURSE_BANNER } from './BrandMark';
 import { PullToRefresh } from './PullToRefresh';
@@ -132,7 +133,11 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
     fn();
   };
 
-  const persistModules = async (nextModules: CourseModuleConfig[], resetDefaults = false) => {
+  const persistModules = async (
+    nextModules: CourseModuleConfig[],
+    resetDefaults = false,
+    revertOnFailure?: CourseModuleConfig[]
+  ) => {
     if (!course?.id) return;
     setSavingModules(true);
     setModuleError(null);
@@ -169,12 +174,26 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
         setAdminPasscode('');
         setPasscodePromptOpen(true);
       } else {
+        if (revertOnFailure) {
+          setModules(revertOnFailure);
+        }
         setModuleError(msg);
       }
     } finally {
       setSavingModules(false);
     }
   };
+
+  const moduleDrag = useHoldDragReorder<CourseModuleConfig>({
+    items: modules,
+    getId: (m) => m.id,
+    enabled: Boolean(isAdmin && course && !savingModules && !confirmRemoveModuleId),
+    onCommit: async (nextModules) => {
+      const prevModules = modules;
+      setModules(nextModules);
+      await persistModules(nextModules, false, prevModules);
+    },
+  });
 
   const handleVerifyPasscodeAndRetry = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -427,11 +446,16 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
           {/* Dynamic Course Modules Grid + Admin Controls */}
           <section className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <h3 className="font-display text-base font-bold text-[#0A192F] dark:text-white">Course Modules</h3>
                 {isAdmin && course && (
                   <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 tabular-nums">
                     ({modules.length})
+                  </span>
+                )}
+                {isAdmin && course && modules.length > 1 && (
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    · Hold &amp; drag to reorder
                   </span>
                 )}
               </div>
@@ -539,24 +563,34 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
                 )}
               </div>
             ) : (
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 sm:gap-4">
-                {modules.map((mod) => {
+              <div
+                ref={moduleDrag.containerRef}
+                className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 sm:gap-4"
+              >
+                {moduleDrag.displayItems.map((mod) => {
                   const Icon = getModuleIconComponent(mod.iconKey);
                   const isConfirmingRemove = confirmRemoveModuleId === mod.id;
+                  const isHeld = moduleDrag.draggingId === mod.id;
                   return (
                     <div
                       key={mod.id}
-                      className="relative min-w-0 w-full bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 hover:border-[#0A192F] dark:hover:border-amber-400/50 hover:shadow-sm transition flex flex-col justify-between min-h-[126px] sm:min-h-[132px] group animate-cardEnter"
+                      {...moduleDrag.getItemProps(mod.id)}
+                      className={`relative min-w-0 w-full bg-white dark:bg-slate-900 rounded-2xl border transition flex flex-col justify-between min-h-[126px] sm:min-h-[132px] group ${
+                        isHeld
+                          ? 'scale-[1.03] shadow-xl ring-2 ring-amber-400 border-amber-400 z-20 cursor-grabbing opacity-95'
+                          : 'border-slate-200 dark:border-slate-800 hover:border-[#0A192F] dark:hover:border-amber-400/50 hover:shadow-sm animate-cardEnter'
+                      }`}
                     >
                       <button
                         type="button"
-                        onClick={() =>
+                        onClick={() => {
+                          if (moduleDrag.wasRecentlyDragged()) return;
                           guardAction(() =>
                             mod.kind === 'tests'
                               ? onSelectTests()
                               : onSelectCategory(mod.category as MaterialCategory, mod.title)
-                          )
-                        }
+                          );
+                        }}
                         className="w-full h-full text-left p-3.5 sm:p-5 flex flex-col justify-between gap-3 sm:gap-4 rounded-2xl"
                       >
                         <div className="flex items-center justify-between gap-2">
@@ -577,6 +611,7 @@ export const CourseDashboardScreen: React.FC<CourseDashboardScreenProps> = ({
 
                       {isAdmin && course && (
                         <div
+                          data-no-drag="true"
                           className="absolute top-2.5 right-2.5 flex items-center gap-1"
                           onClick={(e) => e.stopPropagation()}
                         >

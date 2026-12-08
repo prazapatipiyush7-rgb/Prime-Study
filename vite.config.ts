@@ -26,6 +26,7 @@ export default defineConfig(() => {
         workbox: {
           importScripts: ['/sw-push.js'],
           globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,woff,woff2,webmanifest}'],
+          globIgnores: ['**/Screenshot_*.jpg', '**/IMG_20261204_*.jpg', '**/Untitled_document__*.pdf'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           cleanupOutdatedCaches: true,
           clientsClaim: true,

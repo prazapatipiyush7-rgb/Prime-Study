@@ -26,6 +26,7 @@ import {
   saveOfflineDownloadRecord,
 } from '../lib/offlineStorage';
 import { getGoogleDriveDownloadUrl, resolveVideoSource } from '../lib/videoSource';
+import { useHoldDragReorder } from '../lib/useHoldDragReorder';
 import { Course, FolderItem, MaterialCategory, StudyMaterial } from '../types';
 import { PullToRefresh } from './PullToRefresh';
 
@@ -35,6 +36,7 @@ interface StudySectionScreenProps {
   course?: Course | null;
   courses?: Course[];
   materials: StudyMaterial[];
+  preloadedFolders?: FolderItem[];
   isAdmin?: boolean;
   isBatchUnlocked?: boolean;
   onRequestUnlock?: (course?: Course | null) => void;
@@ -42,7 +44,8 @@ interface StudySectionScreenProps {
   onPlayLecture: (lecture: StudyMaterial) => void;
   onOpenPdf: (material: StudyMaterial) => void;
   onRefresh: () => Promise<void> | void;
-  onAddContent?: () => void;
+  onFoldersChanged?: () => void;
+  onAddContent?: (folderId?: string) => void;
   onEditMaterial?: (material: StudyMaterial) => void;
   onDeleteMaterial?: (materialId: string) => Promise<void>;
 }
@@ -85,6 +88,7 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
   course = null,
   courses = [],
   materials,
+  preloadedFolders,
   isAdmin = false,
   isBatchUnlocked = false,
   onRequestUnlock,
@@ -92,10 +96,11 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
   onPlayLecture,
   onOpenPdf,
   onRefresh,
+  onFoldersChanged,
   onAddContent,
   onEditMaterial,
   onDeleteMaterial,
-}) => {
+}: StudySectionScreenProps) => {
   const hasAccess =
     isAdmin ||
     (course
@@ -104,7 +109,12 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
   const [selectedSubject, setSelectedSubject] = useState<string>('All');
   const [togglingId, setTogglingId] = useState<string | null>(null);
 
-  const [folders, setFolders] = useState<FolderItem[]>([]);
+  const filterMatchingFolders = (list?: FolderItem[]) =>
+    (list || []).filter(
+      (f) => f.category === category && (!course?.id || f.course_id === course.id)
+    );
+
+  const [folders, setFolders] = useState<FolderItem[]>(() => filterMatchingFolders(preloadedFolders));
   const [currentFolderId, setCurrentFolderId] = useState<string>('');
   const [folderBreadcrumbs, setFolderBreadcrumbs] = useState<Array<{ id: string; title: string }>>([]);
   const [isCreatingFolder, setIsCreatingFolder] = useState(false);
@@ -112,17 +122,43 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
   const [folderError, setFolderError] = useState<string | null>(null);
   const [confirmDeleteFolderId, setConfirmDeleteFolderId] = useState<string | null>(null);
   const [deletingFolderId, setDeletingFolderId] = useState<string | null>(null);
+  const [confirmDeleteMaterial, setConfirmDeleteMaterial] = useState<StudyMaterial | null>(null);
+  const [deletingMaterialId, setDeletingMaterialId] = useState<string | null>(null);
+  const [deleteMaterialError, setDeleteMaterialError] = useState<string | null>(null);
 
   const [downloadProgressMap, setDownloadProgressMap] = useState<Record<string, DownloadProgress>>({});
   const [downloadStatusMap, setDownloadStatusMap] = useState<Record<string, string>>({});
   const [downloadErrorMap, setDownloadErrorMap] = useState<Record<string, string>>({});
   const [offlineReadyMap, setOfflineReadyMap] = useState<Record<string, boolean>>({});
 
-  const loadFolders = async () => {
+  useEffect(() => {
+    if (!Array.isArray(preloadedFolders)) return;
+    const matching = filterMatchingFolders(preloadedFolders);
+    if (matching.length > 0) {
+      setFolders((prev) => {
+        if (
+          prev.length === matching.length &&
+          prev.every(
+            (f, idx) =>
+              f.id === matching[idx].id &&
+              f.sort_order === matching[idx].sort_order &&
+              f.title === matching[idx].title &&
+              (f.parent_folder_id || '') === (matching[idx].parent_folder_id || '')
+          )
+        ) {
+          return prev;
+        }
+        return matching;
+      });
+    }
+  }, [preloadedFolders, category, course?.id]);
+
+  const loadFolders = async (forceRefresh = false) => {
     try {
       const courseIdParam = course?.id ? `&course_id=${encodeURIComponent(course.id)}` : '';
+      const refreshParam = forceRefresh ? '&refresh=1' : '';
       const res = await apiRequest<{ folders: FolderItem[] }>(
-        `/api/folders?category=${encodeURIComponent(category)}${courseIdParam}`
+        `/api/folders?category=${encodeURIComponent(category)}${courseIdParam}${refreshParam}`
       );
       setFolders(res.folders || []);
     } catch {
@@ -131,7 +167,7 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
   };
 
   useEffect(() => {
-    loadFolders();
+    void loadFolders(false);
   }, [course?.id, category]);
 
   useEffect(() => {
@@ -174,7 +210,8 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
       });
       setNewFolderTitle('');
       setIsCreatingFolder(false);
-      await loadFolders();
+      await loadFolders(true);
+      onFoldersChanged?.();
     } catch (err) {
       setFolderError(err instanceof Error ? err.message : 'Failed to create folder.');
     }
@@ -186,7 +223,8 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
     try {
       await apiRequest(`/api/admin/folders/${folderId}`, { method: 'DELETE' });
       setConfirmDeleteFolderId(null);
-      await loadFolders();
+      await loadFolders(true);
+      onFoldersChanged?.();
       await onRefresh();
     } catch (err) {
       setFolderError(err instanceof Error ? err.message : 'Failed to delete folder.');
@@ -538,45 +576,58 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
       ? filteredByCategory
       : filteredByCategory.filter((m) => m.subject === selectedSubject);
 
-  const folderIdSet = new Set(folders.map((f) => f.id));
-  const unfolderedLectures = isLecturesSection
-    ? subjectFiltered.filter((m) => !m.folder_id || !folderIdSet.has(m.folder_id))
-    : [];
-
   const [sortOrder, setSortOrder] = useState<ModuleSortOrder>('latest');
 
-  const currentFolders = (
-    currentFolderId === '__general__'
-      ? []
-      : folders.filter((f) => f.parent_folder_id === currentFolderId)
-  ).sort((a, b) => {
-    if (sortOrder === 'oldest') return toTimestampMs(a.created_at) - toTimestampMs(b.created_at);
-    if (sortOrder === 'title_asc') return a.title.localeCompare(b.title);
-    return toTimestampMs(b.created_at) - toTimestampMs(a.created_at);
+  const currentFolders = folders
+    .filter((f) => f.parent_folder_id === currentFolderId)
+    .sort(
+      (a, b) =>
+        (a.sort_order ?? 0) - (b.sort_order ?? 0) ||
+        toTimestampMs(b.created_at) - toTimestampMs(a.created_at)
+    );
+
+  const handleReorderFolders = async (nextFolders: FolderItem[]) => {
+    const orderedIds = nextFolders.map((f) => f.id);
+    if (orderedIds.length === 0) return;
+    const orderMap = new Map(orderedIds.map((id, idx) => [id, idx]));
+    const prevFolders = folders;
+    setFolders((prev) =>
+      prev.map((f) => (orderMap.has(f.id) ? { ...f, sort_order: orderMap.get(f.id)! } : f))
+    );
+    setFolderError(null);
+    try {
+      await apiRequest('/api/admin/folders/reorder', {
+        method: 'PATCH',
+        body: JSON.stringify({ orderedIds }),
+      });
+      onFoldersChanged?.();
+    } catch (err) {
+      setFolders(prevFolders);
+      setFolderError(err instanceof Error ? err.message : 'Unable to save folder order.');
+    }
+  };
+
+  const folderDrag = useHoldDragReorder<FolderItem>({
+    items: currentFolders,
+    getId: (f) => f.id,
+    enabled: Boolean(isAdmin && currentFolders.length > 1 && !confirmDeleteFolderId),
+    onCommit: handleReorderFolders,
   });
 
-  const visibleMaterials = (
-    isLecturesSection
-      ? !currentFolderId
-        ? []
-        : currentFolderId === '__general__'
-          ? unfolderedLectures
-          : subjectFiltered.filter((m) => m.folder_id === currentFolderId)
-      : subjectFiltered.filter((m) =>
-          currentFolderId ? m.folder_id === currentFolderId : !m.folder_id || m.folder_id === ''
-        )
-  ).sort((a, b) => {
-    if (sortOrder === 'oldest') {
-      return toTimestampMs(a.created_at) - toTimestampMs(b.created_at);
-    }
-    if (sortOrder === 'chapter') {
-      return (a.chapter_number - b.chapter_number) || (toTimestampMs(b.created_at) - toTimestampMs(a.created_at));
-    }
-    if (sortOrder === 'title_asc') {
-      return a.title.localeCompare(b.title);
-    }
-    return toTimestampMs(b.created_at) - toTimestampMs(a.created_at);
-  });
+  const visibleMaterials = subjectFiltered
+    .filter((m) => (currentFolderId ? m.folder_id === currentFolderId : !m.folder_id || m.folder_id === ''))
+    .sort((a, b) => {
+      if (sortOrder === 'oldest') {
+        return toTimestampMs(a.created_at) - toTimestampMs(b.created_at);
+      }
+      if (sortOrder === 'chapter') {
+        return (a.chapter_number - b.chapter_number) || (toTimestampMs(b.created_at) - toTimestampMs(a.created_at));
+      }
+      if (sortOrder === 'title_asc') {
+        return a.title.localeCompare(b.title);
+      }
+      return toTimestampMs(b.created_at) - toTimestampMs(a.created_at);
+    });
 
   const handleToggleDpp = async (mat: StudyMaterial) => {
     setTogglingId(mat.id);
@@ -591,6 +642,20 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
       onRefresh();
     } finally {
       setTogglingId(null);
+    }
+  };
+
+  const handleDeleteMaterialConfirmed = async (materialId: string) => {
+    if (!onDeleteMaterial || deletingMaterialId) return;
+    setDeletingMaterialId(materialId);
+    setDeleteMaterialError(null);
+    try {
+      await onDeleteMaterial(materialId);
+      setConfirmDeleteMaterial(null);
+    } catch (err) {
+      setDeleteMaterialError(err instanceof Error ? err.message : 'Unable to delete module.');
+    } finally {
+      setDeletingMaterialId(null);
     }
   };
 
@@ -624,7 +689,7 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
             {isAdmin && onAddContent && (
               <button
                 type="button"
-                onClick={onAddContent}
+                onClick={() => onAddContent(currentFolderId)}
                 className="min-h-[36px] px-3 rounded-xl bg-[#112240] text-amber-400 border border-amber-400/30 text-xs font-bold flex items-center gap-1.5"
               >
                 <Plus className="w-3.5 h-3.5 shrink-0" />
@@ -635,8 +700,13 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
         </div>
       </header>
 
-      <PullToRefresh onRefresh={onRefresh} mode="window">
-      <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5 space-y-5">
+      <PullToRefresh
+        onRefresh={async () => {
+          await Promise.all([onRefresh(), loadFolders(true)]);
+        }}
+        mode="window"
+      >
+      <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5 space-y-5 min-w-0">
         {!hasAccess ? (
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-8 sm:p-10 text-center max-w-xl mx-auto space-y-3 animate-slideUp">
             <Lock className="w-9 h-9 text-amber-500 mx-auto" />
@@ -656,11 +726,11 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
         ) : (
           <>
             {/* Breadcrumb Navigation */}
-            <div className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-400 overflow-x-auto py-1">
+            <div className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-400 overflow-x-auto py-1 min-w-0">
               <button
                 type="button"
                 onClick={() => navigateToCrumb(-1)}
-                className="hover:text-[#0A192F] dark:hover:text-white font-bold text-[#0A192F] dark:text-white"
+                className="hover:text-[#0A192F] dark:hover:text-white font-bold text-[#0A192F] dark:text-white shrink-0"
               >
                 {title}
               </button>
@@ -670,7 +740,7 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
                   <button
                     type="button"
                     onClick={() => navigateToCrumb(idx)}
-                    className={`hover:text-[#0A192F] dark:hover:text-white truncate ${
+                    className={`hover:text-[#0A192F] dark:hover:text-white max-w-[180px] sm:max-w-[260px] truncate shrink-0 ${
                       idx === folderBreadcrumbs.length - 1 ? 'font-bold text-[#0A192F] dark:text-amber-400' : ''
                     }`}
                   >
@@ -688,8 +758,8 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
 
             {/* Admin Create Folder Form */}
             {isCreatingFolder && (
-              <form onSubmit={handleCreateFolder} className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-amber-300 dark:border-amber-500/40 shadow-sm space-y-3">
-                <h3 className="font-display text-sm font-bold text-[#0A192F] dark:text-white">
+              <form onSubmit={handleCreateFolder} className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-amber-300 dark:border-amber-500/40 shadow-sm space-y-3 min-w-0">
+                <h3 className="font-display text-sm font-bold text-[#0A192F] dark:text-white break-words [overflow-wrap:anywhere]">
                   Create New Folder in {folderBreadcrumbs.length > 0 ? folderBreadcrumbs[folderBreadcrumbs.length - 1].title : title}
                 </h3>
                 <div className="flex flex-wrap sm:flex-nowrap gap-2">
@@ -740,15 +810,13 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
               </div>
             )}
 
-            {isLecturesSection && !currentFolderId && (currentFolders.length > 0 || unfolderedLectures.length > 0) && (
+            {isLecturesSection && !currentFolderId && currentFolders.length > 0 && (
               <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
                 Choose a folder to view and watch lectures inside.
               </div>
             )}
 
-            {currentFolders.length === 0 &&
-            visibleMaterials.length === 0 &&
-            !(isLecturesSection && !currentFolderId && unfolderedLectures.length > 0) ? (
+            {currentFolders.length === 0 && visibleMaterials.length === 0 ? (
               <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-8 sm:p-10 text-center max-w-xl mx-auto">
                 <FileText className="w-9 h-9 text-slate-400 mx-auto" />
                 <h2 className="font-display text-base font-bold text-[#0A192F] dark:text-white mt-3">
@@ -774,7 +842,7 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
                     {onAddContent && (
                       <button
                         type="button"
-                        onClick={onAddContent}
+                        onClick={() => onAddContent(currentFolderId)}
                         className="min-h-[40px] px-4 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold inline-flex items-center gap-1.5"
                       >
                         <Plus className="w-4 h-4" />
@@ -790,61 +858,78 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
                   <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
                     {visibleMaterials.length > 0
                       ? `${visibleMaterials.length} ${visibleMaterials.length === 1 ? 'item' : 'items'}`
-                      : `${currentFolders.length + (isLecturesSection && !currentFolderId && unfolderedLectures.length > 0 ? 1 : 0)} folders`}
+                      : `${currentFolders.length} ${currentFolders.length === 1 ? 'folder' : 'folders'}`}
                   </span>
-                  <label className="inline-flex items-center gap-1.5 min-h-[38px] px-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-semibold text-[#0A192F] dark:text-white">
-                    <ArrowUpDown className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-                    <span className="text-slate-500 dark:text-slate-400">Sort:</span>
-                    <select
-                      aria-label={`Sort ${title}`}
-                      value={sortOrder}
-                      onChange={(e) => setSortOrder(e.target.value as ModuleSortOrder)}
-                      className="bg-transparent text-[#0A192F] dark:text-white font-semibold focus:outline-none cursor-pointer pr-1"
-                    >
-                      <option value="latest" className="bg-white dark:bg-slate-900 text-[#0A192F] dark:text-white">
-                        Latest to Oldest
-                      </option>
-                      <option value="oldest" className="bg-white dark:bg-slate-900 text-[#0A192F] dark:text-white">
-                        Oldest to Latest
-                      </option>
-                      <option value="chapter" className="bg-white dark:bg-slate-900 text-[#0A192F] dark:text-white">
-                        Chapter Order
-                      </option>
-                      <option value="title_asc" className="bg-white dark:bg-slate-900 text-[#0A192F] dark:text-white">
-                        Title (A–Z)
-                      </option>
-                    </select>
-                  </label>
+                  {visibleMaterials.length > 0 && (
+                    <label className="inline-flex items-center gap-1.5 min-h-[38px] px-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-semibold text-[#0A192F] dark:text-white">
+                      <ArrowUpDown className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                      <span className="text-slate-500 dark:text-slate-400">Sort:</span>
+                      <select
+                        aria-label={`Sort ${title}`}
+                        value={sortOrder}
+                        onChange={(e) => setSortOrder(e.target.value as ModuleSortOrder)}
+                        className="bg-transparent text-[#0A192F] dark:text-white font-semibold focus:outline-none cursor-pointer pr-1"
+                      >
+                        <option value="latest" className="bg-white dark:bg-slate-900 text-[#0A192F] dark:text-white">
+                          Latest to Oldest
+                        </option>
+                        <option value="oldest" className="bg-white dark:bg-slate-900 text-[#0A192F] dark:text-white">
+                          Oldest to Latest
+                        </option>
+                        <option value="chapter" className="bg-white dark:bg-slate-900 text-[#0A192F] dark:text-white">
+                          Chapter Order
+                        </option>
+                        <option value="title_asc" className="bg-white dark:bg-slate-900 text-[#0A192F] dark:text-white">
+                          Title (A–Z)
+                        </option>
+                      </select>
+                    </label>
+                  )}
                 </div>
                 {/* Folders Grid */}
-                {(currentFolders.length > 0 || (isLecturesSection && !currentFolderId && unfolderedLectures.length > 0)) && (
-                  <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                    {currentFolders.map((folder) => {
+                {currentFolders.length > 0 && (
+                  <div
+                    ref={folderDrag.containerRef}
+                    className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3 min-w-0"
+                  >
+                    {folderDrag.displayItems.map((folder) => {
                       const confirming = confirmDeleteFolderId === folder.id;
+                      const isHeld = folderDrag.draggingId === folder.id;
                       return (
                         <div
                           key={folder.id}
-                          className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 hover:border-[#0A192F] dark:hover:border-amber-400/60 transition space-y-2.5"
+                          {...folderDrag.getItemProps(folder.id)}
+                          className={`min-w-0 w-full bg-white dark:bg-slate-900 p-4 rounded-2xl border transition space-y-2.5 ${
+                            isHeld
+                              ? 'scale-[1.03] shadow-xl ring-2 ring-amber-400 border-amber-400 z-20 cursor-grabbing opacity-95'
+                              : 'border-slate-200 dark:border-slate-800 hover:border-[#0A192F] dark:hover:border-amber-400/60'
+                          }`}
                         >
-                          <div className="flex items-center justify-between gap-3">
+                          <div className="flex items-start justify-between gap-2.5 min-w-0">
                             <button
                               type="button"
-                              onClick={() => navigateIntoFolder(folder)}
-                              className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                              onClick={() => {
+                                if (folderDrag.wasRecentlyDragged()) return;
+                                navigateIntoFolder(folder);
+                              }}
+                              className="flex items-start gap-3 min-w-0 flex-1 text-left"
                             >
                               <div className="w-10 h-10 rounded-xl bg-amber-400/20 text-amber-700 dark:text-amber-400 flex items-center justify-center shrink-0">
                                 <Folder className="w-5 h-5 fill-amber-400 text-amber-600" />
                               </div>
-                              <div className="min-w-0">
-                                <h3 className="font-display text-sm font-bold text-[#0A192F] dark:text-white truncate">{folder.title}</h3>
+                              <div className="min-w-0 flex-1">
+                                <h3 className="font-display text-sm font-bold text-[#0A192F] dark:text-white break-words [overflow-wrap:anywhere] whitespace-normal leading-snug">
+                                  {folder.title}
+                                </h3>
                                 <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">Folder</div>
                               </div>
                             </button>
                             {isAdmin && !confirming && (
                               <button
                                 type="button"
+                                data-no-drag="true"
                                 onClick={() => setConfirmDeleteFolderId(folder.id)}
-                                className="p-2 text-slate-400 hover:text-red-600 dark:hover:text-red-400 shrink-0"
+                                className="p-2 -mr-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400 shrink-0"
                                 aria-label="Delete folder"
                               >
                                 <Trash2 className="w-4 h-4" />
@@ -852,7 +937,10 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
                             )}
                           </div>
                           {confirming && (
-                            <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-[11px]">
+                            <div
+                              data-no-drag="true"
+                              className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-[11px]"
+                            >
                               <span className="text-red-600 dark:text-red-400 font-semibold">Delete folder &amp; subfolders?</span>
                               <div className="flex items-center gap-1.5 shrink-0">
                                 <button
@@ -876,36 +964,6 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
                         </div>
                       );
                     })}
-                    {isLecturesSection && !currentFolderId && unfolderedLectures.length > 0 && (
-                      <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 hover:border-[#0A192F] dark:hover:border-amber-400/60 transition">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            navigateIntoFolder({
-                              id: '__general__',
-                              course_id: course?.id || 'general',
-                              category: 'lectures',
-                              parent_folder_id: '',
-                              title: 'General Lectures',
-                              created_at: '',
-                            })
-                          }
-                          className="flex items-center gap-3 min-w-0 w-full text-left"
-                        >
-                          <div className="w-10 h-10 rounded-xl bg-amber-400/20 text-amber-700 dark:text-amber-400 flex items-center justify-center shrink-0">
-                            <Folder className="w-5 h-5 fill-amber-400 text-amber-600" />
-                          </div>
-                          <div className="min-w-0">
-                            <h3 className="font-display text-sm font-bold text-[#0A192F] dark:text-white truncate">
-                              General Lectures
-                            </h3>
-                            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                              Folder · {unfolderedLectures.length} {unfolderedLectures.length === 1 ? 'lecture' : 'lectures'}
-                            </div>
-                          </div>
-                        </button>
-                      </div>
-                    )}
                   </div>
                 )}
 
@@ -1075,12 +1133,12 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
                                     </button>
                                     <button
                                       type="button"
-                                      onClick={async () => {
-                                        if (window.confirm(`Delete module "${item.title}"?`)) {
-                                          await onDeleteMaterial?.(item.id);
-                                        }
+                                      disabled={deletingMaterialId === item.id}
+                                      onClick={() => {
+                                        setDeleteMaterialError(null);
+                                        setConfirmDeleteMaterial(item);
                                       }}
-                                      className="px-2.5 py-1 rounded-lg bg-red-600 text-white font-semibold flex items-center gap-1 text-[11px]"
+                                      className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold flex items-center gap-1 text-[11px] disabled:opacity-50 transition"
                                     >
                                       <Trash2 className="w-3.5 h-3.5" />
                                       <span>Delete</span>
@@ -1240,12 +1298,12 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
                                     </button>
                                     <button
                                       type="button"
-                                      onClick={async () => {
-                                        if (window.confirm(`Delete module "${item.title}"?`)) {
-                                          await onDeleteMaterial?.(item.id);
-                                        }
+                                      disabled={deletingMaterialId === item.id}
+                                      onClick={() => {
+                                        setDeleteMaterialError(null);
+                                        setConfirmDeleteMaterial(item);
                                       }}
-                                      className="px-2.5 py-1 rounded-lg bg-red-600 text-white font-semibold flex items-center gap-1 text-[11px]"
+                                      className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold flex items-center gap-1 text-[11px] disabled:opacity-50 transition"
                                     >
                                       <Trash2 className="w-3.5 h-3.5" />
                                       <span>Delete</span>
@@ -1266,6 +1324,46 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
         )}
       </main>
       </PullToRefresh>
+
+      {confirmDeleteMaterial && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 w-full max-w-md p-5 space-y-4 shadow-2xl animate-scaleUp">
+            <h3 className="font-display text-base font-bold text-[#0A192F] dark:text-white">
+              Delete "{confirmDeleteMaterial.title}"?
+            </h3>
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              This will permanently remove this study item from this section. This action cannot be undone.
+            </p>
+            {deleteMaterialError && (
+              <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300">
+                {deleteMaterialError}
+              </div>
+            )}
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={Boolean(deletingMaterialId)}
+                onClick={() => {
+                  setConfirmDeleteMaterial(null);
+                  setDeleteMaterialError(null);
+                }}
+                className="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(deletingMaterialId)}
+                onClick={() => void handleDeleteMaterialConfirmed(confirmDeleteMaterial.id)}
+                className="px-4 py-2.5 rounded-xl bg-red-600 text-white text-xs font-bold hover:bg-red-700 transition disabled:opacity-50 inline-flex items-center gap-1.5"
+              >
+                {deletingMaterialId ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+                <span>{deletingMaterialId ? 'Deleting...' : 'Delete'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

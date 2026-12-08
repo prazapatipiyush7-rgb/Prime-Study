@@ -48,6 +48,7 @@ import {
   saveOfflineDownloadsSnapshot,
   saveOfflineFoldersSnapshot,
 } from '../lib/offlineStorage';
+import { useHoldDragReorder } from '../lib/useHoldDragReorder';
 import { resolveVideoSource } from '../lib/videoSource';
 import {
   CertificateItem,
@@ -161,7 +162,7 @@ export const DownloadsPage: React.FC<{
     setFolders(offFolders);
   };
 
-  const load = async () => {
+  const load = async (forceRefresh = false) => {
     setLoading(true);
     try {
       if (!isOnline) {
@@ -182,7 +183,7 @@ export const DownloadsPage: React.FC<{
         downloads: StudyMaterial[];
         folders?: FolderItem[];
         catalogItems?: StudyMaterial[];
-      }>('/api/downloads');
+      }>(`/api/downloads${forceRefresh ? '?refresh=1' : ''}`);
       const dlList = res.downloads || [];
       const folderList = res.folders || [];
       setDownloads(dlList);
@@ -241,7 +242,7 @@ export const DownloadsPage: React.FC<{
       });
       setNewFolderTitle('');
       setIsCreatingFolder(false);
-      await load();
+      await load(true);
     } catch (err) {
       setFolderError(err instanceof Error ? err.message : 'Unable to create folder.');
     }
@@ -257,7 +258,7 @@ export const DownloadsPage: React.FC<{
         setCurrentFolderId('');
         setBreadcrumbs([]);
       }
-      await load();
+      await load(true);
     } catch (err) {
       setFolderError(err instanceof Error ? err.message : 'Failed to delete folder.');
     } finally {
@@ -437,7 +438,40 @@ export const DownloadsPage: React.FC<{
     return true;
   });
 
-  const currentSubfolders = folders.filter((f) => (f.parent_folder_id || '') === currentFolderId);
+  const currentSubfolders = folders
+    .filter((f) => (f.parent_folder_id || '') === currentFolderId)
+    .sort(
+      (a, b) =>
+        (a.sort_order ?? 0) - (b.sort_order ?? 0) ||
+        (Date.parse(b.created_at || '') || 0) - (Date.parse(a.created_at || '') || 0)
+    );
+
+  const handleReorderSubfolders = async (nextFolders: FolderItem[]) => {
+    const orderedIds = nextFolders.map((f) => f.id);
+    if (orderedIds.length === 0) return;
+    const orderMap = new Map(orderedIds.map((id, idx) => [id, idx]));
+    const prevFolders = folders;
+    setFolders((prev) =>
+      prev.map((f) => (orderMap.has(f.id) ? { ...f, sort_order: orderMap.get(f.id)! } : f))
+    );
+    setFolderError(null);
+    try {
+      await apiRequest('/api/admin/folders/reorder', {
+        method: 'PATCH',
+        body: JSON.stringify({ orderedIds }),
+      });
+    } catch (err) {
+      setFolders(prevFolders);
+      setFolderError(err instanceof Error ? err.message : 'Unable to save folder order.');
+    }
+  };
+
+  const dlSubfolderDrag = useHoldDragReorder<FolderItem>({
+    items: currentSubfolders,
+    getId: (f) => f.id,
+    enabled: Boolean(isAdmin && isOnline && !isFiltering && currentSubfolders.length > 1 && !confirmDeleteFolderId),
+    onCommit: handleReorderSubfolders,
+  });
 
   const navigateIntoFolder = (folder: FolderItem) => {
     setCurrentFolderId(folder.id);
@@ -561,9 +595,9 @@ export const DownloadsPage: React.FC<{
             {isCreatingFolder && isAdmin && isOnline && (
               <form
                 onSubmit={handleCreateFolder}
-                className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-amber-300 dark:border-amber-500/40 shadow-sm space-y-3"
+                className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-amber-300 dark:border-amber-500/40 shadow-sm space-y-3 min-w-0"
               >
-                <h3 className="font-display text-sm font-bold text-[#0A192F] dark:text-white">
+                <h3 className="font-display text-sm font-bold text-[#0A192F] dark:text-white break-words [overflow-wrap:anywhere]">
                   Create New Folder in {breadcrumbs.length > 0 ? breadcrumbs[breadcrumbs.length - 1].title : 'My Downloads'}
                 </h3>
                 <div className="flex flex-wrap sm:flex-nowrap gap-2">
@@ -597,11 +631,11 @@ export const DownloadsPage: React.FC<{
 
             {/* Folder Breadcrumbs */}
             {!isFiltering && (folders.length > 0 || isAdmin) && (
-              <div className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-400 overflow-x-auto py-1">
+              <div className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-400 overflow-x-auto py-1 min-w-0">
                 <button
                   type="button"
                   onClick={() => navigateToCrumb(-1)}
-                  className="hover:text-[#0A192F] dark:hover:text-white font-bold text-[#0A192F] dark:text-white"
+                  className="hover:text-[#0A192F] dark:hover:text-white font-bold text-[#0A192F] dark:text-white shrink-0"
                 >
                   My Downloads
                 </button>
@@ -611,7 +645,7 @@ export const DownloadsPage: React.FC<{
                     <button
                       type="button"
                       onClick={() => navigateToCrumb(idx)}
-                      className={`hover:text-[#0A192F] dark:hover:text-white truncate ${
+                      className={`hover:text-[#0A192F] dark:hover:text-white max-w-[180px] sm:max-w-[260px] truncate shrink-0 ${
                         idx === breadcrumbs.length - 1 ? 'font-bold text-[#0A192F] dark:text-amber-400' : ''
                       }`}
                     >
@@ -624,25 +658,37 @@ export const DownloadsPage: React.FC<{
 
             {/* Nested Folders Grid */}
             {!isFiltering && currentSubfolders.length > 0 && (
-              <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                {currentSubfolders.map((folder) => {
+              <div
+                ref={dlSubfolderDrag.containerRef}
+                className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3 min-w-0"
+              >
+                {dlSubfolderDrag.displayItems.map((folder) => {
                   const confirming = confirmDeleteFolderId === folder.id;
+                  const isHeld = dlSubfolderDrag.draggingId === folder.id;
                   return (
                     <div
                       key={folder.id}
-                      className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 hover:border-[#0A192F] dark:hover:border-amber-400/60 transition space-y-2.5"
+                      {...dlSubfolderDrag.getItemProps(folder.id)}
+                      className={`min-w-0 w-full bg-white dark:bg-slate-900 p-4 rounded-2xl border transition space-y-2.5 ${
+                        isHeld
+                          ? 'scale-[1.03] shadow-xl ring-2 ring-amber-400 border-amber-400 z-20 cursor-grabbing opacity-95'
+                          : 'border-slate-200 dark:border-slate-800 hover:border-[#0A192F] dark:hover:border-amber-400/60'
+                      }`}
                     >
-                      <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-start justify-between gap-2.5 min-w-0">
                         <button
                           type="button"
-                          onClick={() => navigateIntoFolder(folder)}
-                          className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                          onClick={() => {
+                            if (dlSubfolderDrag.wasRecentlyDragged()) return;
+                            navigateIntoFolder(folder);
+                          }}
+                          className="flex items-start gap-3 min-w-0 flex-1 text-left"
                         >
                           <div className="w-10 h-10 rounded-xl bg-amber-400/20 text-amber-700 dark:text-amber-400 flex items-center justify-center shrink-0">
                             <Folder className="w-5 h-5 fill-amber-400 text-amber-600" />
                           </div>
-                          <div className="min-w-0">
-                            <h3 className="font-display text-sm font-bold text-[#0A192F] dark:text-white truncate">
+                          <div className="min-w-0 flex-1">
+                            <h3 className="font-display text-sm font-bold text-[#0A192F] dark:text-white break-words [overflow-wrap:anywhere] whitespace-normal leading-snug">
                               {folder.title}
                             </h3>
                             <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">Folder</div>
@@ -651,8 +697,9 @@ export const DownloadsPage: React.FC<{
                         {isAdmin && isOnline && !confirming && (
                           <button
                             type="button"
+                            data-no-drag="true"
                             onClick={() => setConfirmDeleteFolderId(folder.id)}
-                            className="p-2 text-slate-400 hover:text-red-600 dark:hover:text-red-400 shrink-0"
+                            className="p-2 -mr-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400 shrink-0"
                             aria-label="Delete folder"
                           >
                             <Trash2 className="w-4 h-4" />
@@ -660,7 +707,10 @@ export const DownloadsPage: React.FC<{
                         )}
                       </div>
                       {confirming && (
-                        <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-[11px]">
+                        <div
+                          data-no-drag="true"
+                          className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-[11px]"
+                        >
                           <span className="text-red-600 dark:text-red-400 font-semibold">Delete folder?</span>
                           <div className="flex items-center gap-1.5 shrink-0">
                             <button

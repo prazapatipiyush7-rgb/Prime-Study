@@ -3,12 +3,10 @@ import { isNativeStandalone } from './localBackend';
 import { loadCloudAdminPasscode } from './persistentSession';
 import { probePublicBackendServer, resolveRemoteServerOrigin } from './remoteOrigin';
 import { uploadBatchFile } from './supabaseBatch';
-import { getSupabaseClient } from './supabaseClient';
 
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 const DIRECT_EDGE_SAFE_BYTES = 3.6 * 1024 * 1024;
-const CHUNK_SIZE_BYTES = 4 * 1024 * 1024;
-const STORAGE_CANDIDATE_BUCKETS = ['batch-files', 'public', 'app-updates'] as const;
+const CHUNK_SIZE_BYTES = 8 * 1024 * 1024;
 
 export interface AdminUploadResult {
   publicUrl: string;
@@ -86,43 +84,14 @@ export async function uploadAdminFileWithChunkFallback(
   const contentType = inferContentTypeFromFile(file);
   const fileSizeLabel = buildFileSizeLabel(file.size, contentType, file.name);
   const safeBase = file.name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'asset';
-  const objectPath = `materials/${Date.now()}_${Math.random().toString(36).slice(2, 6)}_${safeBase}`;
 
-  options?.onProgress?.(10);
+  options?.onProgress?.(5);
 
-  // 1. Direct Supabase Storage upload (bypasses server proxy payload limits completely)
-  const client = getSupabaseClient();
-  if (client) {
-    for (const bucket of STORAGE_CANDIDATE_BUCKETS) {
-      try {
-        const { error } = await client.storage.from(bucket).upload(objectPath, file, {
-          cacheControl: '3600',
-          contentType,
-          upsert: true,
-        });
-        if (!error) {
-          const { data } = client.storage.from(bucket).getPublicUrl(objectPath);
-          if (data?.publicUrl) {
-            options?.onProgress?.(100);
-            return {
-              publicUrl: data.publicUrl,
-              sizeBytes: file.size,
-              contentType,
-              fileSizeLabel,
-            };
-          }
-        }
-      } catch {
-        // try next bucket or fallback route
-      }
-    }
-  }
-
-  // 2. Supabase Edge Function upload for smaller files (<= 3.6 MB binary) when admin passcode is verified
+  // 1. Try Supabase Edge Function upload for smaller files (<= 3.6 MB binary) when admin passcode is verified
   const cloudPasscode = await loadCloudAdminPasscode().catch(() => '');
   if (cloudPasscode && file.size <= DIRECT_EDGE_SAFE_BYTES) {
     try {
-      options?.onProgress?.(35);
+      options?.onProgress?.(25);
       const dataUrl = await readFileAsDataUrl(file);
       const uploaded = await uploadBatchFile(cloudPasscode, dataUrl, safeBase, file.name);
       options?.onProgress?.(100);
@@ -137,7 +106,7 @@ export async function uploadAdminFileWithChunkFallback(
     }
   }
 
-  // 3. Chunked binary upload (4 MB chunks) to /api/admin/upload-chunk (never hits 32 MB proxy 413 limits)
+  // 2. Chunked binary upload (8 MB chunks) to /api/admin/upload-chunk (instant, reliable, no bucket timeouts)
   const nativeMode = isNativeStandalone();
   let uploadUrl = '/api/admin/upload-chunk';
   let credentialsMode: RequestCredentials = 'include';

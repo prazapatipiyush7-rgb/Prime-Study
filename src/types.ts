@@ -77,6 +77,7 @@ export interface FolderItem {
   category: MaterialCategory | 'downloads';
   parent_folder_id: string;
   title: string;
+  sort_order?: number;
   created_at: string;
 }
 
@@ -155,6 +156,7 @@ export interface TestAttachment {
 export interface TestSummary {
   id: string;
   course_id?: string;
+  folder_id?: string;
   title: string;
   subject: string;
   description: string;
@@ -182,6 +184,7 @@ export interface TestQuestion {
 export interface TestDetail {
   id: string;
   course_id?: string;
+  folder_id?: string;
   title: string;
   subject: string;
   description: string;
@@ -310,6 +313,17 @@ export interface AppUpdateConfig {
   enable_popup: boolean;
   force_update: boolean;
   updated_at: string;
+}
+
+export interface UiBundleConfig {
+  id: string;
+  version: string;
+  bundle_url: string;
+  bundle_format: 'zip' | 'json';
+  sha256: string;
+  size_bytes: number;
+  notes: string;
+  published_at: string;
 }
 
 export type ActiveScreen =

@@ -267,7 +267,25 @@ export async function upsertBatchEntity(
   const sanitizedRecord =
     entity === 'notification' && 'thumbnail_url' in record
       ? (({ thumbnail_url: _omitted, ...rest }) => rest)(record)
-      : record;
+      : entity === 'material'
+        ? {
+            id: record.id,
+            course_id: record.course_id,
+            category: record.category,
+            subject: record.subject,
+            title: record.title,
+            description: record.description,
+            teacher_name: record.teacher_name,
+            file_url: record.file_url,
+            video_url: record.video_url,
+            thumbnail_url: record.thumbnail_url,
+            duration_seconds: record.duration_seconds,
+            file_size_label: record.file_size_label,
+            chapter_number: record.chapter_number,
+            content_body: record.content_body,
+            created_at: record.created_at,
+          }
+        : record;
   await callBatchApi(
     {
       action: 'upsert',

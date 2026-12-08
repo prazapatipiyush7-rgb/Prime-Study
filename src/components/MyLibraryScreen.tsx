@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, BookOpen, Download, FileText, KeyRound, Lock, Plus } from 'lucide-react';
-import { AdminTab, Course, StudyMaterial } from '../types';
+import { AdminTab, Course, FolderItem, StudyMaterial } from '../types';
 import { BrandMark, DEFAULT_COURSE_BANNER } from './BrandMark';
 import { PullToRefresh } from './PullToRefresh';
 import { TestsView } from './TestsView';
@@ -9,10 +9,12 @@ interface MyLibraryScreenProps {
   initialTab?: 0 | 1 | 2;
   courses: Course[];
   ebooks: StudyMaterial[];
+  preloadedFolders?: FolderItem[];
   isAdmin?: boolean;
   isBatchUnlocked?: boolean;
   onRequestUnlock?: (course?: Course | null) => void;
   onRefresh?: () => Promise<void> | void;
+  onFoldersChanged?: () => void;
   onBack: () => void;
   onViewCourse: (courseId: string) => void;
   onOpenEbook: (material: StudyMaterial) => void;
@@ -24,10 +26,12 @@ export const MyLibraryScreen: React.FC<MyLibraryScreenProps> = ({
   initialTab = 0,
   courses,
   ebooks,
+  preloadedFolders,
   isAdmin = false,
   isBatchUnlocked = false,
   onRequestUnlock,
   onRefresh,
+  onFoldersChanged,
   onBack,
   onViewCourse,
   onOpenEbook,
@@ -294,6 +298,8 @@ export const MyLibraryScreen: React.FC<MyLibraryScreenProps> = ({
                 onRequestUnlock={onRequestUnlock}
                 onTestCompleted={onTestCompleted}
                 onAddTest={onAddContent ? () => onAddContent('tests') : undefined}
+                preloadedFolders={preloadedFolders}
+                onFoldersChanged={onFoldersChanged}
               />
             </div>
           </div>

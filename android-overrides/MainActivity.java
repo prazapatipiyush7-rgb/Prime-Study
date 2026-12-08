@@ -45,28 +45,65 @@ import androidx.core.content.ContextCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
+import android.content.res.AssetManager;
+import android.os.SystemClock;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebChromeClient;
+import java.io.BufferedInputStream;
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
   private static final int REQ_APP_PERMISSIONS = 4001;
   private static final String PREFS_NAME = "prime_study_native_prefs";
   private static final String KEY_HAS_PROMPTED_OS_BEFORE = "has_prompted_os_permissions_v2";
+  private static final String KEY_OTA_ACTIVE_VERSION = "ota_active_bundle_version_v1";
+  private static final String KEY_OTA_ACTIVE_SHA256 = "ota_active_bundle_sha256_v1";
+  private static final String KEY_OTA_PENDING_VERSION = "ota_pending_verify_version_v1";
+  private static final String KEY_OTA_FAILED_VERSIONS = "ota_failed_versions_v1";
+  private static final String CAP_WEBVIEW_PREFS_NAME = "CapWebViewSettings";
+  private static final String CAP_SERVER_PATH = "serverBasePath";
+  private static final String DEFAULT_BATCH_API_URL =
+    "https://hpcjpczhqjsmygjuexzq.supabase.co/functions/v1/batch-api";
   private static final String NOTIF_CHANNEL_ID = "prime_study_alerts";
   private static final String NOTIF_CHANNEL_NAME = "Prime Study Alerts";
   private static final AtomicInteger NOTIF_ID_SEQ = new AtomicInteger(100);
+  private static final ExecutorService OTA_EXECUTOR = Executors.newSingleThreadExecutor();
 
   private View customView;
   private WebChromeClient.CustomViewCallback customViewCallback;
   private boolean isImmersiveFullscreen = false;
   private boolean promptedThisLaunch = false;
+  private volatile boolean otaSyncInFlight = false;
+  private volatile boolean uiBootConfirmed = false;
+  private long launchElapsedMs = 0L;
+  private final Handler otaWatchdogHandler = new Handler(Looper.getMainLooper());
+  private final Runnable otaBootWatchdogRunnable = () -> {
+    if (!uiBootConfirmed) {
+      rollbackOtaBundleToBuiltIn();
+    }
+  };
 
   public class AndroidBridge {
     @JavascriptInterface
@@ -144,6 +181,37 @@ public class MainActivity extends BridgeActivity {
         editor.putString(NotificationSyncJobService.KEY_SUPABASE_API_KEY, supabaseApiKey.trim());
       }
       editor.apply();
+    }
+
+    @JavascriptInterface
+    public void confirmUiBooted() {
+      uiBootConfirmed = true;
+      otaWatchdogHandler.removeCallbacks(otaBootWatchdogRunnable);
+      SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+      prefs.edit().remove(KEY_OTA_PENDING_VERSION).apply();
+    }
+
+    @JavascriptInterface
+    public void checkLiveUiUpdate() {
+      syncLiveUiBundleInBackground(true);
+    }
+
+    @JavascriptInterface
+    public String getActiveUiBundleVersion() {
+      SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+      return prefs.getString(KEY_OTA_ACTIVE_VERSION, "");
+    }
+
+    @JavascriptInterface
+    public void applyDownloadedUiUpdateNow() {
+      runOnUiThread(() -> {
+        File activeDir = new File(getFilesDir(), "ota_active");
+        File indexHtml = new File(activeDir, "index.html");
+        if (indexHtml.exists() && getBridge() != null) {
+          armOtaBootWatchdog();
+          getBridge().setServerBasePath(activeDir.getAbsolutePath());
+        }
+      });
     }
   }
 
@@ -696,10 +764,406 @@ public class MainActivity extends BridgeActivity {
     }
 
     // Automatically request Storage & Notification permissions once Activity is resumed in onResume()
+    launchElapsedMs = SystemClock.elapsedRealtime();
+    SharedPreferences capPrefs = getSharedPreferences(CAP_WEBVIEW_PREFS_NAME, MODE_PRIVATE);
+    String activeOtaPath = capPrefs.getString(CAP_SERVER_PATH, "");
+    if (activeOtaPath != null && !activeOtaPath.trim().isEmpty()) {
+      armOtaBootWatchdog();
+    }
+    syncLiveUiBundleInBackground(false);
+
     NotificationSyncJobService.schedulePeriodicSync(this);
     NotificationSyncJobService.schedulePeriodicAlarm(this);
     NotificationSyncJobService.syncNowInBackground(this);
     dispatchIntentNavigation(getIntent());
+  }
+
+  private void armOtaBootWatchdog() {
+    uiBootConfirmed = false;
+    otaWatchdogHandler.removeCallbacks(otaBootWatchdogRunnable);
+    otaWatchdogHandler.postDelayed(otaBootWatchdogRunnable, 9000L);
+  }
+
+  private void rollbackOtaBundleToBuiltIn() {
+    try {
+      SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+      String pendingVer = prefs.getString(KEY_OTA_PENDING_VERSION, "");
+      if (pendingVer == null || pendingVer.trim().isEmpty()) {
+        pendingVer = prefs.getString(KEY_OTA_ACTIVE_VERSION, "");
+      }
+      if (pendingVer != null && !pendingVer.trim().isEmpty()) {
+        String failedRaw = prefs.getString(KEY_OTA_FAILED_VERSIONS, "");
+        Set<String> failedSet = new HashSet<>();
+        if (failedRaw != null && !failedRaw.trim().isEmpty()) {
+          failedSet.addAll(Arrays.asList(failedRaw.split(",")));
+        }
+        failedSet.add(pendingVer.trim());
+        StringBuilder sb = new StringBuilder();
+        for (String item : failedSet) {
+          if (item == null || item.trim().isEmpty()) continue;
+          if (sb.length() > 0) sb.append(",");
+          sb.append(item.trim());
+        }
+        prefs.edit().putString(KEY_OTA_FAILED_VERSIONS, sb.toString()).apply();
+      }
+      prefs.edit()
+        .remove(KEY_OTA_ACTIVE_VERSION)
+        .remove(KEY_OTA_ACTIVE_SHA256)
+        .remove(KEY_OTA_PENDING_VERSION)
+        .apply();
+
+      SharedPreferences capPrefs = getSharedPreferences(CAP_WEBVIEW_PREFS_NAME, MODE_PRIVATE);
+      capPrefs.edit().putString(CAP_SERVER_PATH, "").apply();
+
+      File activeDir = new File(getFilesDir(), "ota_active");
+      deleteDirRecursively(activeDir);
+
+      if (getBridge() != null) {
+        getBridge().setServerAssetPath("public");
+      }
+    } catch (Exception ignored) {
+      // keep safe fallback
+    }
+  }
+
+  private void syncLiveUiBundleInBackground(final boolean manualTrigger) {
+    if (otaSyncInFlight) return;
+    otaSyncInFlight = true;
+    OTA_EXECUTOR.execute(() -> {
+      try {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        String configuredUrl = prefs.getString(NotificationSyncJobService.KEY_BATCH_API_URL, DEFAULT_BATCH_API_URL);
+        String targetUrl = (configuredUrl != null && !configuredUrl.trim().isEmpty())
+          ? configuredUrl.trim()
+          : DEFAULT_BATCH_API_URL;
+        String configuredApiKey = prefs.getString(NotificationSyncJobService.KEY_SUPABASE_API_KEY, "");
+        if (configuredApiKey == null) configuredApiKey = "";
+        configuredApiKey = configuredApiKey.trim();
+
+        HttpURLConnection conn = (HttpURLConnection) new URL(targetUrl).openConnection();
+        conn.setRequestMethod("POST");
+        conn.setConnectTimeout(8000);
+        conn.setReadTimeout(12000);
+        conn.setDoOutput(true);
+        conn.setRequestProperty("Content-Type", "application/json");
+        conn.setRequestProperty("Accept", "application/json");
+        if (!configuredApiKey.isEmpty()) {
+          conn.setRequestProperty("apikey", configuredApiKey);
+          conn.setRequestProperty("Authorization", "Bearer " + configuredApiKey);
+        }
+        try (OutputStream os = conn.getOutputStream()) {
+          os.write("{\"action\":\"pull\"}".getBytes(StandardCharsets.UTF_8));
+          os.flush();
+        }
+        if (conn.getResponseCode() < 200 || conn.getResponseCode() >= 300) {
+          conn.disconnect();
+          return;
+        }
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+          String line;
+          while ((line = br.readLine()) != null) {
+            sb.append(line);
+          }
+        }
+        conn.disconnect();
+
+        JSONObject root = new JSONObject(sb.toString());
+        JSONArray notifs = root.optJSONArray("notifications");
+        JSONObject uiBundleJson = null;
+        if (notifs != null) {
+          for (int i = 0; i < notifs.length(); i++) {
+            JSONObject row = notifs.optJSONObject(i);
+            if (row == null) continue;
+            String type = row.optString("type", "").trim();
+            String id = row.optString("id", "").trim();
+            String targetId = row.optString("target_id", "").trim();
+            if ("entity_meta_sync".equals(type) && ("ui_bundle_latest".equals(targetId) || "meta_ui_bundle_latest".equals(id))) {
+              String msg = row.optString("message", "").trim();
+              if (!msg.isEmpty()) {
+                uiBundleJson = new JSONObject(msg);
+              }
+              break;
+            }
+          }
+        }
+
+        if (uiBundleJson == null) {
+          SharedPreferences capPrefs = getSharedPreferences(CAP_WEBVIEW_PREFS_NAME, MODE_PRIVATE);
+          String existingPath = capPrefs.getString(CAP_SERVER_PATH, "");
+          if (existingPath != null && !existingPath.trim().isEmpty()) {
+            runOnUiThread(() -> {
+              capPrefs.edit().putString(CAP_SERVER_PATH, "").apply();
+              prefs.edit().remove(KEY_OTA_ACTIVE_VERSION).remove(KEY_OTA_ACTIVE_SHA256).apply();
+              if (getBridge() != null) {
+                getBridge().setServerAssetPath("public");
+              }
+            });
+          }
+          return;
+        }
+
+        String remoteVersion = uiBundleJson.optString("version", "").trim();
+        String bundleUrl = uiBundleJson.optString("bundle_url", uiBundleJson.optString("bundleUrl", "")).trim();
+        String bundleFormat = uiBundleJson.optString("bundle_format", uiBundleJson.optString("bundleFormat", "zip")).trim();
+        String expectedSha = uiBundleJson.optString("sha256", "").trim().toLowerCase();
+        String notes = uiBundleJson.optString("notes", "").trim();
+
+        if (remoteVersion.isEmpty() || !isSafeHttpUrl(bundleUrl)) {
+          return;
+        }
+
+        String failedRaw = prefs.getString(KEY_OTA_FAILED_VERSIONS, "");
+        if (failedRaw != null && Arrays.asList(failedRaw.split(",")).contains(remoteVersion)) {
+          return;
+        }
+
+        String activeVersion = prefs.getString(KEY_OTA_ACTIVE_VERSION, "");
+        String activeSha = prefs.getString(KEY_OTA_ACTIVE_SHA256, "");
+        File activeDir = new File(getFilesDir(), "ota_active");
+        File activeIndex = new File(activeDir, "index.html");
+        if (
+          remoteVersion.equals(activeVersion) &&
+          (expectedSha.isEmpty() || expectedSha.equalsIgnoreCase(activeSha)) &&
+          activeIndex.exists()
+        ) {
+          return;
+        }
+
+        byte[] downloadedBytes = downloadUrlBytesWithLimit(bundleUrl, 16 * 1024 * 1024);
+        if (downloadedBytes == null || downloadedBytes.length < 64) {
+          return;
+        }
+        if (!expectedSha.isEmpty()) {
+          String actualSha = computeSha256Hex(downloadedBytes);
+          if (!expectedSha.equalsIgnoreCase(actualSha)) {
+            return;
+          }
+        }
+
+        File stagingDir = new File(getFilesDir(), "ota_staging");
+        deleteDirRecursively(stagingDir);
+        if (!stagingDir.mkdirs()) {
+          return;
+        }
+
+        copyAssetDirRecursively("public", stagingDir);
+
+        if ("json".equalsIgnoreCase(bundleFormat)) {
+          JSONObject bundleObj = new JSONObject(new String(downloadedBytes, StandardCharsets.UTF_8));
+          JSONArray filesArr = bundleObj.optJSONArray("files");
+          if (filesArr == null || filesArr.length() == 0) {
+            deleteDirRecursively(stagingDir);
+            return;
+          }
+          String stagingCanonical = stagingDir.getCanonicalPath();
+          for (int i = 0; i < filesArr.length(); i++) {
+            JSONObject fObj = filesArr.optJSONObject(i);
+            if (fObj == null) continue;
+            String relName = fObj.optString("name", "").trim();
+            String b64 = fObj.optString("base64", "").trim();
+            if (relName.isEmpty() || b64.isEmpty()) continue;
+            File outFile = new File(stagingDir, relName);
+            String outCanonical = outFile.getCanonicalPath();
+            if (!outCanonical.startsWith(stagingCanonical + File.separator)) {
+              continue;
+            }
+            File parent = outFile.getParentFile();
+            if (parent != null && !parent.exists()) {
+              parent.mkdirs();
+            }
+            byte[] fileData = Base64.decode(b64, Base64.DEFAULT);
+            try (FileOutputStream fos = new FileOutputStream(outFile)) {
+              fos.write(fileData);
+            }
+          }
+        } else {
+          unzipBytesSafely(downloadedBytes, stagingDir);
+        }
+
+        File stagedIndex = new File(stagingDir, "index.html");
+        File stagedAssets = new File(stagingDir, "assets");
+        if (!stagedIndex.exists() || stagedIndex.length() < 100 || !stagedAssets.isDirectory()) {
+          deleteDirRecursively(stagingDir);
+          return;
+        }
+
+        File prevDir = new File(getFilesDir(), "ota_prev");
+        deleteDirRecursively(prevDir);
+        if (activeDir.exists()) {
+          activeDir.renameTo(prevDir);
+        }
+        if (!stagingDir.renameTo(activeDir)) {
+          if (prevDir.exists() && !activeDir.exists()) {
+            prevDir.renameTo(activeDir);
+          }
+          deleteDirRecursively(stagingDir);
+          return;
+        }
+        deleteDirRecursively(prevDir);
+
+        SharedPreferences capPrefs = getSharedPreferences(CAP_WEBVIEW_PREFS_NAME, MODE_PRIVATE);
+        capPrefs.edit().putString(CAP_SERVER_PATH, activeDir.getAbsolutePath()).apply();
+        prefs.edit()
+          .putString(KEY_OTA_ACTIVE_VERSION, remoteVersion)
+          .putString(KEY_OTA_ACTIVE_SHA256, expectedSha)
+          .putString(KEY_OTA_PENDING_VERSION, remoteVersion)
+          .apply();
+
+        final boolean shouldAutoReloadNow =
+          manualTrigger || (SystemClock.elapsedRealtime() - launchElapsedMs) < 8500L;
+        final String safeVersionJson = JSONObject.quote(remoteVersion);
+        final String safeNotesJson = JSONObject.quote(notes);
+
+        runOnUiThread(() -> {
+          if (isFinishing() || isDestroyed()) return;
+          if (shouldAutoReloadNow && getBridge() != null) {
+            armOtaBootWatchdog();
+            getBridge().setServerBasePath(activeDir.getAbsolutePath());
+          } else if (getBridge() != null && getBridge().getWebView() != null) {
+            getBridge().getWebView().evaluateJavascript(
+              "window.dispatchEvent(new CustomEvent('prime-study-ui-bundle-ready', { detail: { version: "
+                + safeVersionJson
+                + ", notes: "
+                + safeNotesJson
+                + " } }));",
+              null
+            );
+          }
+        });
+      } catch (Exception ignored) {
+        // non-fatal background OTA skip
+      } finally {
+        otaSyncInFlight = false;
+      }
+    });
+  }
+
+  private byte[] downloadUrlBytesWithLimit(String rawUrl, int maxBytes) {
+    HttpURLConnection conn = null;
+    try {
+      conn = (HttpURLConnection) new URL(rawUrl).openConnection();
+      conn.setInstanceFollowRedirects(true);
+      conn.setConnectTimeout(10000);
+      conn.setReadTimeout(25000);
+      if (conn.getResponseCode() < 200 || conn.getResponseCode() >= 300) {
+        return null;
+      }
+      try (InputStream is = new BufferedInputStream(conn.getInputStream());
+           ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+        byte[] buf = new byte[8192];
+        int total = 0;
+        int n;
+        while ((n = is.read(buf)) != -1) {
+          total += n;
+          if (total > maxBytes) {
+            return null;
+          }
+          baos.write(buf, 0, n);
+        }
+        return baos.toByteArray();
+      }
+    } catch (Exception e) {
+      return null;
+    } finally {
+      if (conn != null) {
+        conn.disconnect();
+      }
+    }
+  }
+
+  private String computeSha256Hex(byte[] data) {
+    try {
+      MessageDigest md = MessageDigest.getInstance("SHA-256");
+      byte[] digest = md.digest(data);
+      StringBuilder sb = new StringBuilder(digest.length * 2);
+      for (byte b : digest) {
+        sb.append(String.format("%02x", b & 0xff));
+      }
+      return sb.toString();
+    } catch (Exception e) {
+      return "";
+    }
+  }
+
+  private void unzipBytesSafely(byte[] zipBytes, File targetDir) throws Exception {
+    String canonicalTarget = targetDir.getCanonicalPath();
+    try (ZipInputStream zis = new ZipInputStream(new java.io.ByteArrayInputStream(zipBytes))) {
+      ZipEntry entry;
+      byte[] buffer = new byte[8192];
+      while ((entry = zis.getNextEntry()) != null) {
+        String name = entry.getName();
+        if (name == null || name.trim().isEmpty()) {
+          zis.closeEntry();
+          continue;
+        }
+        File outFile = new File(targetDir, name);
+        String outCanonical = outFile.getCanonicalPath();
+        if (!outCanonical.startsWith(canonicalTarget + File.separator) && !outCanonical.equals(canonicalTarget)) {
+          zis.closeEntry();
+          continue;
+        }
+        if (entry.isDirectory()) {
+          outFile.mkdirs();
+        } else {
+          File parent = outFile.getParentFile();
+          if (parent != null && !parent.exists()) {
+            parent.mkdirs();
+          }
+          try (FileOutputStream fos = new FileOutputStream(outFile)) {
+            int len;
+            while ((len = zis.read(buffer)) > 0) {
+              fos.write(buffer, 0, len);
+            }
+          }
+        }
+        zis.closeEntry();
+      }
+    }
+  }
+
+  private void copyAssetDirRecursively(String assetPath, File destDir) {
+    try {
+      AssetManager am = getAssets();
+      String[] children = am.list(assetPath);
+      if (children == null || children.length == 0) {
+        File parent = destDir.getParentFile();
+        if (parent != null && !parent.exists()) {
+          parent.mkdirs();
+        }
+        try (InputStream in = am.open(assetPath); FileOutputStream out = new FileOutputStream(destDir)) {
+          byte[] buf = new byte[8192];
+          int n;
+          while ((n = in.read(buf)) > 0) {
+            out.write(buf, 0, n);
+          }
+        }
+        return;
+      }
+      if (!destDir.exists()) {
+        destDir.mkdirs();
+      }
+      for (String child : children) {
+        copyAssetDirRecursively(assetPath + "/" + child, new File(destDir, child));
+      }
+    } catch (Exception ignored) {
+      // skip missing optional asset paths
+    }
+  }
+
+  private void deleteDirRecursively(File dir) {
+    if (dir == null || !dir.exists()) return;
+    File[] files = dir.listFiles();
+    if (files != null) {
+      for (File f : files) {
+        if (f.isDirectory()) {
+          deleteDirRecursively(f);
+        } else {
+          f.delete();
+        }
+      }
+    }
+    dir.delete();
   }
 
   private void exitCustomViewFullscreen() {

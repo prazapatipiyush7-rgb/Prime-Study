@@ -44,7 +44,12 @@ import {
 import { apiRequest, setAuthToken } from './lib/api';
 import { fetchLatestAppUpdate } from './lib/appUpdates';
 import { compareAppVersions, CURRENT_APP_VERSION } from './lib/appVersion';
-import { getDeviceStoragePermissionStatus, requestPersistentDeviceStorage } from './lib/offlineStorage';
+import {
+  getDeviceStoragePermissionStatus,
+  listOfflineFolders,
+  requestPersistentDeviceStorage,
+  saveOfflineFoldersSnapshot,
+} from './lib/offlineStorage';
 import {
   clearAuthSessionToken,
   clearDeviceSessionToken,
@@ -63,6 +68,7 @@ import {
   AdminTab,
   AppUpdateConfig,
   Course,
+  FolderItem,
   LiveClassItem,
   MainTab,
   MaterialCategory,
@@ -199,6 +205,7 @@ export default function App() {
   });
 
   const [courses, setCourses] = useState<Course[]>([]);
+  const [folders, setFolders] = useState<FolderItem[]>([]);
   const [materials, setMaterials] = useState<StudyMaterial[]>([]);
   const [tests, setTests] = useState<TestSummary[]>([]);
   const [liveClasses, setLiveClasses] = useState<LiveClassItem[]>([]);
@@ -217,6 +224,7 @@ export default function App() {
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null);
   const [checkingForUpdate, setCheckingForUpdate] = useState(false);
   const [updateCheckMessage, setUpdateCheckMessage] = useState<string | null>(null);
+  const [readyUiUpdate, setReadyUiUpdate] = useState<{ version: string; notes?: string } | null>(null);
 
   const loggingOutRef = useRef(false);
   const isExitingRef = useRef(false);
@@ -320,12 +328,23 @@ export default function App() {
     }
   }, []);
 
+  useEffect(() => {
+    void listOfflineFolders('all_folders')
+      .then((cached) => {
+        if (Array.isArray(cached) && cached.length > 0) {
+          setFolders((prev) => (prev.length === 0 ? cached : prev));
+        }
+      })
+      .catch(() => {});
+  }, []);
+
   const loadDashboardData = useCallback(async (forceRefresh = false) => {
     setIsSyncing(true);
     try {
       const qs = forceRefresh ? '?refresh=1' : '';
-      const [coursesRes, matsRes, testsRes, liveRes, notifRes, progRes] = await Promise.all([
+      const [coursesRes, foldersRes, matsRes, testsRes, liveRes, notifRes, progRes] = await Promise.all([
         apiRequest<{ courses: Course[] }>(`/api/courses${qs}`),
+        apiRequest<{ folders: FolderItem[] }>(`/api/folders${qs}`).catch(() => ({ folders: [] as FolderItem[] })),
         apiRequest<{ materials: StudyMaterial[] }>(`/api/materials${qs}`),
         apiRequest<{ tests: TestSummary[] }>(`/api/tests${qs}`),
         apiRequest<{ classes: LiveClassItem[] }>(`/api/live-classes${qs}`),
@@ -333,6 +352,10 @@ export default function App() {
         apiRequest<{ summary: ProgressSummary; continueLearning: StudyMaterial[] }>(`/api/progress${qs}`),
       ]);
       setCourses(coursesRes.courses);
+      if (Array.isArray(foldersRes.folders)) {
+        setFolders(foldersRes.folders);
+        void saveOfflineFoldersSnapshot('all_folders', foldersRes.folders).catch(() => {});
+      }
       setMaterials(matsRes.materials);
       setTests(testsRes.tests);
       setLiveClasses(liveRes.classes);
@@ -617,9 +640,15 @@ export default function App() {
   useEffect(() => {
     if (!user || !isOnline) return;
     loadDashboardData(false);
+    const checkNativeUi = () => {
+      const bridge = (window as { AndroidBridge?: { checkLiveUiUpdate?: () => void } }).AndroidBridge;
+      bridge?.checkLiveUiUpdate?.();
+    };
+    checkNativeUi();
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
         loadDashboardData(false);
+        checkNativeUi();
       }
     };
     document.addEventListener('visibilitychange', handleVisibility);
@@ -954,6 +983,29 @@ export default function App() {
     };
   }, [user?.id, handleBackNavigation]);
 
+  useEffect(() => {
+    const bridge = (
+      window as {
+        AndroidBridge?: {
+          confirmUiBooted?: () => void;
+          applyDownloadedUiUpdateNow?: () => void;
+        };
+      }
+    ).AndroidBridge;
+    bridge?.confirmUiBooted?.();
+
+    const onUiBundleReady = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ version?: string; notes?: string }>).detail;
+      if (detail?.version) {
+        setReadyUiUpdate({ version: detail.version, notes: detail.notes });
+      }
+    };
+    window.addEventListener('prime-study-ui-bundle-ready', onUiBundleReady);
+    return () => {
+      window.removeEventListener('prime-study-ui-bundle-ready', onUiBundleReady);
+    };
+  }, []);
+
   const handleConfirmExitApp = () => {
     setExitConfirmOpen(false);
     const bridge = (window as { AndroidBridge?: { exitApp?: () => void } }).AndroidBridge;
@@ -1173,10 +1225,11 @@ export default function App() {
   const [adminInitialLiveClassId, setAdminInitialLiveClassId] = useState<string | undefined>(undefined);
   const [adminInitialCategory, setAdminInitialCategory] = useState<MaterialCategory | undefined>(undefined);
   const [adminInitialCourseId, setAdminInitialCourseId] = useState<string | undefined>(undefined);
+  const [adminInitialFolderId, setAdminInitialFolderId] = useState<string | undefined>(undefined);
 
   const openAdmin = (
     initialTab: AdminTab = 'content',
-    options?: { category?: MaterialCategory; courseId?: string }
+    options?: { category?: MaterialCategory; courseId?: string; folderId?: string }
   ) => {
     if (!isRealAdmin) return;
     setAdminInitialMaterialId(undefined);
@@ -1184,6 +1237,7 @@ export default function App() {
     setAdminInitialLiveClassId(undefined);
     setAdminInitialCategory(options?.category);
     setAdminInitialCourseId(options?.courseId);
+    setAdminInitialFolderId(options?.folderId);
     if (studentTestingMode) {
       handleToggleStudentTestingMode(false);
     }
@@ -1204,12 +1258,8 @@ export default function App() {
   };
 
   const handleDeleteMaterialFromSection = async (id: string) => {
-    try {
-      await apiRequest(`/api/admin/materials/${id}`, { method: 'DELETE' });
-      await loadDashboardData(true);
-    } catch (err) {
-      console.error(err);
-    }
+    await apiRequest(`/api/admin/materials/${id}`, { method: 'DELETE' });
+    await loadDashboardData(true);
   };
 
   const openAdminTestWithTest = (test: TestSummary) => {
@@ -1224,12 +1274,8 @@ export default function App() {
   };
 
   const handleDeleteTestFromView = async (testId: string) => {
-    try {
-      await apiRequest(`/api/admin/tests/${testId}`, { method: 'DELETE' });
-      await loadDashboardData(true);
-    } catch (err) {
-      console.error(err);
-    }
+    await apiRequest(`/api/admin/tests/${testId}`, { method: 'DELETE' });
+    await loadDashboardData(true);
   };
 
   const openAdminLiveClassWithClass = (lc: LiveClassItem) => {
@@ -1714,10 +1760,12 @@ export default function App() {
           initialTab={screen.initialTab ?? 0}
           courses={effectiveCourses}
           ebooks={ebooks}
+          preloadedFolders={folders}
           isAdmin={isAdmin}
           isBatchUnlocked={hasBatchAccess}
           onRequestUnlock={(c) => openUnlockModal(c)}
           onRefresh={() => loadDashboardData(true)}
+          onFoldersChanged={() => void loadDashboardData(true)}
           onBack={() => setScreen({ name: 'home' })}
           onViewCourse={(courseId) => navigateScreen({ name: 'course_dashboard', courseId })}
           onOpenEbook={handleOpenPdf}
@@ -1753,6 +1801,7 @@ export default function App() {
           course={activeCategoryCourse}
           courses={effectiveCourses}
           materials={materials}
+          preloadedFolders={folders}
           isAdmin={isAdmin}
           isBatchUnlocked={hasBatchAccess}
           onRequestUnlock={(c) => openUnlockModal(c)}
@@ -1760,9 +1809,10 @@ export default function App() {
           onPlayLecture={handlePlayLecture}
           onOpenPdf={handleOpenPdf}
           onRefresh={() => loadDashboardData(true)}
+          onFoldersChanged={() => void loadDashboardData(true)}
           onAddContent={
             isAdmin
-              ? () => openAdmin('content', { category: screen.category, courseId: screen.courseId })
+              ? (folderId) => openAdmin('content', { category: screen.category, courseId: screen.courseId, folderId })
               : undefined
           }
           onEditMaterial={isAdmin ? openAdminContentWithMaterial : undefined}
@@ -1808,6 +1858,8 @@ export default function App() {
               onAddTest={isAdmin ? () => openAdmin('tests') : undefined}
               onEditTest={isAdmin ? openAdminTestWithTest : undefined}
               onDeleteTest={isAdmin ? handleDeleteTestFromView : undefined}
+              preloadedFolders={folders}
+              onFoldersChanged={() => void loadDashboardData(true)}
             />
           </main>
           </PullToRefresh>
@@ -1924,6 +1976,7 @@ export default function App() {
           initialLiveClassId={adminInitialLiveClassId}
           initialCategory={adminInitialCategory}
           initialCourseId={adminInitialCourseId}
+          initialFolderId={adminInitialFolderId}
           onBack={() => setScreen({ name: 'home' })}
           onDataChanged={() => void loadDashboardData(true)}
         />
@@ -2094,6 +2147,41 @@ export default function App() {
           }
         }}
       />
+      {/* Live Supabase UI Update Ready Toast (Android OTA) */}
+      {readyUiUpdate && !activeLecture && (
+        <div className="fixed bottom-20 left-4 right-4 sm:left-auto sm:right-6 sm:w-96 z-40 rounded-2xl bg-[#0A192F] text-white border border-amber-400/40 shadow-2xl p-4 flex items-center justify-between gap-3 animate-slideUp">
+          <div className="min-w-0">
+            <div className="text-xs font-bold text-amber-400">UI Update Ready (v{readyUiUpdate.version})</div>
+            <div className="text-[11px] text-slate-200 mt-0.5 break-words">
+              {readyUiUpdate.notes || 'New UI layout synced from Supabase.'}
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                const bridge = (
+                  window as { AndroidBridge?: { applyDownloadedUiUpdateNow?: () => void } }
+                ).AndroidBridge;
+                bridge?.applyDownloadedUiUpdateNow?.();
+                setReadyUiUpdate(null);
+              }}
+              className="px-3 py-1.5 rounded-xl bg-amber-400 text-[#0A192F] text-[11px] font-bold"
+            >
+              Reload
+            </button>
+            <button
+              type="button"
+              onClick={() => setReadyUiUpdate(null)}
+              aria-label="Dismiss UI update"
+              className="p-1.5 rounded-lg text-slate-300 hover:text-white"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Non-dismissible Account Suspended Blocking Modal */}
       {accountSuspendedModal}
     </div>

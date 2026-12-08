@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertCircle,
   ArrowDown,
@@ -17,6 +17,7 @@ import {
   FileText,
   Folder,
   FolderPlus,
+  GripVertical,
   Image as ImageIcon,
   KeyRound,
   Loader2,
@@ -52,12 +53,14 @@ import {
   sanitizeCourseModuleSlug,
 } from '../lib/courseModules';
 import { saveAuthSessionToken } from '../lib/persistentSession';
+import { useHoldDragReorder } from '../lib/useHoldDragReorder';
 import {
   AdminStudent,
   AdminTab,
   AppUpdateConfig,
   Course,
   CourseModuleConfig,
+  UiBundleConfig,
   CourseModuleIconKey,
   FolderItem,
   LiveClassItem,
@@ -83,6 +86,7 @@ interface AdminPanelProps {
   initialLiveClassId?: string;
   initialCategory?: MaterialCategory;
   initialCourseId?: string;
+  initialFolderId?: string;
   onBack: () => void;
   onDataChanged: () => void;
 }
@@ -136,7 +140,9 @@ function buildFolderTreeOptions(
   depth = 0,
   visited = new Set<string>()
 ): Array<{ id: string; label: string; title: string; depth: number; parent_folder_id: string }> {
-  const children = folders.filter((f) => (f.parent_folder_id || '') === parentId);
+  const children = folders
+    .filter((f) => (f.parent_folder_id || '') === parentId)
+    .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0));
   const out: Array<{ id: string; label: string; title: string; depth: number; parent_folder_id: string }> = [];
   for (const child of children) {
     if (visited.has(child.id)) continue;
@@ -184,6 +190,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   initialLiveClassId,
   initialCategory,
   initialCourseId,
+  initialFolderId,
   onBack,
   onDataChanged,
 }) => {
@@ -333,6 +340,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [matDesc, setMatDesc] = useState('');
   const [matTeacher, setMatTeacher] = useState('');
   const [matDurationMins, setMatDurationMins] = useState('');
+  const [matCreatedAt, setMatCreatedAt] = useState(toDatetimeLocalValue(new Date().toISOString()));
   const [matVideoUrl, setMatVideoUrl] = useState('');
   const [matFileUrl, setMatFileUrl] = useState('');
   const [matContentBody, setMatContentBody] = useState('');
@@ -350,7 +358,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const [adminFolders, setAdminFolders] = useState<FolderItem[]>([]);
   const [downloadFolders, setDownloadFolders] = useState<FolderItem[]>([]);
-  const [matFolderId, setMatFolderId] = useState('');
+  const [matFolderId, setMatFolderId] = useState(initialFolderId || '');
   const [matDownloadFolderId, setMatDownloadFolderId] = useState('');
   const [matAttachedNoteTitle, setMatAttachedNoteTitle] = useState('');
   const [matAttachedNoteFileUrl, setMatAttachedNoteFileUrl] = useState('');
@@ -364,11 +372,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [creatingDlFolder, setCreatingDlFolder] = useState(false);
   const [confirmDeleteFolderId, setConfirmDeleteFolderId] = useState<string | null>(null);
 
-  const loadModuleFolders = async (courseIdValue = matCourseId, categoryValue = matCategory) => {
+  const loadModuleFolders = async (
+    courseIdValue = matCourseId,
+    categoryValue = matCategory,
+    forceRefresh = false
+  ) => {
     try {
       const targetCourse = courseIdValue || 'general';
+      const refreshParam = forceRefresh ? '&refresh=1' : '';
       const res = await apiRequest<{ folders: FolderItem[] }>(
-        `/api/folders?course_id=${encodeURIComponent(targetCourse)}&category=${encodeURIComponent(categoryValue)}`
+        `/api/folders?course_id=${encodeURIComponent(targetCourse)}&category=${encodeURIComponent(categoryValue)}${refreshParam}`
       );
       setAdminFolders(res.folders || []);
     } catch {
@@ -376,9 +389,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   };
 
-  const loadDownloadFolders = async () => {
+  const loadDownloadFolders = async (forceRefresh = false) => {
     try {
-      const res = await apiRequest<{ folders: FolderItem[] }>('/api/folders?category=downloads');
+      const refreshParam = forceRefresh ? '&refresh=1' : '';
+      const res = await apiRequest<{ folders: FolderItem[] }>(
+        `/api/folders?category=downloads${refreshParam}`
+      );
       setDownloadFolders(res.folders || []);
     } catch {
       setDownloadFolders([]);
@@ -403,6 +419,27 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [testResults, setTestResults] = useState<AdminTestResult[]>([]);
   const [editingTestId, setEditingTestId] = useState<string | null>(null);
   const [testCourseId, setTestCourseId] = useState('');
+  const [testFolders, setTestFolders] = useState<FolderItem[]>([]);
+  const [testFolderId, setTestFolderId] = useState('');
+  const [testFolderParentId, setTestFolderParentId] = useState('');
+  const [newTestFolderTitle, setNewTestFolderTitle] = useState('');
+  const [creatingTestFolder, setCreatingTestFolder] = useState(false);
+
+  const loadTestFolders = useCallback(async (forceRefresh = false) => {
+    try {
+      const refreshParam = forceRefresh ? '&refresh=1' : '';
+      const res = await apiRequest<{ folders: FolderItem[] }>(
+        `/api/folders?category=tests${refreshParam}`
+      );
+      setTestFolders(res.folders || []);
+    } catch {
+      setTestFolders([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadTestFolders();
+  }, [loadTestFolders]);
   const [testTitle, setTestTitle] = useState('');
   const [testSubject, setTestSubject] = useState('');
   const [testDesc, setTestDesc] = useState('');
@@ -482,10 +519,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [previewAppUpdateOpen, setPreviewAppUpdateOpen] = useState(false);
   const [showSupabaseSql, setShowSupabaseSql] = useState(false);
 
+  // Update UI (Supabase Live UI Sync / OTA) state
+  const [liveUiBundle, setLiveUiBundle] = useState<UiBundleConfig | null>(null);
+  const [liveUiDistReady, setLiveUiDistReady] = useState(true);
+  const [liveUiNotes, setLiveUiNotes] = useState('Latest UI update synced via Supabase');
+  const [liveUiBundleUrl, setLiveUiBundleUrl] = useState('');
+  const [liveUiZipFileName, setLiveUiZipFileName] = useState('');
+  const [liveUiZipInputKey, setLiveUiZipInputKey] = useState(0);
+  const [publishingLiveUi, setPublishingLiveUi] = useState(false);
+  const [resettingLiveUi, setResettingLiveUi] = useState(false);
+
   const loadAll = async (forceRefresh = false) => {
     const refreshSuffix = forceRefresh ? '?refresh=1' : '';
     try {
-      const [ov, st, tktRes, mats, tsts, res, lcs, ntfs, dlFoldRes, appUpdRes] = await Promise.all([
+      const [ov, st, tktRes, mats, tsts, res, lcs, ntfs, dlFoldRes, testFoldRes, appUpdRes, uiBundleRes] = await Promise.all([
         apiRequest<typeof overview>('/api/admin/overview'),
         apiRequest<{ students: AdminStudent[]; cloudSynced?: boolean; cloudSyncError?: string | null }>(
           `/api/admin/students?q=${encodeURIComponent(searchQ)}`
@@ -497,7 +544,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         apiRequest<{ classes: LiveClassItem[] }>(`/api/live-classes${refreshSuffix}`),
         apiRequest<{ notifications: NotificationItem[] }>(`/api/notifications${refreshSuffix}`),
         apiRequest<{ folders: FolderItem[] }>('/api/folders?category=downloads').catch(() => ({ folders: [] as FolderItem[] })),
+        apiRequest<{ folders: FolderItem[] }>(`/api/folders?category=tests${forceRefresh ? '&refresh=1' : ''}`).catch(() => ({ folders: [] as FolderItem[] })),
         apiRequest<{ update: AppUpdateConfig | null }>('/api/admin/app-update').catch(() => ({ update: null })),
+        apiRequest<{ bundle: UiBundleConfig | null; distReady?: boolean }>('/api/admin/ui-bundle').catch(() => ({
+          bundle: null,
+          distReady: true,
+        })),
       ]);
       setOverview(ov);
       setStudents(st.students);
@@ -511,6 +563,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       setTestResults(res.results);
       setLiveClasses(lcs.classes);
       setDownloadFolders(dlFoldRes.folders || []);
+      setTestFolders(testFoldRes.folders || []);
       setNotifications(
         ntfs.notifications.filter(
           (n) => !n.user_id && n.type !== 'student_activity_sync' && n.type !== 'entity_meta_sync' && n.type !== 'support_ticket_sync'
@@ -530,6 +583,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         setAppUpdateForceUpdate(false);
         setAppUpdateUpdatedAt(null);
       }
+      setLiveUiBundle(uiBundleRes.bundle || null);
+      setLiveUiDistReady(uiBundleRes.distReady !== false);
     } catch (err) {
       reportError(err, 'Failed to load admin data from Supabase.');
     }
@@ -827,6 +882,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     });
   };
 
+  const courseModDrag = useHoldDragReorder<CourseModuleConfig>({
+    items: courseModulesDraft,
+    getId: (m) => m.id,
+    enabled: courseModulesDraft.length > 1,
+    onCommit: (nextModules) => {
+      setCourseModulesDraft(nextModules);
+    },
+  });
+
   const handleRemoveCourseMod = (modId: string) => {
     setCourseModulesDraft((prev) => prev.filter((m) => m.id !== modId));
     if (courseModEditingId === modId) {
@@ -1011,7 +1075,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         }),
       });
       setNewModFolderTitle('');
-      await loadModuleFolders(targetCourseId, matCategory);
+      await loadModuleFolders(targetCourseId, matCategory, true);
       if (res.folder?.id) {
         setMatFolderId(res.folder.id);
       }
@@ -1039,7 +1103,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         }),
       });
       setNewDlFolderTitle('');
-      await loadDownloadFolders();
+      await loadDownloadFolders(true);
       if (res.folder?.id) {
         setMatDownloadFolderId(res.folder.id);
       }
@@ -1051,7 +1115,37 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   };
 
-  const handleDeleteFolderConfirmed = async (folderId: string, scope: 'module' | 'downloads') => {
+  const handleCreateTestFolder = async () => {
+    const title = newTestFolderTitle.trim();
+    if (!title) return;
+    setCreatingTestFolder(true);
+    setError(null);
+    try {
+      const targetCourseId = testCourseId || 'general';
+      const res = await apiRequest<{ folder: FolderItem }>('/api/admin/folders', {
+        method: 'POST',
+        body: JSON.stringify({
+          courseId: targetCourseId,
+          category: 'tests',
+          parentFolderId: testFolderParentId,
+          title,
+        }),
+      });
+      setNewTestFolderTitle('');
+      await loadTestFolders(true);
+      if (res.folder?.id) {
+        setTestFolderId(res.folder.id);
+      }
+      setFeedback(`Test folder "${title}" created.`);
+      onDataChanged();
+    } catch (err) {
+      reportError(err, 'Unable to create test folder.');
+    } finally {
+      setCreatingTestFolder(false);
+    }
+  };
+
+  const handleDeleteFolderConfirmed = async (folderId: string, scope: 'module' | 'downloads' | 'tests') => {
     setBusyId(folderId);
     setError(null);
     try {
@@ -1060,11 +1154,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       if (scope === 'module') {
         if (matFolderId === folderId) setMatFolderId('');
         if (modFolderParentId === folderId) setModFolderParentId('');
-        await loadModuleFolders(matCourseId, matCategory);
-      } else {
+        await loadModuleFolders(matCourseId, matCategory, true);
+      } else if (scope === 'downloads') {
         if (matDownloadFolderId === folderId) setMatDownloadFolderId('');
         if (dlFolderParentId === folderId) setDlFolderParentId('');
-        await loadDownloadFolders();
+        await loadDownloadFolders(true);
+      } else {
+        if (testFolderId === folderId) setTestFolderId('');
+        if (testFolderParentId === folderId) setTestFolderParentId('');
+        await loadTestFolders(true);
       }
       await loadAll(true);
       onDataChanged();
@@ -1075,6 +1173,99 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       setBusyId(null);
     }
   };
+
+  const handleReorderFolders = async (orderedIds: string[], scope: 'module' | 'downloads' | 'tests') => {
+    if (orderedIds.length === 0) return;
+    const orderMap = new Map(orderedIds.map((id, idx) => [id, idx]));
+    const applyLocalOrder = (list: FolderItem[]) =>
+      list
+        .map((f) => (orderMap.has(f.id) ? { ...f, sort_order: orderMap.get(f.id)! } : f))
+        .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0));
+
+    if (scope === 'module') {
+      setAdminFolders((prev) => applyLocalOrder(prev));
+    } else if (scope === 'downloads') {
+      setDownloadFolders((prev) => applyLocalOrder(prev));
+    } else {
+      setTestFolders((prev) => applyLocalOrder(prev));
+    }
+
+    try {
+      await apiRequest('/api/admin/folders/reorder', {
+        method: 'PATCH',
+        body: JSON.stringify({ orderedIds }),
+      });
+      setFeedback('Folder order updated.');
+      onDataChanged();
+    } catch (err) {
+      if (scope === 'module') {
+        await loadModuleFolders(matCourseId, matCategory, true);
+      } else if (scope === 'downloads') {
+        await loadDownloadFolders(true);
+      } else {
+        await loadTestFolders(true);
+      }
+      reportError(err, 'Unable to save folder order.');
+    }
+  };
+
+  const downloadFolderTree = buildFolderTreeOptions(downloadFolders);
+  const adminFolderTree = buildFolderTreeOptions(adminFolders);
+  const testFolderTree = buildFolderTreeOptions(testFolders);
+
+  const findChangedSiblingIds = (
+    prevTree: Array<{ id: string; parent_folder_id: string }>,
+    nextTree: Array<{ id: string; parent_folder_id: string }>
+  ): string[] => {
+    const parentIds = Array.from(new Set(nextTree.map((item) => item.parent_folder_id)));
+    for (const parentId of parentIds) {
+      const prevIds = prevTree.filter((i) => i.parent_folder_id === parentId).map((i) => i.id);
+      const nextIds = nextTree.filter((i) => i.parent_folder_id === parentId).map((i) => i.id);
+      if (prevIds.length === nextIds.length && prevIds.some((id, idx) => id !== nextIds[idx])) {
+        return nextIds;
+      }
+    }
+    return [];
+  };
+
+  const dlFolderDrag = useHoldDragReorder({
+    items: downloadFolderTree,
+    getId: (f) => f.id,
+    enabled: downloadFolderTree.length > 1 && !confirmDeleteFolderId,
+    canSwap: (a, b) => a.parent_folder_id === b.parent_folder_id,
+    onCommit: (nextTree) => {
+      const orderedIds = findChangedSiblingIds(downloadFolderTree, nextTree);
+      if (orderedIds.length > 0) {
+        void handleReorderFolders(orderedIds, 'downloads');
+      }
+    },
+  });
+
+  const modFolderDrag = useHoldDragReorder({
+    items: adminFolderTree,
+    getId: (f) => f.id,
+    enabled: adminFolderTree.length > 1 && !confirmDeleteFolderId,
+    canSwap: (a, b) => a.parent_folder_id === b.parent_folder_id,
+    onCommit: (nextTree) => {
+      const orderedIds = findChangedSiblingIds(adminFolderTree, nextTree);
+      if (orderedIds.length > 0) {
+        void handleReorderFolders(orderedIds, 'module');
+      }
+    },
+  });
+
+  const testFolderDrag = useHoldDragReorder({
+    items: testFolderTree,
+    getId: (f) => f.id,
+    enabled: testFolderTree.length > 1 && !confirmDeleteFolderId,
+    canSwap: (a, b) => a.parent_folder_id === b.parent_folder_id,
+    onCommit: (nextTree) => {
+      const orderedIds = findChangedSiblingIds(testFolderTree, nextTree);
+      if (orderedIds.length > 0) {
+        void handleReorderFolders(orderedIds, 'tests');
+      }
+    },
+  });
 
   const handleAssignMaterialDownloadFolder = async (materialId: string, nextDownloadFolderId: string) => {
     setBusyId(materialId);
@@ -1101,6 +1292,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setMatTitle('');
     setMatDesc('');
     setMatDurationMins('');
+    setMatCreatedAt(toDatetimeLocalValue(new Date().toISOString()));
     setMatVideoUrl('');
     setMatFileUrl('');
     setMatContentBody('');
@@ -1131,6 +1323,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setMatDesc(m.description || '');
     setMatTeacher(m.teacher_name || '');
     setMatDurationMins(m.duration_seconds > 0 ? String(Math.round(m.duration_seconds / 60)) : '');
+    setMatCreatedAt(toDatetimeLocalValue(m.created_at || new Date().toISOString()));
     setMatVideoUrl(m.video_url || '');
     setMatFileUrl(m.file_url || '');
     setMatContentBody(m.content_body || '');
@@ -1205,28 +1398,35 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       let resolvedAttachedNoteTitle = matCategory === 'lectures' ? matAttachedNoteTitle.trim() : '';
       let resolvedAttachedNoteFileUrl = matCategory === 'lectures' ? matAttachedNoteFileUrl.trim() : '';
 
-      if (uploadedFileObj) {
-        setUploadProgressLabel(`Uploading ${uploadedFileObj.name}... 0%`);
-        const uploaded = await uploadAdminFileWithChunkFallback(uploadedFileObj, {
-          onProgress: (pct) => setUploadProgressLabel(`Uploading ${uploadedFileObj.name}... ${pct}%`),
-        });
+      const fileTask = uploadedFileObj
+        ? uploadAdminFileWithChunkFallback(uploadedFileObj, {
+            onProgress: (pct) => setUploadProgressLabel(`Uploading file... ${pct}%`),
+          })
+        : Promise.resolve(null);
+
+      const noteTask =
+        matCategory === 'lectures' && uploadedNoteFileObj
+          ? uploadAdminFileWithChunkFallback(uploadedNoteFileObj, {
+              onProgress: (pct) => setUploadProgressLabel(`Uploading attached notes... ${pct}%`),
+            })
+          : Promise.resolve(null);
+
+      const [uploadedFileResult, uploadedNoteResult] = await Promise.all([fileTask, noteTask]);
+
+      if (uploadedFileResult) {
         const isVideoAsset =
-          uploaded.contentType.startsWith('video/') ||
-          /\.(mp4|webm|mov|m4v|mkv|m3u8)(\?|$)/i.test(uploadedFileObj.name);
+          uploadedFileResult.contentType.startsWith('video/') ||
+          /\.(mp4|webm|mov|m4v|mkv|m3u8)(\?|$)/i.test(uploadedFileObj!.name);
         if (isVideoAsset) {
-          resolvedVideoUrl = uploaded.publicUrl;
+          resolvedVideoUrl = uploadedFileResult.publicUrl;
         } else {
-          resolvedFileUrl = uploaded.publicUrl;
+          resolvedFileUrl = uploadedFileResult.publicUrl;
         }
-        resolvedFileSizeLabel = uploaded.fileSizeLabel;
+        resolvedFileSizeLabel = uploadedFileResult.fileSizeLabel;
       }
 
-      if (matCategory === 'lectures' && uploadedNoteFileObj) {
-        setUploadProgressLabel('Uploading attached notes... 0%');
-        const uploadedNote = await uploadAdminFileWithChunkFallback(uploadedNoteFileObj, {
-          onProgress: (pct) => setUploadProgressLabel(`Uploading attached notes... ${pct}%`),
-        });
-        resolvedAttachedNoteFileUrl = uploadedNote.publicUrl;
+      if (uploadedNoteResult) {
+        resolvedAttachedNoteFileUrl = uploadedNoteResult.publicUrl;
         if (!resolvedAttachedNoteTitle) {
           resolvedAttachedNoteTitle = `${trimmedTitle} Notes`;
         }
@@ -1252,6 +1452,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         attachedNoteTitle: resolvedAttachedNoteTitle,
         attachedNoteFileUrl: resolvedAttachedNoteFileUrl,
         ...(uploadedThumbBase64 ? { uploadedThumbnailBase64: uploadedThumbBase64 } : {}),
+        createdAt: matCategory === 'lectures' && matCreatedAt ? new Date(matCreatedAt).toISOString() : undefined,
       };
 
       const res = editingMaterialId
@@ -1414,6 +1615,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setTestAttachmentUrlInput('');
     setTestAttachmentNameInput('');
     setDraftQuestions([]);
+    setTestFolderId('');
   };
 
   const handleEditTest = async (t: TestSummary) => {
@@ -1424,6 +1626,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       const detail = await apiRequest<{ test: TestDetail }>(`/api/tests/${t.id}`);
       setEditingTestId(t.id);
       setTestCourseId(detail.test.course_id || '');
+      setTestFolderId(detail.test.folder_id || t.folder_id || '');
       setTestTitle(detail.test.title);
       setTestSubject(detail.test.subject);
       setTestDesc(detail.test.description || '');
@@ -1488,6 +1691,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       const parsedManualMarks = testTotalMarks.trim() ? Number(testTotalMarks) : 0;
       const payload = {
         courseId: testCourseId,
+        folderId: testFolderId,
         title: testTitle,
         subject: testSubject,
         description: testDesc,
@@ -1815,6 +2019,125 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       reportError(err, 'Failed to delete app update.');
     } finally {
       setDeletingAppUpdate(false);
+    }
+  };
+
+  const publishLiveUiNow = async (override?: { zipBase64?: string; bundleUrl?: string }) => {
+    setPublishingLiveUi(true);
+    try {
+      const payload: Record<string, unknown> = {
+        notes: liveUiNotes.trim() || 'Live UI update synced via Supabase',
+      };
+      if (override?.zipBase64) {
+        payload.zipBase64 = override.zipBase64;
+      } else if (override?.bundleUrl) {
+        payload.bundleUrl = override.bundleUrl;
+      } else {
+        payload.rebuild = true;
+      }
+
+      const res = await apiRequest<{
+        bundle: UiBundleConfig;
+        storageLabel?: string;
+      }>('/api/admin/ui-bundle/publish', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      setLiveUiBundle(res.bundle);
+      setLiveUiDistReady(true);
+      if (override?.zipBase64) {
+        setLiveUiZipFileName('');
+        setLiveUiZipInputKey((k) => k + 1);
+      }
+      if (override?.bundleUrl) {
+        setLiveUiBundleUrl('');
+      }
+      setFeedback(
+        `UI updated in Supabase: v${res.bundle.version} (${res.storageLabel || 'Supabase Storage'}).`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to update UI in Supabase.';
+      if (
+        msg.includes('ADMIN_CLOUD_SESSION_EXPIRED') ||
+        /admin passcode.*verified|verify your server admin passcode/i.test(msg)
+      ) {
+        openPasscodePrompt({
+          title: 'Update UI in Supabase',
+          description: 'Enter your Admin Passcode to publish this UI update to Supabase.',
+          execute: () => publishLiveUiNow(override),
+        });
+        return;
+      }
+      setError(msg);
+    } finally {
+      setPublishingLiveUi(false);
+    }
+  };
+
+  const handlePublishLiveUiBundle = () => {
+    setError(null);
+    setFeedback(null);
+    void publishLiveUiNow();
+  };
+
+  const handleUploadLiveUiZip = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setError(null);
+    setFeedback(null);
+
+    if (!file.name.toLowerCase().endsWith('.zip')) {
+      setError('Please select a valid .zip UI bundle (built dist folder).');
+      setLiveUiZipInputKey((k) => k + 1);
+      return;
+    }
+    if (file.size > 4.1 * 1024 * 1024) {
+      setError(
+        `ZIP file is ${(file.size / (1024 * 1024)).toFixed(2)} MB (limit 4.1 MB for direct upload). Host larger .zip files externally and paste the link below.`
+      );
+      setLiveUiZipInputKey((k) => k + 1);
+      return;
+    }
+
+    setLiveUiZipFileName(file.name);
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      if (!result) {
+        setError('Could not read the selected .zip file.');
+        return;
+      }
+      void publishLiveUiNow({ zipBase64: result });
+    };
+    reader.onerror = () => {
+      setError('Failed to read the selected .zip file.');
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleApplyLiveUiBundleUrl = () => {
+    const trimmedUrl = liveUiBundleUrl.trim();
+    setError(null);
+    setFeedback(null);
+    if (!trimmedUrl || !/^https?:\/\//i.test(trimmedUrl)) {
+      setError('Enter a valid http:// or https:// .zip UI bundle link.');
+      return;
+    }
+    void publishLiveUiNow({ bundleUrl: trimmedUrl });
+  };
+
+  const handleResetLiveUiBundle = async () => {
+    setError(null);
+    setFeedback(null);
+    setResettingLiveUi(true);
+    try {
+      await apiRequest('/api/admin/ui-bundle', { method: 'DELETE' });
+      setLiveUiBundle(null);
+      setFeedback('Supabase Live UI override cleared. Devices will use their built-in APK UI.');
+    } catch (err) {
+      reportError(err, 'Failed to clear Supabase Live UI bundle.');
+    } finally {
+      setResettingLiveUi(false);
     }
   };
 
@@ -2941,12 +3264,25 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     No modules in this course. Click "Add Module" or "Defaults" to add modules.
                   </div>
                 ) : (
-                  <div className="max-h-60 overflow-y-auto divide-y divide-slate-200 dark:divide-slate-700 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
-                    {courseModulesDraft.map((mod, idx) => {
+                  <div
+                    ref={courseModDrag.containerRef}
+                    className="max-h-60 overflow-y-auto divide-y divide-slate-200 dark:divide-slate-700 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  >
+                    {courseModDrag.displayItems.map((mod, idx) => {
                       const ModIcon = getModuleIconComponent(mod.iconKey);
+                      const isHeld = courseModDrag.draggingId === mod.id;
                       return (
-                        <div key={mod.id} className="px-3 py-2 flex items-center justify-between gap-2">
+                        <div
+                          key={mod.id}
+                          {...courseModDrag.getItemProps(mod.id)}
+                          className={`px-3 py-2 flex items-center justify-between gap-2 transition ${
+                            isHeld
+                              ? 'bg-amber-50 dark:bg-amber-950/50 ring-2 ring-amber-400 relative z-10 cursor-grabbing'
+                              : 'cursor-grab'
+                          }`}
+                        >
                           <div className="flex items-center gap-2.5 min-w-0">
+                            <GripVertical className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                             <div className="w-7 h-7 rounded-lg bg-[#0A192F] text-amber-400 flex items-center justify-center shrink-0">
                               <ModIcon className="w-3.5 h-3.5" />
                             </div>
@@ -2959,7 +3295,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               </div>
                             </div>
                           </div>
-                          <div className="flex items-center gap-1 shrink-0">
+                          <div data-no-drag="true" className="flex items-center gap-1 shrink-0">
                             <button
                               type="button"
                               disabled={idx === 0}
@@ -2971,7 +3307,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             </button>
                             <button
                               type="button"
-                              disabled={idx === courseModulesDraft.length - 1}
+                              disabled={idx === courseModDrag.displayItems.length - 1}
                               onClick={() => handleMoveCourseMod(idx, 1)}
                               aria-label="Move module down"
                               className="p-1 rounded text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30"
@@ -3366,19 +3702,32 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
 
               {matCategory === 'lectures' && (
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Lecture Duration in Minutes (Optional)
-                  </label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={600}
-                    value={matDurationMins}
-                    onChange={(e) => setMatDurationMins(e.target.value)}
-                    placeholder="e.g. 45"
-                    className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm"
-                  />
+                <div className="grid sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Lecture Duration in Minutes (Optional)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={600}
+                      value={matDurationMins}
+                      onChange={(e) => setMatDurationMins(e.target.value)}
+                      placeholder="e.g. 45"
+                      className="w-full min-w-0 h-11 px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Lecture Date &amp; Time
+                    </label>
+                    <input
+                      type="datetime-local"
+                      value={matCreatedAt}
+                      onChange={(e) => setMatCreatedAt(e.target.value)}
+                      className="w-full min-w-0 max-w-full h-11 px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-xs"
+                    />
+                  </div>
                 </div>
               )}
 
@@ -3646,42 +3995,60 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </div>
 
                 {downloadFolders.length > 0 && (
-                  <div className="max-h-40 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 border border-slate-100 dark:border-slate-800 rounded-xl">
-                    {buildFolderTreeOptions(downloadFolders).map((opt) => (
-                      <div key={opt.id} className="px-3 py-2 flex items-center justify-between gap-2 text-xs">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <Folder className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                          <span className="truncate font-medium text-[#0A192F] dark:text-slate-200">{opt.label}</span>
-                        </div>
-                        {confirmDeleteFolderId === opt.id ? (
-                          <div className="flex items-center gap-1 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteFolderConfirmed(opt.id, 'downloads')}
-                              className="px-2 py-1 rounded bg-red-600 text-white text-[10px] font-bold"
-                            >
-                              Delete
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteFolderId(null)}
-                              className="px-2 py-1 rounded bg-slate-200 dark:bg-slate-700 text-[10px] font-semibold"
-                            >
-                              Cancel
-                            </button>
+                  <div
+                    ref={dlFolderDrag.containerRef}
+                    className="max-h-40 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 border border-slate-100 dark:border-slate-800 rounded-xl"
+                  >
+                    {dlFolderDrag.displayItems.map((opt) => {
+                      const isHeld = dlFolderDrag.draggingId === opt.id;
+                      return (
+                        <div
+                          key={opt.id}
+                          {...dlFolderDrag.getItemProps(opt.id)}
+                          className={`px-3 py-2 flex items-start justify-between gap-2 text-xs min-w-0 transition ${
+                            isHeld
+                              ? 'bg-amber-50 dark:bg-amber-950/50 ring-2 ring-amber-400 relative z-10 cursor-grabbing'
+                              : 'cursor-grab'
+                          }`}
+                        >
+                          <div className="flex items-start gap-2 min-w-0 flex-1">
+                            <GripVertical className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
+                            <Folder className="w-3.5 h-3.5 text-amber-500 shrink-0 mt-0.5" />
+                            <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] whitespace-normal leading-snug font-medium text-[#0A192F] dark:text-slate-200">
+                              {opt.label}
+                            </span>
                           </div>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteFolderId(opt.id)}
-                            className="p-1 text-slate-400 hover:text-red-600 shrink-0"
-                            aria-label={`Delete folder ${opt.title}`}
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                      </div>
-                    ))}
+                          {confirmDeleteFolderId === opt.id ? (
+                            <div data-no-drag="true" className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteFolderConfirmed(opt.id, 'downloads')}
+                                className="px-2 py-1 rounded bg-red-600 text-white text-[10px] font-bold"
+                              >
+                                Delete
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteFolderId(null)}
+                                className="px-2 py-1 rounded bg-slate-200 dark:bg-slate-700 text-[10px] font-semibold"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              data-no-drag="true"
+                              onClick={() => setConfirmDeleteFolderId(opt.id)}
+                              className="p-1 text-slate-400 hover:text-red-600 shrink-0"
+                              aria-label={`Delete folder ${opt.title}`}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -3698,42 +4065,60 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       matCategory.replace(/_/g, ' ')}{' '}
                     ({adminFolders.length})
                   </div>
-                  <div className="max-h-36 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 border border-slate-100 dark:border-slate-800 rounded-xl">
-                    {buildFolderTreeOptions(adminFolders).map((opt) => (
-                      <div key={opt.id} className="px-3 py-2 flex items-center justify-between gap-2 text-xs">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <Folder className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                          <span className="truncate font-medium text-[#0A192F] dark:text-slate-200">{opt.label}</span>
-                        </div>
-                        {confirmDeleteFolderId === opt.id ? (
-                          <div className="flex items-center gap-1 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteFolderConfirmed(opt.id, 'module')}
-                              className="px-2 py-1 rounded bg-red-600 text-white text-[10px] font-bold"
-                            >
-                              Delete
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteFolderId(null)}
-                              className="px-2 py-1 rounded bg-slate-200 dark:bg-slate-700 text-[10px] font-semibold"
-                            >
-                              Cancel
-                            </button>
+                  <div
+                    ref={modFolderDrag.containerRef}
+                    className="max-h-36 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 border border-slate-100 dark:border-slate-800 rounded-xl"
+                  >
+                    {modFolderDrag.displayItems.map((opt) => {
+                      const isHeld = modFolderDrag.draggingId === opt.id;
+                      return (
+                        <div
+                          key={opt.id}
+                          {...modFolderDrag.getItemProps(opt.id)}
+                          className={`px-3 py-2 flex items-start justify-between gap-2 text-xs min-w-0 transition ${
+                            isHeld
+                              ? 'bg-amber-50 dark:bg-amber-950/50 ring-2 ring-amber-400 relative z-10 cursor-grabbing'
+                              : 'cursor-grab'
+                          }`}
+                        >
+                          <div className="flex items-start gap-2 min-w-0 flex-1">
+                            <GripVertical className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
+                            <Folder className="w-3.5 h-3.5 text-amber-500 shrink-0 mt-0.5" />
+                            <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] whitespace-normal leading-snug font-medium text-[#0A192F] dark:text-slate-200">
+                              {opt.label}
+                            </span>
                           </div>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteFolderId(opt.id)}
-                            className="p-1 text-slate-400 hover:text-red-600 shrink-0"
-                            aria-label={`Delete folder ${opt.title}`}
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                      </div>
-                    ))}
+                          {confirmDeleteFolderId === opt.id ? (
+                            <div data-no-drag="true" className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteFolderConfirmed(opt.id, 'module')}
+                                className="px-2 py-1 rounded bg-red-600 text-white text-[10px] font-bold"
+                              >
+                                Delete
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteFolderId(null)}
+                                className="px-2 py-1 rounded bg-slate-200 dark:bg-slate-700 text-[10px] font-semibold"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              data-no-drag="true"
+                              onClick={() => setConfirmDeleteFolderId(opt.id)}
+                              className="p-1 text-slate-400 hover:text-red-600 shrink-0"
+                              aria-label={`Delete folder ${opt.title}`}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               )}
@@ -3860,6 +4245,72 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     ))}
                   </select>
                 )}
+                <div className="space-y-1.5 pt-1 border-t border-slate-100 dark:border-slate-800">
+                  <div className="flex items-center justify-between text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    <div className="flex items-center gap-1.5">
+                      <Folder className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                      <span>Test Folder / Subfolder (Optional)</span>
+                    </div>
+                  </div>
+                  <select
+                    value={testFolderId}
+                    onChange={(e) => setTestFolderId(e.target.value)}
+                    className="w-full min-w-0 h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-sm bg-white dark:bg-slate-800 dark:text-white"
+                  >
+                    <option value="">Root (No Folder)</option>
+                    {buildFolderTreeOptions(testFolders).map((f) => (
+                      <option key={f.id} value={f.id}>
+                        {f.label}
+                      </option>
+                    ))}
+                  </select>
+
+                  {/* Inline Test Folder Creator */}
+                  <div className="bg-slate-50 dark:bg-slate-800/60 p-2.5 rounded-xl border border-dashed border-slate-200 dark:border-slate-700 space-y-2 mt-2">
+                    <div className="flex items-center gap-1 text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                      <FolderPlus className="w-3 h-3 text-amber-500 shrink-0" />
+                      <span>Create New Test Folder / Subfolder</span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <select
+                        value={testFolderParentId}
+                        onChange={(e) => setTestFolderParentId(e.target.value)}
+                        className="w-full h-9 px-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs bg-white dark:bg-slate-800 dark:text-white"
+                      >
+                        <option value="">Root Level</option>
+                        {buildFolderTreeOptions(testFolders).map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            Inside: {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={newTestFolderTitle}
+                          onChange={(e) => setNewTestFolderTitle(e.target.value)}
+                          placeholder="New folder title..."
+                          className="flex-1 min-w-0 h-9 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs bg-white dark:bg-slate-800 dark:text-white"
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              void handleCreateTestFolder();
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          disabled={creatingTestFolder || !newTestFolderTitle.trim()}
+                          onClick={() => void handleCreateTestFolder()}
+                          className="h-9 px-3 rounded-lg bg-amber-400 text-[#0A192F] text-xs font-bold shrink-0 disabled:opacity-50 hover:bg-amber-300 flex items-center gap-1 transition"
+                        >
+                          {creatingTestFolder ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FolderPlus className="w-3.5 h-3.5" />}
+                          <span>Create</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
                 <input
                   type="text"
                   required
@@ -4164,6 +4615,79 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </form>
 
               <div className="min-w-0 space-y-4">
+                {/* Test Folders (Nested) Manager */}
+                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-1.5 font-display text-sm font-bold text-[#0A192F] dark:text-white">
+                      <FolderPlus className="w-4 h-4 text-amber-500 shrink-0" />
+                      <span>Test Folders {testFolders.length > 0 ? `(${testFolders.length})` : ''}</span>
+                    </div>
+                    {testFolders.length > 1 && (
+                      <span className="text-[10px] text-slate-400 font-medium">Hold & drag to reorder</span>
+                    )}
+                  </div>
+                  {testFolders.length === 0 ? (
+                    <p className="text-xs text-slate-500 dark:text-slate-400 py-2">
+                      No test folders created yet. Use "Create New Test Folder" in the form to organize tests into chapters or topics.
+                    </p>
+                  ) : (
+                    <div ref={testFolderDrag.containerRef} className="space-y-1.5 max-h-60 overflow-y-auto">
+                      {testFolderDrag.displayItems.map((opt) => {
+                        const isHeld = testFolderDrag.draggingId === opt.id;
+                        return (
+                          <div
+                            key={opt.id}
+                            {...testFolderDrag.getItemProps(opt.id)}
+                            className={`flex items-center justify-between gap-2 p-2 rounded-xl text-xs transition select-none ${
+                              isHeld
+                                ? 'bg-amber-100 dark:bg-amber-950/60 ring-2 ring-amber-400 border border-amber-400 scale-[1.02] shadow-md z-10'
+                                : 'bg-slate-50 dark:bg-slate-800/70 hover:bg-slate-100 dark:hover:bg-slate-800 border border-transparent'
+                            }`}
+                            style={{ paddingLeft: `${Math.max(8, opt.depth * 18 + 8)}px` }}
+                          >
+                            <div className="flex items-center gap-2 min-w-0 flex-1">
+                              <Folder className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                              <span className="font-semibold text-[#0A192F] dark:text-white truncate">
+                                {opt.title}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                              {confirmDeleteFolderId === opt.id ? (
+                                <div className="flex items-center gap-1 bg-red-50 dark:bg-red-950/60 p-1 rounded-lg">
+                                  <button
+                                    type="button"
+                                    disabled={busyId === opt.id}
+                                    onClick={() => void handleDeleteFolderConfirmed(opt.id, 'tests')}
+                                    className="px-2 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold"
+                                  >
+                                    {busyId === opt.id ? 'Deleting...' : 'Delete'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteFolderId(null)}
+                                    className="px-1.5 py-0.5 rounded text-slate-500 text-[10px]"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteFolderId(opt.id)}
+                                  className="p-1 text-slate-400 hover:text-red-600 rounded transition"
+                                  title="Delete folder"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
                 <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-2.5">
                   <h3 className="font-display text-sm font-bold text-[#0A192F] dark:text-white">Published Tests ({tests.length})</h3>
                   {tests.length === 0 ? (
@@ -4171,6 +4695,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   ) : (
                     tests.map((t) => {
                       const fileCount = t.attachments?.length || 0;
+                      const folderLabel = getFolderPathLabel(testFolders, t.folder_id);
                       return (
                       <div key={t.id} className="flex items-center justify-between gap-2.5 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70">
                         {t.thumbnail_url ? (
@@ -4195,6 +4720,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             {t.question_count > 0 ? ` · ${t.question_count} Qs` : ''}
                             {fileCount > 0 ? ` · ${fileCount} File${fileCount === 1 ? '' : 's'}` : ''}
                             {t.total_marks > 0 ? ` · ${t.total_marks} Marks` : ''}
+                            {folderLabel ? ` · 📁 ${folderLabel}` : ''}
                           </div>
                         </div>
                         <div className="flex items-center gap-1 shrink-0">
@@ -4913,6 +5439,123 @@ CREATE POLICY "Write app_updates"
   ON public.app_updates FOR ALL USING (true) WITH CHECK (true);`}
                   </pre>
                 )}
+              </div>
+
+              {/* Update UI (Supabase Live UI Sync / OTA Web Bundle) */}
+              <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-bold text-[#0A192F] dark:text-white">
+                      Update UI (Supabase Live Sync)
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
+                      Compile and save the current web UI directly to Supabase, or upload a custom built <span className="font-semibold">dist.zip</span> bundle so connected apps pull UI updates automatically without rebuilding the APK.
+                    </p>
+                  </div>
+                </div>
+
+                {liveUiBundle ? (
+                  <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 p-3 space-y-1 text-[11px]">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-emerald-700 dark:text-emerald-300">
+                        Active UI v{liveUiBundle.version}
+                      </span>
+                      <span className="text-slate-500 dark:text-slate-400">
+                        {liveUiBundle.size_bytes > 0
+                          ? `${(liveUiBundle.size_bytes / 1024).toFixed(0)} KB`
+                          : 'Linked Bundle'}
+                      </span>
+                    </div>
+                    <div className="text-slate-600 dark:text-slate-300 break-words">{liveUiBundle.notes}</div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                      Published {new Date(liveUiBundle.published_at).toLocaleString()}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 p-3 text-[11px] text-slate-500 dark:text-slate-400">
+                    {liveUiDistReady
+                      ? 'No UI bundle published in Supabase yet.'
+                      : 'Running in standalone/mobile mode: upload a dist .zip bundle or paste a hosted .zip link below, or click Update UI from the web Admin Panel.'}
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    UI Update Note
+                  </label>
+                  <input
+                    type="text"
+                    value={liveUiNotes}
+                    onChange={(e) => setLiveUiNotes(e.target.value)}
+                    placeholder="e.g. Updated home layout & bug fixes"
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-xs"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handlePublishLiveUiBundle}
+                    disabled={publishingLiveUi || resettingLiveUi}
+                    className="flex-1 min-h-[40px] px-4 rounded-xl bg-[#0A192F] dark:bg-amber-400 text-amber-400 dark:text-[#0A192F] text-xs font-bold flex items-center justify-center gap-1.5 disabled:opacity-60"
+                  >
+                    {publishingLiveUi ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span>{publishingLiveUi ? 'Updating UI...' : 'Update UI'}</span>
+                  </button>
+                  {liveUiBundle && (
+                    <button
+                      type="button"
+                      onClick={() => void handleResetLiveUiBundle()}
+                      disabled={publishingLiveUi || resettingLiveUi}
+                      className="min-h-[40px] px-3 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 text-xs font-bold text-red-600 dark:text-red-400 disabled:opacity-60"
+                    >
+                      {resettingLiveUi ? 'Clearing...' : 'Reset'}
+                    </button>
+                  )}
+                </div>
+
+                <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
+                  <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                    Or Upload Custom UI Bundle (.zip) / Hosted Link
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="min-h-[38px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-[11px] font-bold flex items-center gap-1.5 cursor-pointer hover:bg-slate-100 dark:hover:bg-slate-700">
+                      <Upload className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        {liveUiZipFileName ? `Uploading ${liveUiZipFileName}...` : 'Upload UI .zip (max 4 MB)'}
+                      </span>
+                      <input
+                        key={liveUiZipInputKey}
+                        type="file"
+                        accept=".zip,application/zip"
+                        onChange={handleUploadLiveUiZip}
+                        disabled={publishingLiveUi || resettingLiveUi}
+                        className="sr-only"
+                      />
+                    </label>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="url"
+                      value={liveUiBundleUrl}
+                      onChange={(e) => setLiveUiBundleUrl(e.target.value)}
+                      placeholder="https://.../dist-ui-bundle.zip"
+                      className="flex-1 h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 dark:text-white text-[11px]"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleApplyLiveUiBundleUrl}
+                      disabled={publishingLiveUi || resettingLiveUi || !liveUiBundleUrl.trim()}
+                      className="h-9 px-3 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] font-bold text-[#0A192F] dark:text-white disabled:opacity-50 shrink-0"
+                    >
+                      Apply URL
+                    </button>
+                  </div>
+                </div>
               </div>
             </div>
           </div>

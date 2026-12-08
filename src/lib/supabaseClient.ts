@@ -301,6 +301,46 @@ export async function syncStudentActivityDirectToSupabase(snapshot: {
   }
 }
 
+export async function syncEntityMetaDirectToSupabase(meta: {
+  id: string;
+  title: string;
+  payload: Record<string, unknown>;
+  targetId: string;
+  createdAt: string;
+}): Promise<boolean> {
+  const client = getSupabaseClient();
+  if (!client || !meta?.id) return false;
+  try {
+    const { error } = await client.from('abhay_notifications').upsert(
+      {
+        id: meta.id,
+        user_id: '__entity_meta__',
+        type: 'entity_meta_sync',
+        title: meta.title || 'Metadata',
+        message: JSON.stringify(meta.payload),
+        target_screen: 'admin',
+        target_id: meta.targetId,
+        created_at: meta.createdAt,
+      },
+      { onConflict: 'id' }
+    );
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function deleteEntityMetaDirectFromSupabase(metaId: string): Promise<boolean> {
+  const client = getSupabaseClient();
+  if (!client || !metaId) return false;
+  try {
+    const { error } = await client.from('abhay_notifications').delete().eq('id', metaId);
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
 export function subscribeToSessionTokenChanges(
   userId: string,
   mobile: string,
