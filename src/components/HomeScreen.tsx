@@ -21,13 +21,14 @@ import {
   StudyMaterial,
   User,
 } from '../types';
-import { BrandMark, DEFAULT_COURSE_BANNER, DEFAULT_COURSE_TITLE } from './BrandMark';
+import { BrandMark, DEFAULT_COURSE_BANNER } from './BrandMark';
 import { PullToRefresh } from './PullToRefresh';
 
 interface HomeScreenProps {
   user: User;
   course: Course | null;
   courses?: Course[];
+  isCoursesLoading?: boolean;
   progress: ProgressSummary | null;
   continueLearning: StudyMaterial[];
   announcements: NotificationItem[];
@@ -54,6 +55,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   user,
   course,
   courses,
+  isCoursesLoading = false,
   progress,
   continueLearning,
   announcements,
@@ -81,10 +83,11 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const greeting = getTimeGreeting();
   const isAdmin = isAdminProp ?? user.role === 'admin';
 
-  const courseSlides: Array<Course | null> = courses && courses.length > 0 ? courses : [course];
+  const courseSlides: Course[] =
+    courses && courses.length > 0 ? courses : course ? [course] : [];
   const hasMultipleCourses = courseSlides.length > 1;
   const safeCourseIdx = Math.min(activeCourseIdx, Math.max(0, courseSlides.length - 1));
-  const activeCourse = courseSlides[safeCourseIdx] ?? course;
+  const activeCourse = courseSlides[safeCourseIdx] ?? null;
 
   const isCourseUnlocked = (c: Course | null): boolean => {
     if (isAdmin) return true;
@@ -227,6 +230,38 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5 space-y-6">
         {/* Course Dashboard / Featured Batch Slider */}
         <section className="space-y-2.5 animate-slideUp">
+          {courseSlides.length === 0 ? (
+            isCoursesLoading ? (
+              <div className="bg-gradient-to-br from-[#0A192F] via-[#112240] to-[#0A192F] rounded-2xl border border-[#1B3358] overflow-hidden grid lg:grid-cols-12 items-center animate-pulse">
+                <div className="lg:col-span-6 w-full aspect-video bg-white/5" />
+                <div className="lg:col-span-6 p-4 sm:p-6 space-y-3">
+                  <div className="h-3.5 w-36 rounded bg-amber-400/25" />
+                  <div className="h-7 w-64 max-w-full rounded bg-white/15" />
+                  <div className="h-4 w-full max-w-md rounded bg-white/10" />
+                  <div className="h-4 w-3/4 rounded bg-white/10" />
+                  <div className="h-11 w-48 rounded-xl bg-amber-400/30 mt-2" />
+                </div>
+              </div>
+            ) : (
+              <div className="bg-gradient-to-br from-[#0A192F] via-[#112240] to-[#0A192F] text-white rounded-2xl border border-[#1B3358] p-6 sm:p-8 text-center space-y-3">
+                <BookOpen className="w-9 h-9 text-amber-400 mx-auto" />
+                <h2 className="font-display text-lg font-bold text-white">No courses available yet</h2>
+                <p className="text-xs sm:text-sm text-slate-300 max-w-md mx-auto">
+                  Courses added to Prime Study will appear here once published.
+                </p>
+                {isAdmin && onAddContent && (
+                  <button
+                    type="button"
+                    onClick={() => onAddContent('course')}
+                    className="min-h-[42px] px-5 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold inline-flex items-center gap-1.5"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>Add Course</span>
+                  </button>
+                )}
+              </div>
+            )
+          ) : (
           <div className="relative bg-gradient-to-br from-[#0A192F] via-[#112240] to-[#0A192F] text-white rounded-2xl border border-[#1B3358] overflow-hidden">
             <div
               ref={sliderRef}
@@ -240,11 +275,11 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               }`}
             >
               {courseSlides.map((slideCourse, idx) => {
-                const slideKey = slideCourse?.id || `course-slide-${idx}`;
-                const slideFree = Boolean(slideCourse && !slideCourse.has_access_key);
+                const slideKey = slideCourse.id || `course-slide-${idx}`;
+                const slideFree = !slideCourse.has_access_key;
                 const slideAccess = isCourseUnlocked(slideCourse);
-                const slideTitle = slideCourse?.title || DEFAULT_COURSE_TITLE;
-                const slideBanner = slideCourse?.banner_url || DEFAULT_COURSE_BANNER;
+                const slideTitle = slideCourse.title;
+                const slideBanner = slideCourse.banner_url || DEFAULT_COURSE_BANNER;
                 const bannerFailed = Boolean(failedBanners[slideKey]);
 
                 return (
@@ -269,14 +304,10 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 
                     <div className="lg:col-span-6 p-4 sm:p-6 min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
-                        {slideCourse ? (
-                          <div className="text-xs font-semibold text-amber-400">
-                            Class {slideCourse.class_name}
-                            {slideCourse.academic_session ? ` · Session ${slideCourse.academic_session}` : ''}
-                          </div>
-                        ) : (
-                          <div className="text-xs font-semibold text-amber-400">Class 10th · Session 2026-27</div>
-                        )}
+                        <div className="text-xs font-semibold text-amber-400">
+                          Class {slideCourse.class_name}
+                          {slideCourse.academic_session ? ` · Session ${slideCourse.academic_session}` : ''}
+                        </div>
                         {slideFree && (
                           <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 text-[11px] font-extrabold tracking-wide">
                             <span>Free Course</span>
@@ -297,12 +328,11 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                       <h2 className="font-display text-2xl sm:text-3xl font-bold text-white mt-1.5 [text-wrap:balance] break-words">
                         {slideTitle}
                       </h2>
-                      <p className="text-xs sm:text-sm text-slate-300 mt-2 leading-relaxed break-words">
-                        {slideCourse?.description ||
-                          (!slideAccess
-                            ? 'Enter your batch Access Key to unlock all live classes, lectures, notes, DPPs, and board tests.'
-                            : 'Complete Class 10th board preparation with live classes, recorded lectures, notes, DPPs, and mock tests.')}
-                      </p>
+                      {slideCourse.description && (
+                        <p className="text-xs sm:text-sm text-slate-300 mt-2 leading-relaxed break-words">
+                          {slideCourse.description}
+                        </p>
+                      )}
 
                       <div className="mt-4 flex flex-wrap items-center gap-2.5 sm:gap-3">
                         {!slideAccess ? (
@@ -359,6 +389,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               })}
             </div>
           </div>
+          )}
 
           {hasMultipleCourses && (
             <div className="flex items-center justify-center gap-1.5 pt-0.5" role="tablist" aria-label="Courses slider">

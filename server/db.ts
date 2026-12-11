@@ -354,6 +354,9 @@ function initializeSchema(database: DatabaseSync): void {
   if (!testColumns.includes('attachments_json')) {
     database.exec("ALTER TABLE tests ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]';");
   }
+  if (!testColumns.includes('external_url')) {
+    database.exec("ALTER TABLE tests ADD COLUMN external_url TEXT NOT NULL DEFAULT '';");
+  }
 
   const notificationColumns = (
     database.prepare('PRAGMA table_info(notifications)').all() as Array<{ name: string }>

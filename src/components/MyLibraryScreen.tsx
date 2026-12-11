@@ -19,6 +19,7 @@ interface MyLibraryScreenProps {
   onViewCourse: (courseId: string) => void;
   onOpenEbook: (material: StudyMaterial) => void;
   onTestCompleted: () => void;
+  onExamLockChange?: (locked: boolean) => void;
   onAddContent?: (tab: AdminTab) => void;
 }
 
@@ -36,6 +37,7 @@ export const MyLibraryScreen: React.FC<MyLibraryScreenProps> = ({
   onViewCourse,
   onOpenEbook,
   onTestCompleted,
+  onExamLockChange,
   onAddContent,
 }) => {
   const hasAnyCourseUnlocked = courses.some((c) => c.is_locked === false);
@@ -297,6 +299,7 @@ export const MyLibraryScreen: React.FC<MyLibraryScreenProps> = ({
                 isBatchUnlocked={hasAccess}
                 onRequestUnlock={onRequestUnlock}
                 onTestCompleted={onTestCompleted}
+                onExamLockChange={onExamLockChange}
                 onAddTest={onAddContent ? () => onAddContent('tests') : undefined}
                 preloadedFolders={preloadedFolders}
                 onFoldersChanged={onFoldersChanged}

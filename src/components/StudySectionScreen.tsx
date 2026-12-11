@@ -1102,21 +1102,44 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
                                     </span>
                                   </button>
                                   <button
-                                    type="button"
-                                    disabled={isDownloading}
-                                    onClick={() => handleDownloadLectureNotes(item)}
-                                    className="min-h-[42px] px-4 rounded-xl bg-slate-100 dark:bg-slate-800 text-[#0A192F] dark:text-white border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-2 hover:bg-amber-400 hover:text-[#0A192F] hover:border-amber-400 dark:hover:bg-amber-400 dark:hover:text-[#0A192F] transition disabled:opacity-60 whitespace-nowrap"
-                                  >
-                                    {isDownloading ? (
-                                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                                    ) : (
-                                      <Download className="w-3.5 h-3.5 shrink-0" />
-                                    )}
-                                    <span>
-                                      {isDownloading ? `${dlProg?.percent ?? 0}%` : 'Notes'}
-                                    </span>
-                                  </button>
-                                </div>
+                                     type="button"
+                                     onClick={() =>
+                                       onOpenPdf(
+                                         item.attached_note_file_url
+                                           ? {
+                                               ...item,
+                                               id: item.attached_note_id || `note_${item.id}`,
+                                               title: item.attached_note_title || `${item.title} Notes`,
+                                               file_url: item.attached_note_file_url,
+                                               category: 'notes',
+                                               item_type: 'attached_note',
+                                             }
+                                           : {
+                                               ...item,
+                                               file_url: `/api/files/pdf/${item.id}`,
+                                             }
+                                       )
+                                     }
+                                     className="min-h-[42px] px-4 rounded-xl bg-slate-100 dark:bg-slate-800 text-[#0A192F] dark:text-white border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-2 hover:bg-amber-400 hover:text-[#0A192F] hover:border-amber-400 dark:hover:bg-amber-400 dark:hover:text-[#0A192F] transition whitespace-nowrap"
+                                   >
+                                     <FileText className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                                     <span>Notes</span>
+                                   </button>
+                                   <button
+                                     type="button"
+                                     disabled={isDownloading}
+                                     onClick={() => handleDownloadLectureNotes(item)}
+                                     aria-label={`Download ${item.title} notes`}
+                                     title="Download Notes"
+                                     className="min-h-[42px] min-w-[42px] px-3 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold inline-flex items-center justify-center hover:bg-amber-300 transition disabled:opacity-60"
+                                   >
+                                     {isDownloading ? (
+                                       <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                                     ) : (
+                                       <Download className="w-4 h-4 shrink-0" />
+                                     )}
+                                   </button>
+                                 </div>
                               )}
 
                               {isAdmin && (
@@ -1226,26 +1249,6 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
                                   <Lock className="w-4 h-4 shrink-0" />
                                   <span>Unlock Course</span>
                                 </button>
-                              ) : item.category === 'notes' ? (
-                                <button
-                                  type="button"
-                                  disabled={isDownloading}
-                                  onClick={() => handleDownloadMaterial(item)}
-                                  className="w-full min-h-[44px] px-4 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold flex items-center justify-center gap-2 hover:bg-amber-300 transition disabled:opacity-60"
-                                >
-                                  {isDownloading ? (
-                                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-                                  ) : (
-                                    <Download className="w-4 h-4 shrink-0" />
-                                  )}
-                                  <span>
-                                    {isDownloading
-                                      ? `${dlProg?.percent ?? 0}%`
-                                      : isOffline
-                                        ? 'Saved · Download Again'
-                                        : 'Download Notes'}
-                                  </span>
-                                </button>
                               ) : (
                                 <div className="flex flex-col sm:flex-row gap-2">
                                   <button
@@ -1254,7 +1257,7 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
                                     className="flex-1 min-h-[44px] rounded-xl bg-[#0A192F] text-white text-xs font-semibold flex items-center justify-center gap-2 hover:bg-[#112240] transition"
                                   >
                                     <FileText className="w-4 h-4 text-amber-400" />
-                                    <span>Open Material</span>
+                                    <span>{item.category === 'notes' ? 'Open Notes' : 'Open Material'}</span>
                                   </button>
                                   <button
                                     type="button"
@@ -1262,7 +1265,11 @@ export const StudySectionScreen: React.FC<StudySectionScreenProps> = ({
                                     onClick={() => handleDownloadMaterial(item)}
                                     className="min-h-[44px] px-3.5 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold flex items-center justify-center gap-1.5 hover:bg-amber-300 transition disabled:opacity-60"
                                   >
-                                    <Download className="w-4 h-4 shrink-0" />
+                                    {isDownloading ? (
+                                      <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                                    ) : (
+                                      <Download className="w-4 h-4 shrink-0" />
+                                    )}
                                     <span>{isDownloading ? `${dlProg?.percent ?? 0}%` : isOffline ? 'Saved' : 'Download'}</span>
                                   </button>
                                 </div>

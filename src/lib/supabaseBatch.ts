@@ -285,7 +285,21 @@ export async function upsertBatchEntity(
             content_body: record.content_body,
             created_at: record.created_at,
           }
-        : record;
+        : entity === 'test'
+          ? {
+              id: record.id,
+              course_id: record.course_id,
+              title: record.title,
+              subject: record.subject,
+              description: record.description,
+              duration_minutes: record.duration_minutes,
+              total_marks: record.total_marks,
+              scheduled_date: record.scheduled_date,
+              questions_json: record.questions_json,
+              is_published: record.is_published,
+              created_at: record.created_at,
+            }
+          : record;
   await callBatchApi(
     {
       action: 'upsert',

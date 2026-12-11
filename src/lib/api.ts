@@ -37,7 +37,7 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
       return localApiRequest<T>(path, options);
     }
     requestUrl = `${publicOrigin}${path}`;
-    credentialsMode = 'omit';
+    credentialsMode = 'include';
   }
 
   const headers = new Headers(options.headers || {});

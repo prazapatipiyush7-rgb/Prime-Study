@@ -63,4 +63,3 @@ createRoot(document.getElementById('root')!).render(
     <App />
   </SecurityShield>
 );
-

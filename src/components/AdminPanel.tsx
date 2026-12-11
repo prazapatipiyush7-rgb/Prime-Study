@@ -13,10 +13,12 @@ import {
   Clock,
   Download,
   Edit3,
+  ExternalLink,
   Eye,
   FileText,
   Folder,
   FolderPlus,
+  Globe,
   GripVertical,
   Image as ImageIcon,
   KeyRound,
@@ -118,6 +120,8 @@ interface DraftQuestion {
   correctIndex: number;
   marks: number;
   explanation: string;
+  imageUrl?: string;
+  imageUrls?: string[];
 }
 
 const CATEGORIES: Array<{ value: MaterialCategory; label: string }> = [
@@ -446,6 +450,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [testDuration, setTestDuration] = useState(30);
   const [testTotalMarks, setTestTotalMarks] = useState('');
   const [testDate, setTestDate] = useState(new Date().toISOString().slice(0, 10));
+  const [testExternalUrl, setTestExternalUrl] = useState('');
   const [testThumbUrl, setTestThumbUrl] = useState('');
   const [testThumbBase64, setTestThumbBase64] = useState('');
   const [testThumbFileKey, setTestThumbFileKey] = useState(0);
@@ -463,7 +468,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [qOpt4, setQOpt4] = useState('');
   const [qCorrect, setQCorrect] = useState(0);
   const [qMarks, setQMarks] = useState(4);
+  const [qExistingImageUrls, setQExistingImageUrls] = useState<string[]>([]);
+  const [qImageFiles, setQImageFiles] = useState<File[]>([]);
+  const [qImageInputKey, setQImageInputKey] = useState(0);
   const [draftQuestions, setDraftQuestions] = useState<DraftQuestion[]>([]);
+  const [isAddingQuestion, setIsAddingQuestion] = useState(false);
   const [isSavingTest, setIsSavingTest] = useState(false);
   const [testUploadProgressLabel, setTestUploadProgressLabel] = useState('');
 
@@ -1510,13 +1519,39 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   };
 
-  const addDraftQuestion = () => {
+  const addDraftQuestion = async () => {
     const options = [qOpt1, qOpt2, qOpt3, qOpt4].map((o) => o.trim()).filter(Boolean);
     if (!qText.trim() || options.length < 2) {
       setError('Enter the question prompt and at least 2 answer options.');
       return;
     }
     setError(null);
+    setIsAddingQuestion(true);
+    const uploadedUrls: string[] = [];
+    if (qImageFiles.length > 0) {
+      try {
+        for (let i = 0; i < qImageFiles.length; i += 1) {
+          const file = qImageFiles[i];
+          setTestUploadProgressLabel(`Uploading question image ${i + 1} of ${qImageFiles.length}...`);
+          const uploaded = await uploadAdminFileWithChunkFallback(file, {
+            onProgress: (p) =>
+              setTestUploadProgressLabel(`Uploading image ${i + 1}/${qImageFiles.length} (${p}%)...`),
+          });
+          uploadedUrls.push(uploaded.publicUrl);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to upload question images.';
+        setError(msg);
+        setIsAddingQuestion(false);
+        return;
+      } finally {
+        setTestUploadProgressLabel('');
+      }
+    }
+    const finalImageUrls = [
+      ...qExistingImageUrls.map((u) => u.trim()).filter(Boolean),
+      ...uploadedUrls,
+    ];
     const boundedCorrect = Math.min(qCorrect, options.length - 1);
     setDraftQuestions((prev) => [
       ...prev,
@@ -1526,6 +1561,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         correctIndex: boundedCorrect,
         marks: qMarks,
         explanation: '',
+        imageUrl: finalImageUrls[0] || undefined,
+        imageUrls: finalImageUrls.length > 0 ? finalImageUrls : undefined,
       },
     ]);
     setQText('');
@@ -1533,7 +1570,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setQOpt2('');
     setQOpt3('');
     setQOpt4('');
+    setQExistingImageUrls([]);
+    setQImageFiles([]);
+    setQImageInputKey((k) => k + 1);
     setQCorrect(0);
+    setIsAddingQuestion(false);
   };
 
   const handleTestAttachmentFilesSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1606,6 +1647,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setTestDuration(30);
     setTestTotalMarks('');
     setTestDate(new Date().toISOString().slice(0, 10));
+    setTestExternalUrl('');
     setTestThumbUrl('');
     setTestThumbBase64('');
     setTestThumbFileKey((k) => k + 1);
@@ -1616,6 +1658,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setTestAttachmentNameInput('');
     setDraftQuestions([]);
     setTestFolderId('');
+    setQExistingImageUrls([]);
+    setQImageFiles([]);
+    setQImageInputKey((k) => k + 1);
   };
 
   const handleEditTest = async (t: TestSummary) => {
@@ -1635,6 +1680,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         detail.test.questions.length === 0 && detail.test.total_marks > 0 ? String(detail.test.total_marks) : ''
       );
       setTestDate(detail.test.scheduled_date || new Date().toISOString().slice(0, 10));
+      setTestExternalUrl(detail.test.external_url || t.external_url || '');
       setTestThumbUrl(detail.test.thumbnail_url || t.thumbnail_url || '');
       setTestThumbBase64('');
       setTestThumbFileKey((k) => k + 1);
@@ -1643,15 +1689,28 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       setTestFilesInputKey((k) => k + 1);
       setTestAttachmentUrlInput('');
       setTestAttachmentNameInput('');
+      setQExistingImageUrls([]);
+      setQImageFiles([]);
+      setQImageInputKey((k) => k + 1);
       setDraftQuestions(
-        detail.test.questions.map((q) => ({
-          id: q.id,
-          question: q.question,
-          options: q.options,
-          correctIndex: q.correctIndex ?? 0,
-          marks: q.marks || 4,
-          explanation: q.explanation || '',
-        }))
+        detail.test.questions.map((q) => {
+          const imgs =
+            Array.isArray(q.imageUrls) && q.imageUrls.length > 0
+              ? q.imageUrls.map((u) => String(u).trim()).filter(Boolean)
+              : q.imageUrl && q.imageUrl.trim()
+                ? [q.imageUrl.trim()]
+                : [];
+          return {
+            id: q.id,
+            question: q.question,
+            options: q.options,
+            correctIndex: q.correctIndex ?? 0,
+            marks: q.marks || 4,
+            explanation: q.explanation || '',
+            imageUrl: imgs[0] || undefined,
+            imageUrls: imgs.length > 0 ? imgs : undefined,
+          };
+        })
       );
     } catch (err) {
       reportError(err, 'Unable to load test details for editing.');
@@ -1664,8 +1723,26 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     e.preventDefault();
     setError(null);
     setFeedback(null);
-    if (draftQuestions.length === 0 && testAttachments.length === 0 && pendingTestFiles.length === 0) {
-      setError('Add at least one question or upload a test PDF/file before publishing.');
+    const rawExternalUrl = testExternalUrl.trim();
+    let cleanExternalUrl = '';
+    if (rawExternalUrl) {
+      const candidate = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawExternalUrl)
+        ? rawExternalUrl
+        : `https://${rawExternalUrl}`;
+      try {
+        const parsed = new URL(candidate);
+        if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+          setError('Please enter a valid Test Website URL starting with http:// or https://.');
+          return;
+        }
+        cleanExternalUrl = parsed.toString();
+      } catch {
+        setError('Please enter a valid Test Website URL (e.g. https://example.com/test).');
+        return;
+      }
+    }
+    if (!cleanExternalUrl && draftQuestions.length === 0 && testAttachments.length === 0 && pendingTestFiles.length === 0) {
+      setError('Add a test website link, at least one question, or upload a test PDF/file before publishing.');
       return;
     }
     setIsSavingTest(true);
@@ -1697,6 +1774,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         description: testDesc,
         durationMinutes: testDuration,
         scheduledDate: testDate,
+        externalUrl: cleanExternalUrl,
         questions: draftQuestions,
         attachments: mergedAttachments,
         uploadedFiles: [],
@@ -4385,6 +4463,63 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   )}
                 </div>
 
+                <div className="p-3.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-800/60 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="admin-test-external-url"
+                      className="text-xs font-bold text-[#0A192F] dark:text-white flex items-center gap-1.5"
+                    >
+                      <Globe className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                      <span>Test Website / Exam Portal URL (Optional)</span>
+                    </label>
+                    {testExternalUrl.trim() && (
+                      <button
+                        type="button"
+                        onClick={() => setTestExternalUrl('')}
+                        className="text-[11px] font-semibold text-red-600 hover:underline shrink-0"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                    Paste any live test website link. Students tapping Start Test will open that webpage directly inside the app (or browser) to attempt the test without typing questions manually.
+                  </p>
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="admin-test-external-url"
+                      type="url"
+                      value={testExternalUrl}
+                      onChange={(e) => setTestExternalUrl(e.target.value)}
+                      placeholder="https://example.com/test?id=123"
+                      className="flex-1 min-w-0 h-10 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs bg-white dark:bg-slate-900 dark:text-white"
+                    />
+                    {(() => {
+                      const trimmed = testExternalUrl.trim();
+                      if (!trimmed) return null;
+                      try {
+                        const candidate = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) ? trimmed : `https://${trimmed}`;
+                        const parsed = new URL(candidate);
+                        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+                        return (
+                          <a
+                            href={parsed.toString()}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="h-10 px-3 rounded-lg bg-[#0A192F] text-amber-400 text-xs font-semibold inline-flex items-center gap-1 shrink-0 hover:bg-[#112240] transition"
+                            title="Preview website in new tab"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            <span>Open</span>
+                          </a>
+                        );
+                      } catch {
+                        return null;
+                      }
+                    })()}
+                  </div>
+                </div>
+
                 <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
                     <div className="text-xs font-bold text-[#0A192F] dark:text-white flex items-center gap-1.5">
@@ -4485,7 +4620,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   {draftQuestions.length === 0 && (
                     <div className="pt-1">
                       <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
-                        Total Marks for File-Only Test (Optional)
+                        Total Marks for File / Website Test (Optional)
                       </label>
                       <input
                         type="number"
@@ -4493,7 +4628,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         max={1000}
                         value={testTotalMarks}
                         onChange={(e) => setTestTotalMarks(e.target.value)}
-                        placeholder="e.g. 50 (leave empty if ungraded PDF)"
+                        placeholder="e.g. 50 (optional)"
                         className="w-full min-w-0 h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs bg-white dark:bg-slate-900 dark:text-white"
                       />
                     </div>
@@ -4502,15 +4637,30 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
                 <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-2.5">
                   <div className="text-xs font-bold text-[#0A192F] dark:text-white">
-                    Questions — Optional if PDF/File Uploaded ({draftQuestions.length} added)
+                    Questions — Optional if Website URL or PDF/File Added ({draftQuestions.length} added)
                   </div>
                   {draftQuestions.length > 0 && (
                     <div className="space-y-1.5 max-h-40 overflow-y-auto">
                       {draftQuestions.map((dq, idx) => (
                         <div key={dq.id || idx} className="flex items-center justify-between gap-2 bg-white dark:bg-slate-900 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs">
-                          <span className="truncate flex-1 font-medium text-[#0A192F] dark:text-white">
-                            Q{idx + 1}. {dq.question} ({dq.marks}m)
-                          </span>
+                          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                            {(() => {
+                              const cnt =
+                                Array.isArray(dq.imageUrls) && dq.imageUrls.length > 0
+                                  ? dq.imageUrls.length
+                                  : dq.imageUrl
+                                    ? 1
+                                    : 0;
+                              return cnt > 0 ? (
+                                <span className="px-1.5 py-0.5 rounded text-[10px] bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-200 font-bold shrink-0">
+                                  {cnt > 1 ? `${cnt} Images` : '1 Image'}
+                                </span>
+                              ) : null;
+                            })()}
+                            <span className="truncate font-medium text-[#0A192F] dark:text-white">
+                              Q{idx + 1}. {dq.question} ({dq.marks}m)
+                            </span>
+                          </div>
                           <button
                             type="button"
                             onClick={() => setDraftQuestions((prev) => prev.filter((_, i) => i !== idx))}
@@ -4523,13 +4673,150 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       ))}
                     </div>
                   )}
-                  <input
-                    type="text"
-                    value={qText}
-                    onChange={(e) => setQText(e.target.value)}
-                    placeholder="Question prompt"
-                    className="w-full min-w-0 h-10 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs bg-white dark:bg-slate-900 dark:text-white"
-                  />
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+                      <span>Question Prompt / Paragraph (Press Enter for new paragraph, drag bottom-right corner to resize)</span>
+                      <button
+                        type="button"
+                        onClick={() => setQText((prev) => (prev ? `${prev}\n\n` : ''))}
+                        className="text-amber-600 dark:text-amber-400 hover:underline font-semibold"
+                      >
+                        + Paragraph Break
+                      </button>
+                    </div>
+                    <textarea
+                      value={qText}
+                      onChange={(e) => setQText(e.target.value)}
+                      placeholder="Enter question prompt or reading passage / paragraph..."
+                      rows={3}
+                      className="w-full min-w-0 p-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs bg-white dark:bg-slate-900 dark:text-white resize-y"
+                    />
+                  </div>
+                  <div className="space-y-2 pt-1">
+                    <div className="flex items-center justify-between">
+                      <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                        Question Images (Optional — upload one or more diagrams / figures)
+                      </label>
+                      {qExistingImageUrls.length + qImageFiles.length > 0 && (
+                        <span className="text-[11px] font-bold text-amber-600 dark:text-amber-400">
+                          {qExistingImageUrls.length + qImageFiles.length} image{qExistingImageUrls.length + qImageFiles.length > 1 ? 's' : ''} added
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        key={`q-img-input-${qImageInputKey}`}
+                        type="file"
+                        multiple
+                        accept="image/*"
+                        onChange={(e) => {
+                          const fileList = e.target.files;
+                          if (!fileList || fileList.length === 0) return;
+                          const files = Array.from(fileList);
+                          const valid: File[] = [];
+                          for (const f of files) {
+                            if (f.size > 20 * 1024 * 1024) {
+                              setError(`"${f.name}" exceeds the 20 MB image limit.`);
+                              continue;
+                            }
+                            valid.push(f);
+                          }
+                          if (valid.length > 0) {
+                            setQImageFiles((prev) => [...prev, ...valid]);
+                          }
+                        }}
+                        className="hidden"
+                        id="q-image-file-input"
+                      />
+                      <label
+                        htmlFor="q-image-file-input"
+                        className="px-3 h-8 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer border border-slate-200 dark:border-slate-700 transition"
+                      >
+                        <Upload className="w-3.5 h-3.5 text-amber-500" />
+                        <span>
+                          {qExistingImageUrls.length + qImageFiles.length === 0
+                            ? 'Upload Question Images'
+                            : '+ Add More Images'}
+                        </span>
+                      </label>
+                      {qExistingImageUrls.length + qImageFiles.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setQExistingImageUrls([]);
+                            setQImageFiles([]);
+                            setQImageInputKey((k) => k + 1);
+                          }}
+                          className="text-red-500 hover:text-red-700 text-xs font-semibold px-2"
+                        >
+                          Clear All Images
+                        </button>
+                      )}
+                    </div>
+
+                    {(qExistingImageUrls.length > 0 || qImageFiles.length > 0) && (
+                      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 pt-1">
+                        {qExistingImageUrls.map((url, idx) => (
+                          <div
+                            key={`existing-img-${idx}`}
+                            className="relative group rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-1.5 flex flex-col items-center"
+                          >
+                            <span className="absolute top-1 left-1 bg-[#0A192F]/80 text-white text-[9px] font-bold px-1.5 py-0.5 rounded-md z-10">
+                              #{idx + 1}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setQExistingImageUrls((prev) => prev.filter((_, i) => i !== idx))}
+                              className="absolute top-1 right-1 p-1 bg-red-500/90 hover:bg-red-600 text-white rounded-md z-10 transition shadow-sm"
+                              title="Remove image"
+                              aria-label={`Remove image ${idx + 1}`}
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                            <div className="w-full h-24 overflow-hidden rounded-lg flex items-center justify-center">
+                              <img
+                                src={url}
+                                alt={`Question image ${idx + 1}`}
+                                className="w-full h-full object-contain"
+                              />
+                            </div>
+                          </div>
+                        ))}
+                        {qImageFiles.map((file, idx) => {
+                          const displayIdx = qExistingImageUrls.length + idx + 1;
+                          return (
+                            <div
+                              key={`file-img-${idx}`}
+                              className="relative group rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-1.5 flex flex-col items-center"
+                            >
+                              <span className="absolute top-1 left-1 bg-[#0A192F]/80 text-white text-[9px] font-bold px-1.5 py-0.5 rounded-md z-10">
+                                #{displayIdx}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setQImageFiles((prev) => prev.filter((_, i) => i !== idx))}
+                                className="absolute top-1 right-1 p-1 bg-red-500/90 hover:bg-red-600 text-white rounded-md z-10 transition shadow-sm"
+                                title="Remove image"
+                                aria-label={`Remove image ${displayIdx}`}
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                              <div className="w-full h-24 overflow-hidden rounded-lg flex items-center justify-center">
+                                <img
+                                  src={URL.createObjectURL(file)}
+                                  alt={`Question upload ${displayIdx}`}
+                                  className="w-full h-full object-contain"
+                                />
+                              </div>
+                              <span className="text-[10px] text-slate-500 truncate w-full px-1 text-center mt-1">
+                                {file.name}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <input
                       type="text"
@@ -4581,10 +4868,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     />
                     <button
                       type="button"
+                      disabled={isAddingQuestion}
                       onClick={addDraftQuestion}
-                      className="px-3 h-9 rounded-lg bg-[#0A192F] text-white text-xs font-semibold shrink-0"
+                      className="px-3 h-9 rounded-lg bg-[#0A192F] text-white text-xs font-semibold shrink-0 disabled:opacity-60 inline-flex items-center gap-1.5"
                     >
-                      Add Q
+                      {isAddingQuestion && <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />}
+                      <span>{isAddingQuestion ? 'Adding...' : 'Add Q'}</span>
                     </button>
                   </div>
                 </div>
@@ -4592,7 +4881,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 <button
                   type="submit"
                   disabled={
-                    (draftQuestions.length === 0 &&
+                    (!testExternalUrl.trim() &&
+                      draftQuestions.length === 0 &&
                       testAttachments.length === 0 &&
                       pendingTestFiles.length === 0) ||
                     isSavingTest
@@ -4606,10 +4896,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       : editingTestId
                         ? `Save Test Changes (${draftQuestions.length} Q · ${
                             testAttachments.length + pendingTestFiles.length
-                          } Files)`
+                          } Files${testExternalUrl.trim() ? ' · Web Link' : ''})`
                         : `Publish Test (${draftQuestions.length} Q · ${
                             testAttachments.length + pendingTestFiles.length
-                          } Files)`}
+                          } Files${testExternalUrl.trim() ? ' · Web Link' : ''})`}
                   </span>
                 </button>
               </form>
@@ -4706,7 +4996,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           />
                         ) : (
                           <div className="w-12 h-9 rounded-lg bg-[#0A192F]/5 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 flex items-center justify-center shrink-0">
-                            {fileCount > 0 && t.question_count === 0 ? (
+                            {t.external_url ? (
+                              <Globe className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                            ) : fileCount > 0 && t.question_count === 0 ? (
                               <FileText className="w-4 h-4 text-[#0A192F] dark:text-amber-400" />
                             ) : (
                               <ImageIcon className="w-4 h-4 text-slate-400" />
@@ -4717,6 +5009,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           <div className="text-xs font-semibold text-[#0A192F] dark:text-white truncate">{t.title}</div>
                           <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                             {t.subject}
+                            {t.external_url ? ' · Website Test' : ''}
                             {t.question_count > 0 ? ` · ${t.question_count} Qs` : ''}
                             {fileCount > 0 ? ` · ${fileCount} File${fileCount === 1 ? '' : 's'}` : ''}
                             {t.total_marks > 0 ? ` · ${t.total_marks} Marks` : ''}

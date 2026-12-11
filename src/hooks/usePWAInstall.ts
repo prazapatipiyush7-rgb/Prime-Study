@@ -163,6 +163,49 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
   return outputArray;
 }
 
+function uint8ArraysEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function doesSubMatchVapidKey(sub: PushSubscription, expectedKey: Uint8Array): boolean {
+  try {
+    const existingRaw = sub.options?.applicationServerKey;
+    if (!existingRaw) return true;
+    const existingBytes = new Uint8Array(existingRaw);
+    return uint8ArraysEqual(existingBytes, expectedKey);
+  } catch {
+    return true;
+  }
+}
+
+export async function hasActiveWebPushSubscription(): Promise<boolean> {
+  if (
+    typeof window === 'undefined' ||
+    isNativeStandalone() ||
+    !('serviceWorker' in navigator) ||
+    !('PushManager' in window) ||
+    typeof Notification === 'undefined' ||
+    Notification.permission !== 'granted'
+  ) {
+    return false;
+  }
+  try {
+    const reg = await Promise.race([
+      navigator.serviceWorker.ready,
+      new Promise<undefined>((resolve) => window.setTimeout(() => resolve(undefined), 1500)),
+    ]);
+    if (!reg?.pushManager) return false;
+    const sub = await reg.pushManager.getSubscription();
+    return Boolean(sub?.endpoint);
+  } catch {
+    return false;
+  }
+}
+
 export async function subscribeToWebPush(): Promise<boolean> {
   if (
     typeof window === 'undefined' ||
@@ -182,21 +225,42 @@ export async function subscribeToWebPush(): Promise<boolean> {
 
     const keyRes = await fetch('/api/push/vapid-public-key', {
       credentials: 'include',
+      cache: 'no-store',
       headers,
     });
     if (!keyRes.ok) return false;
     const { publicKey } = (await keyRes.json()) as { publicKey?: string };
     if (!publicKey) return false;
 
-    const reg = await navigator.serviceWorker.ready;
-    if (!reg.pushManager) return false;
+    const reg = await Promise.race([
+      navigator.serviceWorker.ready,
+      new Promise<undefined>((resolve) => window.setTimeout(() => resolve(undefined), 4000)),
+    ]);
+    if (!reg?.pushManager) return false;
 
+    const targetKeyBytes = urlBase64ToUint8Array(publicKey);
     let sub = await reg.pushManager.getSubscription();
+    if (sub && !doesSubMatchVapidKey(sub, targetKeyBytes)) {
+      await sub.unsubscribe().catch(() => false);
+      sub = null;
+    }
+
     if (!sub) {
-      sub = await reg.pushManager.subscribe({
-        userVisibleOnly: true,
-        applicationServerKey: urlBase64ToUint8Array(publicKey),
-      });
+      try {
+        sub = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: targetKeyBytes,
+        });
+      } catch {
+        const stale = await reg.pushManager.getSubscription().catch(() => null);
+        if (stale) {
+          await stale.unsubscribe().catch(() => false);
+        }
+        sub = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: targetKeyBytes,
+        });
+      }
     }
 
     const subJson = sub.toJSON();
@@ -262,12 +326,32 @@ interface AndroidNativeBridge {
   setActiveUserId?: (userId: string) => void;
   markNotificationSeen?: (notifId: string) => void;
   setNotificationPollConfig?: (batchApiUrl: string, supabaseApiKey: string) => void;
+  isBatteryOptimizationIgnored?: () => boolean;
+  requestBatteryOptimizationExemption?: () => void;
 }
 
 function getAndroidBridge(): AndroidNativeBridge | null {
   if (typeof window === 'undefined') return null;
   const w = window as unknown as { AndroidBridge?: AndroidNativeBridge };
   return w.AndroidBridge || null;
+}
+
+export function isAndroidBatteryOptimizationIgnored(): boolean | null {
+  const bridge = getAndroidBridge();
+  if (!bridge?.isBatteryOptimizationIgnored) return null;
+  try {
+    return Boolean(bridge.isBatteryOptimizationIgnored());
+  } catch {
+    return null;
+  }
+}
+
+export function requestAndroidBatteryOptimizationExemption(): void {
+  try {
+    getAndroidBridge()?.requestBatteryOptimizationExemption?.();
+  } catch {
+    // ignore native bridge error
+  }
 }
 
 export function setAndroidActiveUserId(userId: string): void {

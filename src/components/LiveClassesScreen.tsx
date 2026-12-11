@@ -7,6 +7,7 @@ import {
   Clock,
   Download,
   Edit3,
+  FileText,
   KeyRound,
   Loader2,
   Lock,
@@ -41,6 +42,7 @@ interface LiveClassesScreenProps {
   onRequestUnlock?: (course?: Course | null) => void;
   onRefresh: () => Promise<void> | void;
   onWatchInternalRecording: (materialId: string) => void;
+  onOpenPdf?: (material: StudyMaterial) => void;
   onAddLiveClass?: () => void;
   onEditLiveClass?: (lc: LiveClassItem) => void;
   onDeleteLiveClass?: (lcId: string) => Promise<void>;
@@ -84,6 +86,7 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
   onRequestUnlock,
   onRefresh,
   onWatchInternalRecording,
+  onOpenPdf,
   onAddLiveClass,
   onEditLiveClass,
   onDeleteLiveClass,
@@ -848,16 +851,69 @@ export const LiveClassesScreen: React.FC<LiveClassesScreenProps> = ({
                               )}
                               <button
                                 type="button"
+                                onClick={() =>
+                                  onOpenPdf?.(
+                                    lc.recording_url && lc.recording_url.startsWith('internal-lesson://')
+                                      ? {
+                                          id: lc.recording_url.replace('internal-lesson://', ''),
+                                          course_id: lc.course_id || 'general',
+                                          category: 'notes',
+                                          subject: lc.subject,
+                                          title: `${lc.title} Notes`,
+                                          description: `Notes for ${lc.title}`,
+                                          teacher_name: lc.teacher_name,
+                                          file_url: '',
+                                          video_url: '',
+                                          thumbnail_url: lc.thumbnail_url || '',
+                                          duration_seconds: 0,
+                                          file_size_label: 'PDF',
+                                          chapter_number: 1,
+                                          content_body: `Live class notes and summary for ${lc.title} (${lc.subject}).`,
+                                          created_at: lc.created_at,
+                                          is_downloaded: 0,
+                                          mime_type: 'application/pdf',
+                                          item_type: 'attached_note',
+                                        }
+                                      : {
+                                          id: `lc_note_${lc.id}`,
+                                          course_id: lc.course_id || 'general',
+                                          category: 'notes',
+                                          subject: lc.subject,
+                                          title: `${lc.title} Notes`,
+                                          description: `Completed class notes for ${lc.title}`,
+                                          teacher_name: lc.teacher_name,
+                                          file_url: lc.recording_url && !lc.recording_url.includes('youtube') && !lc.recording_url.includes('drive') ? lc.recording_url : '',
+                                          video_url: '',
+                                          thumbnail_url: lc.thumbnail_url || '',
+                                          duration_seconds: 0,
+                                          file_size_label: 'PDF',
+                                          chapter_number: 1,
+                                          content_body: `Completed live class summary and notes for ${lc.title} (${lc.subject}).`,
+                                          created_at: lc.created_at,
+                                          is_downloaded: 0,
+                                          mime_type: 'application/pdf',
+                                          item_type: 'attached_note',
+                                        }
+                                  )
+                                }
+                                className="min-h-[42px] px-4 rounded-xl bg-slate-100 dark:bg-slate-800 text-[#0A192F] dark:text-white border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-2 hover:bg-amber-400 hover:text-[#0A192F] hover:border-amber-400 dark:hover:bg-amber-400 dark:hover:text-[#0A192F] transition whitespace-nowrap"
+                              >
+                                <FileText className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                                <span>Notes</span>
+                              </button>
+                              <button
+                                type="button"
                                 disabled={Boolean(dlProg)}
                                 onClick={() => handleDownloadCompletedNotes(lc)}
-                                className="min-h-[42px] px-4 rounded-xl bg-slate-100 dark:bg-slate-800 text-[#0A192F] dark:text-white border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-2 hover:bg-amber-400 hover:text-[#0A192F] hover:border-amber-400 dark:hover:bg-amber-400 dark:hover:text-[#0A192F] transition disabled:opacity-60 whitespace-nowrap"
+                                aria-label={`Download ${lc.title} notes`}
+                                title="Download Notes"
+                                className="min-h-[42px] min-w-[42px] px-3 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold inline-flex items-center justify-center hover:bg-amber-300 transition disabled:opacity-60"
                               >
                                 {dlProg ? (
-                                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
                                 ) : (
-                                  <Download className="w-3.5 h-3.5 shrink-0" />
+                                  <Download className="w-4 h-4 shrink-0" />
                                 )}
-                                <span>{dlProg ? `${dlProg.percent ?? 0}%` : 'Notes'}</span>
                               </button>
                             </div>
                           )}

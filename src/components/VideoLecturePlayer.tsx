@@ -517,12 +517,29 @@ export const VideoLecturePlayer: React.FC<VideoLecturePlayerProps> = ({
                   <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
+                      onClick={() =>
+                        onOpenMaterial({
+                          ...lecture,
+                          id: lecture.attached_note_id || `note_${lecture.id}`,
+                          title: lecture.attached_note_title || `${lecture.title} Notes`,
+                          file_url: lecture.attached_note_file_url || '',
+                          category: 'notes',
+                          item_type: 'attached_note',
+                        })
+                      }
+                      className="min-h-[40px] px-4 rounded-xl bg-[#0A192F] text-white text-xs font-bold inline-flex items-center gap-1.5 hover:bg-[#112240] transition"
+                    >
+                      <FileText className="w-4 h-4 text-amber-400 shrink-0" />
+                      <span>Open Notes</span>
+                    </button>
+                    <button
+                      type="button"
                       disabled={Boolean(noteProgress)}
                       onClick={handleDownloadAttachedNotes}
-                      className="min-h-[40px] px-4 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-bold inline-flex items-center gap-1.5 hover:bg-[#112240] transition disabled:opacity-60"
+                      className="min-h-[40px] px-3.5 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold inline-flex items-center gap-1.5 hover:bg-amber-300 transition disabled:opacity-60"
                     >
                       {noteProgress ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
-                      <span>{noteProgress ? `${noteProgress.percent ?? 0}%` : 'Download Notes'}</span>
+                      <span>{noteProgress ? `${noteProgress.percent ?? 0}%` : 'Download'}</span>
                     </button>
                   </div>
                 )}
@@ -562,31 +579,39 @@ export const VideoLecturePlayer: React.FC<VideoLecturePlayerProps> = ({
             ) : (
               <div className="grid sm:grid-cols-2 gap-3">
                 {relatedMaterials.map((mat) => {
-                  const isNoteMat = mat.category === 'notes';
                   const isBusy = relatedDlId === mat.id;
                   return (
-                    <button
+                    <div
                       key={mat.id}
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => (isNoteMat ? void handleDownloadRelatedNote(mat) : onOpenMaterial(mat))}
-                      className="min-w-0 w-full text-left bg-white dark:bg-slate-900 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 hover:border-[#0A192F] dark:hover:border-amber-400 transition flex items-center gap-3 disabled:opacity-60"
+                      className="min-w-0 w-full bg-white dark:bg-slate-900 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 hover:border-[#0A192F] dark:hover:border-amber-400 transition flex items-center gap-2.5"
                     >
-                      <div className="w-10 h-10 rounded-lg bg-[#0A192F]/5 dark:bg-slate-800 text-[#0A192F] dark:text-amber-400 flex items-center justify-center shrink-0">
-                        {isNoteMat ? (
-                          isBusy ? <Loader2 className="w-5 h-5 animate-spin" /> : <Download className="w-5 h-5" />
-                        ) : (
+                      <button
+                        type="button"
+                        onClick={() => onOpenMaterial(mat)}
+                        className="min-w-0 flex-1 text-left flex items-center gap-3"
+                      >
+                        <div className="w-10 h-10 rounded-lg bg-[#0A192F]/5 dark:bg-slate-800 text-[#0A192F] dark:text-amber-400 flex items-center justify-center shrink-0">
                           <FileText className="w-5 h-5" />
-                        )}
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="text-xs font-semibold text-[#0A192F] dark:text-white truncate">{mat.title}</div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-                          {isNoteMat ? (isBusy ? 'Downloading notes...' : 'Download Notes') : mat.category.toUpperCase()}
-                          {mat.file_size_label ? ` · ${mat.file_size_label}` : ''}
                         </div>
-                      </div>
-                    </button>
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-semibold text-[#0A192F] dark:text-white truncate">{mat.title}</div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                            {mat.category.toUpperCase()} · Open
+                            {mat.file_size_label ? ` · ${mat.file_size_label}` : ''}
+                          </div>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleDownloadRelatedNote(mat)}
+                        aria-label={`Download ${mat.title}`}
+                        title="Download"
+                        className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg bg-amber-400 text-[#0A192F] hover:bg-amber-300 transition shrink-0 disabled:opacity-60"
+                      >
+                        {isBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+                      </button>
+                    </div>
                   );
                 })}
               </div>

@@ -2,6 +2,7 @@ package edu.primestudy.class10.v2;
 
 import android.Manifest;
 import android.app.AlarmManager;
+import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
@@ -46,7 +47,7 @@ public class NotificationSyncJobService extends JobService {
   public static final String KEY_SUPABASE_API_KEY = "supabase_api_key_v1";
   public static final String NOTIF_CHANNEL_ID = "prime_study_alerts";
   public static final String NOTIF_CHANNEL_NAME = "Prime Study Alerts";
-  private static final long ALARM_INTERVAL_MS = 60L * 1000L;
+  private static final long ALARM_INTERVAL_MS = 90L * 1000L;
   private static final String DEFAULT_BATCH_API_URL =
     "https://hpcjpczhqjsmygjuexzq.supabase.co/functions/v1/batch-api";
   private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor();
@@ -66,8 +67,23 @@ public class NotificationSyncJobService extends JobService {
       }
       PendingIntent pendingIntent = PendingIntent.getBroadcast(appContext, ALARM_REQUEST_CODE, alarmIntent, flags);
       long triggerAt = SystemClock.elapsedRealtime() + ALARM_INTERVAL_MS;
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        if (am.canScheduleExactAlarms()) {
+          try {
+            am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pendingIntent);
+            return;
+          } catch (SecurityException ignored) {
+            // fall back to inexact allow-while-idle alarm
+          }
+        }
         am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pendingIntent);
+      } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        try {
+          am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pendingIntent);
+        } catch (SecurityException ignored) {
+          am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pendingIntent);
+        }
       } else {
         am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pendingIntent);
       }
@@ -80,17 +96,24 @@ public class NotificationSyncJobService extends JobService {
     if (context == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return;
     try {
       JobScheduler scheduler = (JobScheduler) context.getSystemService(Context.JOB_SCHEDULER_SERVICE);
-      if (scheduler == null) return;
-      ComponentName component = new ComponentName(context, NotificationSyncJobService.class);
-      JobInfo.Builder builder = new JobInfo.Builder(JOB_ID, component)
-        .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-        .setPersisted(true);
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-        builder.setPeriodic(15L * 60L * 1000L, 5L * 60L * 1000L);
-      } else {
-        builder.setPeriodic(15L * 60L * 1000L);
+      if (scheduler != null) {
+        boolean alreadyPending = false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+          alreadyPending = scheduler.getPendingJob(JOB_ID) != null;
+        }
+        if (!alreadyPending) {
+          ComponentName component = new ComponentName(context, NotificationSyncJobService.class);
+          JobInfo.Builder builder = new JobInfo.Builder(JOB_ID, component)
+            .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+            .setPersisted(true);
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            builder.setPeriodic(15L * 60L * 1000L, 5L * 60L * 1000L);
+          } else {
+            builder.setPeriodic(15L * 60L * 1000L);
+          }
+          scheduler.schedule(builder.build());
+        }
       }
-      scheduler.schedule(builder.build());
     } catch (Exception ignored) {
       // ignore scheduler restriction on specific OEM ROMs
     }
@@ -118,8 +141,18 @@ public class NotificationSyncJobService extends JobService {
 
   private static boolean canPostNotifications(Context context) {
     if (Build.VERSION.SDK_INT >= 33) {
-      return ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
-        == PackageManager.PERMISSION_GRANTED;
+      if (
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
+          != PackageManager.PERMISSION_GRANTED
+      ) {
+        return false;
+      }
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+      NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+      if (nm != null && !nm.areNotificationsEnabled()) {
+        return false;
+      }
     }
     return true;
   }
@@ -136,6 +169,8 @@ public class NotificationSyncJobService extends JobService {
         channel.setDescription("Live classes, test schedules, broadcasts, and study updates from Prime Study.");
         channel.enableLights(true);
         channel.enableVibration(true);
+        channel.setShowBadge(true);
+        channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
         nm.createNotificationChannel(channel);
       }
     }
@@ -151,7 +186,7 @@ public class NotificationSyncJobService extends JobService {
       if (pm != null) {
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PrimeStudy:NotificationPoll");
         wakeLock.setReferenceCounted(false);
-        wakeLock.acquire(15L * 1000L);
+        wakeLock.acquire(20L * 1000L);
       }
 
       SharedPreferences configPrefs = context.getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
@@ -166,8 +201,8 @@ public class NotificationSyncJobService extends JobService {
       URL url = new URL(targetUrl);
       conn = (HttpURLConnection) url.openConnection();
       conn.setRequestMethod("POST");
-      conn.setConnectTimeout(8000);
-      conn.setReadTimeout(10000);
+      conn.setConnectTimeout(10000);
+      conn.setReadTimeout(12000);
       conn.setDoOutput(true);
       conn.setRequestProperty("Content-Type", "application/json");
       conn.setRequestProperty("Accept", "application/json");
@@ -237,7 +272,6 @@ public class NotificationSyncJobService extends JobService {
 
       if (toDeliver.isEmpty()) return;
 
-      // Sort newest first by created_at and cap burst delivery to 5 recent unseen alerts
       Collections.sort(toDeliver, (a, b) -> {
         String ca = a.optString("created_at", "");
         String cb = b.optString("created_at", "");
@@ -322,6 +356,8 @@ public class NotificationSyncJobService extends JobService {
       .setContentText(safeBody)
       .setStyle(new NotificationCompat.BigTextStyle().bigText(safeBody))
       .setPriority(NotificationCompat.PRIORITY_HIGH)
+      .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+      .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
       .setDefaults(NotificationCompat.DEFAULT_ALL)
       .setAutoCancel(true)
       .setContentIntent(contentIntent);
@@ -337,6 +373,7 @@ public class NotificationSyncJobService extends JobService {
     final Context appContext = getApplicationContext();
     EXECUTOR.execute(() -> {
       try {
+        schedulePeriodicAlarm(appContext);
         pollAndDispatchNotifications(appContext);
       } finally {
         jobFinished(params, false);

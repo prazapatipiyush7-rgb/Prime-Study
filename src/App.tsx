@@ -78,9 +78,23 @@ import {
   TestSummary,
   User,
 } from './types';
-import { AlertCircle, ArrowLeft, BellRing, Download, Eye, HardDrive, Lock, LogOut, Plus, RefreshCw, ShieldCheck, X } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowLeft,
+  BellRing,
+  Download,
+  Eye,
+  HardDrive,
+  Lock,
+  LogOut,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
+  X,
+} from 'lucide-react';
 
 const CACHED_USER_KEY = 'prime_study_cached_user';
+const CACHED_COURSES_KEY = 'prime_study_cached_courses';
 const TESTING_MODE_KEY = 'prime_study_admin_testing_mode';
 const TESTING_UNLOCKED_KEY = 'prime_study_admin_testing_unlocked';
 const SHOWN_TRAY_NOTIFS_KEY = 'prime_study_shown_tray_notifs_v1';
@@ -125,6 +139,29 @@ function loadCachedUser(): User | null {
     return JSON.parse(raw) as User;
   } catch {
     return null;
+  }
+}
+
+function persistCachedCourses(list: Course[]) {
+  try {
+    if (!list || list.length === 0) {
+      localStorage.removeItem(CACHED_COURSES_KEY);
+    } else {
+      localStorage.setItem(CACHED_COURSES_KEY, JSON.stringify(list));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function loadCachedCourses(): Course[] {
+  try {
+    const raw = localStorage.getItem(CACHED_COURSES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as Course[]) : [];
+  } catch {
+    return [];
   }
 }
 
@@ -204,7 +241,8 @@ export default function App() {
     }
   });
 
-  const [courses, setCourses] = useState<Course[]>([]);
+  const [courses, setCourses] = useState<Course[]>(loadCachedCourses);
+  const [coursesLoaded, setCoursesLoaded] = useState<boolean>(() => loadCachedCourses().length > 0);
   const [folders, setFolders] = useState<FolderItem[]>([]);
   const [materials, setMaterials] = useState<StudyMaterial[]>([]);
   const [tests, setTests] = useState<TestSummary[]>([]);
@@ -216,6 +254,7 @@ export default function App() {
 
   const [activeLecture, setActiveLecture] = useState<StudyMaterial | null>(null);
   const [activePdf, setActivePdf] = useState<StudyMaterial | null>(null);
+  const [isExamLocked, setIsExamLocked] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
 
@@ -245,6 +284,7 @@ export default function App() {
     updateModalOpen: false,
     isForceUpdateLocked: false,
     isAccountSuspended: false,
+    isExamLocked: false,
   });
 
   screenRef.current = screen;
@@ -261,6 +301,7 @@ export default function App() {
     updateModalOpen,
     isForceUpdateLocked: Boolean(updateModalOpen && availableUpdate?.force_update),
     isAccountSuspended: Boolean(suspendedNotice),
+    isExamLocked,
   };
 
   const isRealAdmin = Boolean(user && user.role === 'admin');
@@ -304,6 +345,7 @@ export default function App() {
       await clearDeviceSessionToken().catch(() => {});
       await clearAuthSessionToken().catch(() => {});
       persistCachedUser(null);
+      persistCachedCourses([]);
       try {
         localStorage.removeItem(TESTING_MODE_KEY);
       } catch {
@@ -312,6 +354,8 @@ export default function App() {
       setStudentTestingMode(false);
       setAuthToken(null);
       setUser(null);
+      setCourses([]);
+      setCoursesLoaded(false);
       setActiveLecture(null);
       setActivePdf(null);
       setAccessModalOpen(false);
@@ -352,6 +396,8 @@ export default function App() {
         apiRequest<{ summary: ProgressSummary; continueLearning: StudyMaterial[] }>(`/api/progress${qs}`),
       ]);
       setCourses(coursesRes.courses);
+      persistCachedCourses(coursesRes.courses);
+      setCoursesLoaded(true);
       if (Array.isArray(foldersRes.folders)) {
         setFolders(foldersRes.folders);
         void saveOfflineFoldersSnapshot('all_folders', foldersRes.folders).catch(() => {});
@@ -502,9 +548,15 @@ export default function App() {
 
   useEffect(() => {
     if (!user) return;
-    if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+    let lastPushSyncAt = 0;
+    const ensurePushSynced = () => {
+      if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+      const now = Date.now();
+      if (now - lastPushSyncAt < 3 * 60 * 1000) return;
+      lastPushSyncAt = now;
       void subscribeToWebPush();
-    }
+    };
+    ensurePushSynced();
 
     const openTargetFromPayload = (payload: { targetScreen?: string; targetId?: string }) => {
       const tScreen = payload.targetScreen || '';
@@ -527,6 +579,29 @@ export default function App() {
         setScreen({ name: 'home' });
       }
     };
+
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const urlTargetScreen = params.get('targetScreen') || '';
+      const urlTargetId = params.get('targetId') || '';
+      if (urlTargetScreen) {
+        openTargetFromPayload({ targetScreen: urlTargetScreen, targetId: urlTargetId });
+        params.delete('targetScreen');
+        params.delete('targetId');
+        const nextSearch = params.toString();
+        const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+        window.history.replaceState(null, '', nextUrl);
+      }
+    } catch {
+      // ignore invalid search params
+    }
+
+    const onVisibilityPushSync = () => {
+      if (document.visibilityState === 'visible') {
+        ensurePushSynced();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityPushSync);
 
     const onNativeNotifOpen = (evt: Event) => {
       const custom = evt as CustomEvent<{ targetScreen?: string; targetId?: string }>;
@@ -551,12 +626,14 @@ export default function App() {
       };
       navigator.serviceWorker.addEventListener('message', onSwMessage);
       return () => {
+        document.removeEventListener('visibilitychange', onVisibilityPushSync);
         window.removeEventListener('prime-study-notification-open', onNativeNotifOpen);
         navigator.serviceWorker.removeEventListener('message', onSwMessage);
       };
     }
 
     return () => {
+      document.removeEventListener('visibilitychange', onVisibilityPushSync);
       window.removeEventListener('prime-study-notification-open', onNativeNotifOpen);
     };
   }, [user?.id]);
@@ -821,8 +898,6 @@ export default function App() {
         return 'Taking / Viewing Tests';
       case 'live_classes':
         return 'Viewing Live Classes';
-      case 'downloads':
-        return 'Viewing Downloads';
       case 'profile':
       case 'edit_profile':
         return 'Viewing Profile';
@@ -917,7 +992,7 @@ export default function App() {
   // Smart back button navigation & exit confirmation (Browser Popstate + Android Hardware Back)
   const handleBackNavigation = useCallback(() => {
     const overlays = overlayStateRef.current;
-    if (overlays.isAccountSuspended || overlays.isForceUpdateLocked) {
+    if (overlays.isAccountSuspended || overlays.isForceUpdateLocked || overlays.isExamLocked) {
       return;
     }
     if (overlays.updateModalOpen) {
@@ -1108,6 +1183,7 @@ export default function App() {
       ]);
     } finally {
       persistCachedUser(null);
+      persistCachedCourses([]);
       try {
         localStorage.removeItem(TESTING_MODE_KEY);
         localStorage.removeItem(TESTING_UNLOCKED_KEY);
@@ -1118,6 +1194,8 @@ export default function App() {
       setStudentTestingMode(false);
       setAuthToken(null);
       setUser(null);
+      setCourses([]);
+      setCoursesLoaded(false);
       setSessionNotice(null);
       setSuspendedNotice(null);
       setSuspendedMobile(null);
@@ -1251,6 +1329,7 @@ export default function App() {
     setAdminInitialLiveClassId(undefined);
     setAdminInitialCategory(undefined);
     setAdminInitialCourseId(undefined);
+    setAdminInitialFolderId(undefined);
     if (studentTestingMode) {
       handleToggleStudentTestingMode(false);
     }
@@ -1264,737 +1343,576 @@ export default function App() {
 
   const openAdminTestWithTest = (test: TestSummary) => {
     if (!isRealAdmin) return;
-    setAdminInitialTestId(test.id);
     setAdminInitialMaterialId(undefined);
+    setAdminInitialTestId(test.id);
     setAdminInitialLiveClassId(undefined);
+    setAdminInitialCategory(undefined);
+    setAdminInitialCourseId(undefined);
+    setAdminInitialFolderId(undefined);
     if (studentTestingMode) {
       handleToggleStudentTestingMode(false);
     }
     setScreen({ name: 'admin', initialTab: 'tests' });
   };
 
-  const handleDeleteTestFromView = async (testId: string) => {
-    await apiRequest(`/api/admin/tests/${testId}`, { method: 'DELETE' });
+  const handleDeleteTestFromSection = async (id: string) => {
+    await apiRequest(`/api/admin/tests/${id}`, { method: 'DELETE' });
     await loadDashboardData(true);
   };
 
   const openAdminLiveClassWithClass = (lc: LiveClassItem) => {
     if (!isRealAdmin) return;
-    setAdminInitialLiveClassId(lc.id);
     setAdminInitialMaterialId(undefined);
     setAdminInitialTestId(undefined);
+    setAdminInitialLiveClassId(lc.id);
+    setAdminInitialCategory(undefined);
+    setAdminInitialCourseId(undefined);
+    setAdminInitialFolderId(undefined);
     if (studentTestingMode) {
       handleToggleStudentTestingMode(false);
     }
     setScreen({ name: 'admin', initialTab: 'live' });
   };
 
-  const handleDeleteLiveClassFromView = async (lcId: string) => {
-    try {
-      await apiRequest(`/api/admin/live-classes/${lcId}`, { method: 'DELETE' });
-      await loadDashboardData(true);
-    } catch (err) {
-      console.error(err);
-    }
-  };
-
-  const handleGrantFirstTimePerms = async () => {
-    setGrantingPerms(true);
-    try {
-      const nativeBefore = getNativeAndroidPermissions();
-      let notifPerm: NotificationPermission | 'unsupported' = 'denied';
-      if (nativeBefore) {
-        const nativeAfter = await requestNativeAndroidPermissions().catch(() => null);
-        notifPerm = nativeAfter?.notifications === 'granted' ? 'granted' : 'denied';
-      } else {
-        await requestPersistentDeviceStorage().catch(() => 'denied');
-        notifPerm = await requestNotificationPermission().catch(() => 'denied' as const);
-      }
-      if (notifPerm === 'granted') {
-        await subscribeToWebPush().catch(() => false);
-        sendBrowserNotification(
-          'Prime Study Notifications Enabled',
-          'Live classes, tests, and study announcements will appear right here in your status bar.'
-        );
-      }
-    } finally {
-      permsPromptedThisLaunchRef.current = true;
-      setGrantingPerms(false);
-      setShowFirstTimePermsModal(false);
-    }
-  };
-
-  const handleDismissFirstTimePerms = () => {
-    permsPromptedThisLaunchRef.current = true;
-    setShowFirstTimePermsModal(false);
+  const handleDeleteLiveClassFromSection = async (id: string) => {
+    await apiRequest(`/api/admin/live-classes/${id}`, { method: 'DELETE' });
+    await loadDashboardData(true);
   };
 
   const handleCheckForUpdates = async () => {
-    if (!isOnline) {
-      setUpdateCheckMessage('You are offline. Connect to the internet to check for updates.');
-      return;
-    }
+    if (checkingForUpdate) return;
     setCheckingForUpdate(true);
     setUpdateCheckMessage(null);
     try {
       const res = await fetchLatestAppUpdate({ forceRefresh: true });
       const remote = res.update;
-      if (
-        remote &&
-        remote.enable_popup &&
-        compareAppVersions(remote.version, CURRENT_APP_VERSION) > 0
-      ) {
+      if (remote && remote.enable_popup && compareAppVersions(remote.version, CURRENT_APP_VERSION) > 0) {
         setAvailableUpdate(remote);
         setUpdateModalOpen(true);
         setUpdateCheckMessage(`Update v${remote.version} is available!`);
       } else {
-        setAvailableUpdate(null);
-        setUpdateModalOpen(false);
         setUpdateCheckMessage(`You are on the latest version (v${CURRENT_APP_VERSION}).`);
       }
-    } catch {
-      setUpdateCheckMessage('Unable to check for updates right now. Please try again.');
+    } catch (err) {
+      setUpdateCheckMessage(err instanceof Error ? err.message : 'Unable to check for updates.');
     } finally {
       setCheckingForUpdate(false);
     }
   };
 
-  const offlineOverlay =
-    !isOnline && screen.name !== 'downloads' ? (
-      <div
-        className="fixed inset-0 z-[100] bg-[#0A192F]/98 backdrop-blur-sm text-white flex flex-col items-center justify-center gap-6 px-6 py-10 text-center select-none animate-fadeIn"
-        role="alertdialog"
-        aria-modal="true"
-        aria-labelledby="offline-title"
-      >
-        <div className="animate-scaleIn">
-          <BrandMark size="splash" />
-        </div>
-        <div className="space-y-2 max-w-md animate-slideUp">
-          <h1 id="offline-title" className="font-display text-2xl sm:text-3xl font-bold text-white">
-            No Internet Connection
-          </h1>
-          <p className="text-sm text-slate-300 leading-relaxed">
-            {user
-              ? 'You are currently offline. Online classes and batch content are paused until your connection returns, but you can still open your downloaded study materials.'
-              : 'No Internet Connection. Please check your network and try again.'}
-          </p>
-        </div>
-        <div className="flex flex-col sm:flex-row items-center gap-3 w-full max-w-sm">
-          {user && (
-            <button
-              type="button"
-              onClick={() => setScreen({ name: 'downloads' })}
-              className="w-full sm:flex-1 min-h-[48px] px-5 rounded-2xl bg-amber-400 text-[#0A192F] font-bold text-sm flex items-center justify-center gap-2 hover:bg-amber-300 transition shadow-xl"
-            >
-              <Download className="w-4 h-4 shrink-0" />
-              <span>Open My Downloads</span>
-            </button>
-          )}
-          <button
-            type="button"
-            disabled={isChecking}
-            onClick={() => void retryConnection()}
-            className={`${user ? 'w-full sm:w-auto bg-white/10 text-white hover:bg-white/20 border border-white/15' : 'bg-amber-400 text-[#0A192F] hover:bg-amber-300 shadow-xl'} min-h-[48px] px-7 rounded-2xl font-bold text-sm flex items-center justify-center gap-2.5 transition disabled:opacity-70`}
-          >
-            <RefreshCw className={`w-4 h-4 shrink-0 ${isChecking ? 'animate-spin' : ''}`} />
-            <span>{isChecking ? 'Checking...' : 'Retry'}</span>
-          </button>
-        </div>
-      </div>
-    ) : null;
+  const handleGrantPermissions = async () => {
+    if (grantingPerms) return;
+    setGrantingPerms(true);
+    permsPromptedThisLaunchRef.current = true;
+    try {
+      const native = getNativeAndroidPermissions();
+      if (native) {
+        requestNativeAndroidPermissions();
+      } else {
+        await Promise.allSettled([
+          requestNotificationPermission(),
+          requestPersistentDeviceStorage(),
+        ]);
+        if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+          await subscribeToWebPush().catch(() => {});
+        }
+      }
+    } finally {
+      setGrantingPerms(false);
+      setShowFirstTimePermsModal(false);
+    }
+  };
 
-  const firstTimePermsModal = showFirstTimePermsModal ? (
-    <div
-      className="fixed inset-0 z-[110] bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 animate-fadeIn"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="first-time-perms-title"
-    >
-      <div className="w-full max-w-sm bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden animate-scaleIn">
-        <div className="bg-[#0A192F] text-white px-5 py-4 flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-amber-400/15 border border-amber-400/40 flex items-center justify-center shrink-0">
-            <ShieldCheck className="w-5 h-5 text-amber-400" />
-          </div>
-          <div>
-            <h2 id="first-time-perms-title" className="font-display text-base font-bold">
-              Enable App Permissions
-            </h2>
-            <p className="text-[11px] text-amber-300">Required for saving downloads &amp; status bar alerts</p>
-          </div>
-        </div>
-        <div className="p-5 space-y-4">
-          <div className="space-y-3 text-xs text-slate-600 dark:text-slate-300">
-            <div className="flex items-start gap-2.5 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
-              <HardDrive className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
-              <div>
-                <div className="font-bold text-[#0A192F] dark:text-white">Device Storage Access</div>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                  Save downloaded lectures, classes, DPPs, and PDFs directly into your phone&apos;s Downloads storage for offline access.
-                </p>
-              </div>
-            </div>
-            <div className="flex items-start gap-2.5 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
-              <BellRing className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
-              <div>
-                <div className="font-bold text-[#0A192F] dark:text-white">Push Notifications</div>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                  Receive live class, test, and broadcast notifications directly in your phone&apos;s notification tray.
-                </p>
-              </div>
-            </div>
-          </div>
-          <div className="flex items-center gap-2.5">
-            <button
-              type="button"
-              onClick={handleDismissFirstTimePerms}
-              disabled={grantingPerms}
-              className="flex-1 min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition"
-            >
-              Not Now
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleGrantFirstTimePerms()}
-              disabled={grantingPerms}
-              className="flex-[1.4] min-h-[44px] rounded-xl bg-[#0A192F] dark:bg-amber-400 text-amber-400 dark:text-[#0A192F] text-xs font-bold hover:bg-[#112240] dark:hover:bg-amber-300 transition disabled:opacity-60"
-            >
-              {grantingPerms ? 'Requesting...' : 'Allow Storage & Notifications'}
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-  ) : null;
-
-  const handleCheckSuspensionStatus = async () => {
+  const handleRecheckSuspension = async () => {
+    const mobileToCheck = suspendedMobile || user?.mobile;
+    if (!mobileToCheck || checkingSuspension) return;
     setCheckingSuspension(true);
     setSuspensionCheckFeedback(null);
     try {
-      const targetMobile = user?.mobile || suspendedMobile || '';
-      if (user) {
-        const res = await apiRequest<{ ok?: boolean; valid?: boolean; user?: User }>('/api/auth/session-check');
-        if (res.user && res.user.isActive !== false) {
-          setSuspendedNotice(null);
-          setSuspendedMobile(null);
-          setSuspensionCheckFeedback(null);
-          setUser(res.user);
-          persistCachedUser(res.user);
+      const res = await apiRequest<{ isActive: boolean }>('/api/auth/check-suspension', {
+        method: 'POST',
+        body: JSON.stringify({ mobile: mobileToCheck }),
+      });
+      if (res.isActive) {
+        setSuspendedNotice(null);
+        setSuspensionCheckFeedback(null);
+        if (user) {
+          const updated = { ...user, isActive: true };
+          setUser(updated);
+          persistCachedUser(updated);
           void loadDashboardData(true);
-          return;
         }
-        setSuspensionCheckFeedback('Your account is still suspended. Please contact your administrator.');
-      } else if (targetMobile) {
-        const res = await apiRequest<{ isActive: boolean }>('/api/auth/check-suspension', {
-          method: 'POST',
-          body: JSON.stringify({ mobile: targetMobile }),
-        });
-        if (res.isActive) {
-          setSuspendedNotice(null);
-          setSuspendedMobile(null);
-          setSuspensionCheckFeedback(null);
-          try {
-            const meRes = await apiRequest<{ user: User; token?: string }>('/api/auth/me');
-            if (meRes.token) {
-              setAuthToken(meRes.token);
-              await saveAuthSessionToken(meRes.token).catch(() => {});
-            }
-            if (meRes.user.activeSessionToken) {
-              await saveDeviceSessionToken(meRes.user.activeSessionToken).catch(() => {});
-            }
-            setUser(meRes.user);
-            persistCachedUser(meRes.user);
-            void loadDashboardData(true);
-          } catch {
-            // Re-activated user can now sign in cleanly on AuthScreen
-          }
-          return;
-        }
-        setSuspensionCheckFeedback('Your account is still suspended. Please contact your administrator.');
       } else {
-        setSuspensionCheckFeedback('Please contact your administrator to reactivate your account.');
+        setSuspensionCheckFeedback('Account is still suspended by administrator.');
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (/suspended|disabled/i.test(msg)) {
-        setSuspensionCheckFeedback('Your account is still suspended. Please contact your administrator.');
-      } else {
-        setSuspensionCheckFeedback(msg || 'Unable to verify account status right now.');
-      }
+      setSuspensionCheckFeedback(err instanceof Error ? err.message : 'Unable to recheck status.');
     } finally {
       setCheckingSuspension(false);
     }
   };
 
-  const accountSuspendedModal =
-    suspendedNotice && user?.role !== 'admin' ? (
-      <div
-        className="fixed inset-0 z-[200] bg-[#0A192F]/95 backdrop-blur-sm flex items-center justify-center p-4 animate-fadeIn select-none"
-        role="alertdialog"
-        aria-modal="true"
-        aria-labelledby="account-suspended-title"
-    >
-      <div className="w-full max-w-sm bg-white dark:bg-slate-900 rounded-2xl border border-red-200 dark:border-red-900/70 shadow-2xl overflow-hidden animate-scaleIn">
-        <div className="bg-red-700 text-white px-5 py-4 flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-white/15 border border-white/25 flex items-center justify-center shrink-0">
-            <Lock className="w-5 h-5 text-white" />
-          </div>
-          <div className="min-w-0">
-            <h2 id="account-suspended-title" className="font-display text-base font-bold">
-              Account Suspended
-            </h2>
-            <p className="text-[11px] text-red-100 truncate">
-              {user?.fullName ? `${user.fullName} · ${user.mobile}` : suspendedMobile || 'Access Restricted'}
-            </p>
-          </div>
-        </div>
-        <div className="p-5 space-y-4">
-          <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 leading-relaxed break-words">
-            {suspendedNotice}
-          </p>
-          <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-            You cannot access lectures, notes, DPPs, tests, or live classes while your account is suspended. Once your administrator reactivates your account, tap &ldquo;Check Account Status&rdquo; below to continue.
-          </p>
-          {suspensionCheckFeedback && (
-            <div className="rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 px-3 py-2 text-[11px] font-medium text-amber-800 dark:text-amber-200">
-              {suspensionCheckFeedback}
-            </div>
-          )}
-          <div className="flex flex-col gap-2.5 pt-1">
-            <button
-              type="button"
-              disabled={checkingSuspension}
-              onClick={() => void handleCheckSuspensionStatus()}
-              className="w-full min-h-[44px] rounded-xl bg-[#0A192F] dark:bg-amber-400 text-amber-400 dark:text-[#0A192F] text-xs font-bold flex items-center justify-center gap-2 hover:bg-[#112240] dark:hover:bg-amber-300 transition disabled:opacity-60"
-            >
-              <RefreshCw className={`w-4 h-4 shrink-0 ${checkingSuspension ? 'animate-spin' : ''}`} />
-              <span>{checkingSuspension ? 'Checking Status...' : 'Check Account Status'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (user) {
-                  void executeLogout();
-                } else {
-                  setSuspendedNotice(null);
-                  setSuspendedMobile(null);
-                  setSuspensionCheckFeedback(null);
-                }
-              }}
-              className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition"
-            >
-              {user ? 'Sign Out' : 'Back to Sign In'}
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-  ) : null;
-
   if (authChecking) {
     return (
-      <>
-        {offlineOverlay}
-        <div className="min-h-screen bg-[#0A192F] text-white flex flex-col items-center justify-center gap-5 px-6 py-8 animate-fadeIn">
-          <div className="animate-scaleIn">
-            <BrandMark size="splash" />
-          </div>
-          <div className="w-7 h-7 rounded-full border-2 border-amber-400 border-t-transparent animate-spin" />
-          <div className="font-display text-sm font-semibold text-amber-400">Loading Prime Study...</div>
-        </div>
-      </>
+      <div className="min-h-screen bg-[#0A192F] text-white flex flex-col items-center justify-center p-6">
+        <BrandMark size="splash" />
+        <h1 className="font-display text-2xl font-bold mt-4 tracking-tight">Prime Study</h1>
+        <p className="text-xs text-amber-400 mt-1 font-medium">Class 10th Learning Platform</p>
+        <div className="mt-6 w-8 h-8 rounded-full border-2 border-white/20 border-t-amber-400 animate-spin" />
+      </div>
     );
   }
 
   if (!user) {
     return (
-      <>
-        {offlineOverlay}
-        {firstTimePermsModal}
-        {accountSuspendedModal}
-        <AuthScreen
-          sessionNotice={sessionNotice}
-          onDismissNotice={() => setSessionNotice(null)}
-          onAccountSuspended={(msg, mob) => {
-            setSuspendedMobile(mob || null);
-            setSuspensionCheckFeedback(null);
-            setSuspendedNotice(msg);
-          }}
-          onSuccess={(authenticatedUser, sessionToken) => {
-            const tokenToPersist = sessionToken || authenticatedUser.activeSessionToken;
-            if (tokenToPersist) {
-              void saveDeviceSessionToken(tokenToPersist).catch(() => {});
-            }
-            setSessionNotice(null);
-            setSuspendedNotice(null);
-            setSuspendedMobile(null);
-            setSuspensionCheckFeedback(null);
-            setUser(authenticatedUser);
-            persistCachedUser(authenticatedUser);
-            setScreen(
-              authenticatedUser.role === 'admin' ? { name: 'admin', initialTab: 'content' } : { name: 'home' }
-            );
-          }}
-        />
-      </>
+      <AuthScreen
+        sessionNotice={sessionNotice}
+        onDismissNotice={() => setSessionNotice(null)}
+        onAccountSuspended={(msg, mobile) => {
+          setSuspendedNotice(msg);
+          if (mobile) setSuspendedMobile(mobile);
+        }}
+        onSuccess={async (loggedInUser, token) => {
+          if (token) {
+            setAuthToken(token);
+            await saveAuthSessionToken(token).catch(() => {});
+          }
+          if (loggedInUser.activeSessionToken) {
+            await saveDeviceSessionToken(loggedInUser.activeSessionToken).catch(() => {});
+          }
+          setUser(loggedInUser);
+          persistCachedUser(loggedInUser);
+          setSessionNotice(null);
+          setSuspendedNotice(null);
+          setScreen({ name: 'home' });
+        }}
+      />
     );
   }
 
-  const isAdmin = effectiveIsAdmin;
-  const effectiveUser: User = isTestingStudent
-    ? {
-        ...user,
-        role: 'student',
-        batchUnlocked: testingUnlocked,
-      }
-    : user;
-  const effectiveCourses: Course[] = isTestingStudent
-    ? courses.map((c) => ({
-        ...c,
-        is_locked: c.has_access_key ? !testingUnlocked : false,
-        access_key: undefined,
-      }))
-    : courses;
-  const primaryCourse = effectiveCourses[0] || null;
-  const activeDashboardCourse =
-    screen.name === 'course_dashboard' && screen.courseId
-      ? effectiveCourses.find((c) => c.id === screen.courseId) || primaryCourse
-      : primaryCourse;
-  const activeCategoryCourse =
-    screen.name === 'study_category' && screen.courseId
-      ? effectiveCourses.find((c) => c.id === screen.courseId) || null
-      : null;
+  if (suspendedNotice && !isRealAdmin) {
+    return (
+      <div className="min-h-screen bg-[#0A192F] text-white flex items-center justify-center p-4">
+        <div className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-slate-200 dark:border-slate-800 text-center">
+          <div className="w-14 h-14 rounded-2xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 flex items-center justify-center text-red-600 mx-auto">
+            <AlertCircle className="w-7 h-7" />
+          </div>
+          <h2 className="font-display text-xl font-bold">Account Suspended</h2>
+          <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">{suspendedNotice}</p>
+          {suspensionCheckFeedback && (
+            <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-300">
+              {suspensionCheckFeedback}
+            </div>
+          )}
+          <div className="flex flex-col sm:flex-row gap-2.5 pt-2">
+            <button
+              type="button"
+              disabled={checkingSuspension}
+              onClick={handleRecheckSuspension}
+              className="flex-1 h-11 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
+            >
+              <RefreshCw className={`w-4 h-4 ${checkingSuspension ? 'animate-spin' : ''}`} />
+              <span>{checkingSuspension ? 'Checking...' : 'Recheck Status'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={executeLogout}
+              className="flex-1 h-11 rounded-xl bg-red-600 text-white text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-red-700"
+            >
+              <LogOut className="w-4 h-4" />
+              <span>Sign Out</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
-  const ebooks = materials.filter((m) => m.category === 'ebooks');
+  const activeCourse = courses[0] || null;
+  const activeCourseId =
+    screen.name === 'course_dashboard' || screen.name === 'study_category' || screen.name === 'tests'
+      ? screen.courseId
+      : undefined;
+  const selectedCourse = activeCourseId
+    ? courses.find((c) => c.id === activeCourseId) || activeCourse
+    : activeCourse;
+
+  const isMainShellScreen =
+    screen.name === 'home' ||
+    screen.name === 'my_library' ||
+    screen.name === 'course_dashboard' ||
+    screen.name === 'study_category' ||
+    screen.name === 'tests' ||
+    screen.name === 'live_classes' ||
+    screen.name === 'profile';
+
+  const showBottomNav =
+    isOnline && isMainShellScreen && !activeLecture && !activePdf && !isExamLocked;
 
   return (
-    <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 transition-colors">
-      {offlineOverlay}
-
-      {isTestingStudent && isOnline && (
-        <div className="relative z-40 bg-amber-400 text-[#0A192F] border-b border-amber-500/40 px-3 sm:px-5 py-2">
-          <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-2 text-xs font-bold">
-            <div className="flex items-center gap-2 min-w-0">
-              <Eye className="w-4 h-4 shrink-0" />
-              <span className="truncate">
-                App Testing Mode · Student View ({testingUnlocked ? 'Unlocked' : 'Locked'})
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => handleChangeTestingUnlocked(!testingUnlocked)}
-                className="px-2.5 py-1 rounded-lg bg-[#0A192F]/10 hover:bg-[#0A192F]/20 text-[#0A192F] font-bold transition"
-              >
-                {testingUnlocked ? 'Test Locked View' : 'Test Unlocked View'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setScreen({ name: 'settings' })}
-                className="px-2.5 py-1 rounded-lg bg-[#0A192F]/10 hover:bg-[#0A192F]/20 text-[#0A192F] font-bold transition"
-              >
-                Settings
-              </button>
-              <button
-                type="button"
-                onClick={() => handleToggleStudentTestingMode(false)}
-                className="px-2.5 py-1 rounded-lg bg-[#0A192F] text-amber-400 hover:bg-[#112240] font-bold transition"
-              >
-                Exit
-              </button>
-            </div>
-          </div>
+    <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+      {isTestingStudent && (
+        <div className="bg-amber-400 text-[#0A192F] px-3 py-1.5 text-[11px] font-bold flex items-center justify-between gap-2 sticky top-0 z-50">
+          <span className="inline-flex items-center gap-1.5 truncate">
+            <Eye className="w-3.5 h-3.5 shrink-0" />
+            <span>Student Testing Mode Active ({testingUnlocked ? 'Unlocked View' : 'Locked View'})</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => handleToggleStudentTestingMode(false)}
+            className="px-2 py-0.5 rounded bg-[#0A192F] text-amber-400 text-[10px] font-bold shrink-0"
+          >
+            Exit Preview
+          </button>
         </div>
       )}
 
-      {isOnline && syncError && screen.name !== 'admin' && (
-        <div className="fixed top-16 left-4 right-4 z-40 max-w-2xl mx-auto rounded-xl bg-red-50 dark:bg-red-950/90 border border-red-300 dark:border-red-800 text-red-900 dark:text-red-100 px-3.5 py-2.5 text-xs shadow-lg flex items-start gap-2.5">
-          <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
-          <div className="flex-1 min-w-0">
-            <div className="font-bold">Cloud Sync Error</div>
-            <div className="text-red-700 dark:text-red-300 break-words">{syncError}</div>
-          </div>
+      {syncError && isOnline && screen.name !== 'admin' && (
+        <div className="bg-red-50 dark:bg-red-950/60 border-b border-red-200 dark:border-red-900 px-4 py-2 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-2">
+          <span className="truncate">{syncError}</span>
           <button
             type="button"
-            onClick={() => void loadDashboardData(true)}
             disabled={isSyncing}
-            className="px-2.5 py-1 rounded-lg bg-red-600 text-white font-semibold flex items-center gap-1 shrink-0 disabled:opacity-60"
+            onClick={() => loadDashboardData(true)}
+            className="px-2.5 py-1 rounded-lg bg-red-600 text-white font-semibold text-[11px] shrink-0"
           >
-            <RefreshCw className={`w-3 h-3 ${isSyncing ? 'animate-spin' : ''}`} />
-            <span>Retry</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setSyncError(null)}
-            aria-label="Dismiss sync error"
-            className="p-1 text-red-400 hover:text-red-700 shrink-0"
-          >
-            <X className="w-3.5 h-3.5" />
+            {isSyncing ? 'Retrying...' : 'Retry'}
           </button>
         </div>
       )}
 
-      {screen.name === 'home' && (
-        <HomeScreen
-          user={effectiveUser}
-          course={primaryCourse}
-          courses={effectiveCourses}
-          progress={progress}
-          continueLearning={continueLearning}
-          announcements={notifications}
-          unreadCount={unreadCount}
-          isAdmin={isAdmin}
-          isBatchUnlocked={hasBatchAccess}
-          onRequestUnlock={(c) => openUnlockModal(c)}
-          onRefresh={() => loadDashboardData(true)}
-          onOpenNotifications={() => setNotifOpen(true)}
-          onOpenDrawer={() => setDrawerOpen(true)}
-          onNavigate={navigateScreen}
-          onPlayLecture={handlePlayLecture}
-          onAddContent={isAdmin ? openAdmin : undefined}
-        />
-      )}
-
-      {screen.name === 'my_library' && (
-        <MyLibraryScreen
-          initialTab={screen.initialTab ?? 0}
-          courses={effectiveCourses}
-          ebooks={ebooks}
-          preloadedFolders={folders}
-          isAdmin={isAdmin}
-          isBatchUnlocked={hasBatchAccess}
-          onRequestUnlock={(c) => openUnlockModal(c)}
-          onRefresh={() => loadDashboardData(true)}
-          onFoldersChanged={() => void loadDashboardData(true)}
-          onBack={() => setScreen({ name: 'home' })}
-          onViewCourse={(courseId) => navigateScreen({ name: 'course_dashboard', courseId })}
-          onOpenEbook={handleOpenPdf}
-          onTestCompleted={() => void loadDashboardData(true)}
-          onAddContent={isAdmin ? openAdmin : undefined}
-        />
-      )}
-
-      {screen.name === 'course_dashboard' && (
-        <CourseDashboardScreen
-          course={activeDashboardCourse}
-          unreadCount={unreadCount}
-          isAdmin={isAdmin}
-          isBatchUnlocked={hasBatchAccess}
-          onRequestUnlock={(c) => openUnlockModal(c)}
-          onRefresh={() => loadDashboardData(true)}
-          onBack={() => setScreen({ name: 'my_library', initialTab: 0 })}
-          onOpenNotifications={() => setNotifOpen(true)}
-          onSelectCategory={(category, title) =>
-            navigateScreen({ name: 'study_category', category, title, courseId: activeDashboardCourse?.id })
-          }
-          onSelectTests={() => navigateScreen({ name: 'tests', courseId: activeDashboardCourse?.id })}
-          onAddContent={
-            isAdmin ? (courseId) => openAdmin('content', { courseId: courseId || activeDashboardCourse?.id }) : undefined
-          }
-        />
-      )}
-
-      {screen.name === 'study_category' && (
-        <StudySectionScreen
-          category={screen.category}
-          title={screen.title}
-          course={activeCategoryCourse}
-          courses={effectiveCourses}
-          materials={materials}
-          preloadedFolders={folders}
-          isAdmin={isAdmin}
-          isBatchUnlocked={hasBatchAccess}
-          onRequestUnlock={(c) => openUnlockModal(c)}
-          onBack={() => setScreen({ name: 'course_dashboard', courseId: screen.courseId })}
-          onPlayLecture={handlePlayLecture}
-          onOpenPdf={handleOpenPdf}
-          onRefresh={() => loadDashboardData(true)}
-          onFoldersChanged={() => void loadDashboardData(true)}
-          onAddContent={
-            isAdmin
-              ? (folderId) => openAdmin('content', { category: screen.category, courseId: screen.courseId, folderId })
-              : undefined
-          }
-          onEditMaterial={isAdmin ? openAdminContentWithMaterial : undefined}
-          onDeleteMaterial={isAdmin ? handleDeleteMaterialFromSection : undefined}
-        />
-      )}
-
-      {screen.name === 'tests' && (
-        <div className="min-h-screen w-full max-w-[100vw] overflow-x-clip bg-slate-50 dark:bg-slate-950 pb-24 animate-fadeIn">
-          <header className="sticky top-0 z-30 bg-[#0A192F] text-white border-b border-white/10">
-            <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
-              <div className="flex items-center gap-3 min-w-0">
-                <button
-                  type="button"
-                  onClick={() => setScreen({ name: 'course_dashboard', courseId: screen.courseId })}
-                  className="min-h-[44px] min-w-[44px] -ml-2 flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
-                >
-                  <ArrowLeft className="w-5 h-5" />
-                </button>
-                <h1 className="font-display text-lg font-bold truncate">Tests</h1>
-              </div>
-              {isAdmin && (
-                <button
-                  type="button"
-                  onClick={() => openAdmin('tests')}
-                  className="min-h-[36px] px-3 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold flex items-center gap-1.5 shrink-0"
-                >
-                  <Plus className="w-3.5 h-3.5 shrink-0" />
-                  <span>Add Test</span>
-                </button>
-              )}
+      {!isOnline && screen.name !== 'downloads' ? (
+        <div className="min-h-screen flex items-center justify-center p-4 bg-slate-50 dark:bg-slate-950">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 max-w-md w-full text-center space-y-4 shadow-lg">
+            <AlertCircle className="w-10 h-10 text-amber-500 mx-auto" />
+            <h2 className="font-display text-lg font-bold text-[#0A192F] dark:text-white">You Are Offline</h2>
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              No internet connection detected. Open your saved offline files or reconnect to continue.
+            </p>
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <button
+                type="button"
+                onClick={() => setScreen({ name: 'downloads' })}
+                className="flex-1 h-11 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold flex items-center justify-center gap-1.5"
+              >
+                <Download className="w-4 h-4" />
+                <span>My Downloads</span>
+              </button>
+              <button
+                type="button"
+                disabled={isChecking}
+                onClick={() => void retryConnection()}
+                className="flex-1 h-11 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold flex items-center justify-center gap-1.5 disabled:opacity-50"
+              >
+                <RefreshCw className={`w-4 h-4 ${isChecking ? 'animate-spin' : ''}`} />
+                <span>{isChecking ? 'Checking...' : 'Retry Connection'}</span>
+              </button>
             </div>
-          </header>
-          <PullToRefresh onRefresh={() => loadDashboardData(true)} mode="window">
-          <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5">
-            <TestsView
-              initialTestId={adminInitialTestId || screen.initialTestId}
-              courses={effectiveCourses}
-              isAdmin={isAdmin}
+          </div>
+        </div>
+      ) : (
+        <>
+          {screen.name === 'home' && (
+            <HomeScreen
+              user={user}
+              course={activeCourse}
+              courses={courses}
+              isCoursesLoading={!coursesLoaded}
+              progress={progress}
+              continueLearning={continueLearning}
+              announcements={notifications}
+              unreadCount={unreadCount}
+              isAdmin={effectiveIsAdmin}
               isBatchUnlocked={hasBatchAccess}
               onRequestUnlock={(c) => openUnlockModal(c)}
-              onTestCompleted={() => void loadDashboardData(true)}
-              onAddTest={isAdmin ? () => openAdmin('tests') : undefined}
-              onEditTest={isAdmin ? openAdminTestWithTest : undefined}
-              onDeleteTest={isAdmin ? handleDeleteTestFromView : undefined}
-              preloadedFolders={folders}
-              onFoldersChanged={() => void loadDashboardData(true)}
+              onRefresh={() => loadDashboardData(true)}
+              onOpenNotifications={() => setNotifOpen(true)}
+              onOpenDrawer={() => setDrawerOpen(true)}
+              onNavigate={navigateScreen}
+              onPlayLecture={handlePlayLecture}
+              onAddContent={(tab) => openAdmin(tab)}
             />
-          </main>
-          </PullToRefresh>
-        </div>
+          )}
+
+          {screen.name === 'my_library' && (
+            <MyLibraryScreen
+              initialTab={screen.initialTab ?? 0}
+              courses={courses}
+              ebooks={materials.filter((m) => m.category === 'ebooks')}
+              preloadedFolders={folders}
+              isAdmin={effectiveIsAdmin}
+              isBatchUnlocked={hasBatchAccess}
+              onRequestUnlock={(c) => openUnlockModal(c)}
+              onRefresh={() => loadDashboardData(true)}
+              onFoldersChanged={() => loadDashboardData(true)}
+              onBack={() => setScreen({ name: 'home' })}
+              onViewCourse={(cid) => navigateScreen({ name: 'course_dashboard', courseId: cid })}
+              onOpenEbook={handleOpenPdf}
+              onTestCompleted={() => loadDashboardData(true)}
+              onExamLockChange={setIsExamLocked}
+              onAddContent={(tab) => openAdmin(tab)}
+            />
+          )}
+
+          {screen.name === 'course_dashboard' && (
+            <CourseDashboardScreen
+              course={selectedCourse}
+              unreadCount={unreadCount}
+              isAdmin={effectiveIsAdmin}
+              isBatchUnlocked={hasBatchAccess}
+              onRequestUnlock={(c) => openUnlockModal(c)}
+              onRefresh={() => loadDashboardData(true)}
+              onBack={() => setScreen({ name: 'home' })}
+              onOpenNotifications={() => setNotifOpen(true)}
+              onSelectCategory={(category, title) =>
+                navigateScreen({
+                  name: 'study_category',
+                  category,
+                  title,
+                  courseId: selectedCourse?.id,
+                })
+              }
+              onSelectTests={() => navigateScreen({ name: 'tests', courseId: selectedCourse?.id })}
+              onAddContent={(courseId) => openAdmin('content', { courseId })}
+            />
+          )}
+
+          {screen.name === 'study_category' && (
+            <StudySectionScreen
+              category={screen.category}
+              title={screen.title}
+              course={selectedCourse}
+              courses={courses}
+              materials={materials}
+              preloadedFolders={folders}
+              isAdmin={effectiveIsAdmin}
+              isBatchUnlocked={hasBatchAccess}
+              onRequestUnlock={(c) => openUnlockModal(c)}
+              onBack={() =>
+                selectedCourse
+                  ? setScreen({ name: 'course_dashboard', courseId: selectedCourse.id })
+                  : setScreen({ name: 'home' })
+              }
+              onPlayLecture={handlePlayLecture}
+              onOpenPdf={handleOpenPdf}
+              onRefresh={() => loadDashboardData(true)}
+              onFoldersChanged={() => loadDashboardData(true)}
+              onAddContent={(folderId) =>
+                openAdmin('content', {
+                  category: screen.category,
+                  courseId: screen.courseId || selectedCourse?.id,
+                  folderId,
+                })
+              }
+              onEditMaterial={openAdminContentWithMaterial}
+              onDeleteMaterial={handleDeleteMaterialFromSection}
+            />
+          )}
+
+          {screen.name === 'tests' && (
+            <div
+              className={`min-h-screen w-full max-w-[100vw] overflow-x-clip bg-slate-50 dark:bg-slate-950 ${
+                isExamLocked ? 'pb-0' : 'pb-24 animate-fadeIn'
+              }`}
+            >
+              {!isExamLocked && (
+                <header className="sticky top-0 z-30 bg-[#0A192F] text-white border-b border-white/10">
+                  <div className="max-w-5xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          screen.courseId
+                            ? setScreen({ name: 'course_dashboard', courseId: screen.courseId })
+                            : setScreen({ name: 'home' })
+                        }
+                        className="min-h-[44px] min-w-[44px] -ml-2 flex items-center justify-center rounded-xl hover:bg-white/10 shrink-0"
+                        aria-label="Back"
+                      >
+                        <ArrowLeft className="w-5 h-5" />
+                      </button>
+                      <h1 className="font-display text-lg font-bold truncate">Tests</h1>
+                    </div>
+                    {effectiveIsAdmin && (
+                      <button
+                        type="button"
+                        onClick={() => openAdmin('tests', { courseId: screen.courseId })}
+                        className="min-h-[36px] px-3 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold inline-flex items-center gap-1.5 hover:bg-amber-300 transition shrink-0"
+                      >
+                        <Plus className="w-4 h-4" />
+                        <span>Add Test</span>
+                      </button>
+                    )}
+                  </div>
+                </header>
+              )}
+              <PullToRefresh onRefresh={() => loadDashboardData(true)}>
+                <main className="max-w-5xl mx-auto px-4 sm:px-6 py-5">
+                  <TestsView
+                    initialTestId={screen.initialTestId}
+                    courses={courses}
+                    isAdmin={effectiveIsAdmin}
+                    isBatchUnlocked={hasBatchAccess}
+                    onRequestUnlock={(c) => openUnlockModal(c)}
+                    onTestCompleted={() => loadDashboardData(true)}
+                    onExamLockChange={setIsExamLocked}
+                    onAddTest={() => openAdmin('tests', { courseId: screen.courseId })}
+                    onEditTest={openAdminTestWithTest}
+                    onDeleteTest={handleDeleteTestFromSection}
+                    preloadedFolders={folders}
+                    onFoldersChanged={() => loadDashboardData(true)}
+                  />
+                </main>
+              </PullToRefresh>
+            </div>
+          )}
+
+          {screen.name === 'live_classes' && (
+            <LiveClassesScreen
+              initialTab={screen.initialTab ?? 0}
+              classes={liveClasses}
+              courses={courses}
+              isAdmin={effectiveIsAdmin}
+              isBatchUnlocked={hasBatchAccess}
+              onRequestUnlock={(c) => openUnlockModal(c)}
+              onRefresh={() => loadDashboardData(true)}
+              onWatchInternalRecording={handleWatchRecordingById}
+              onOpenPdf={handleOpenPdf}
+              onAddLiveClass={() => openAdmin('live')}
+              onEditLiveClass={openAdminLiveClassWithClass}
+              onDeleteLiveClass={handleDeleteLiveClassFromSection}
+            />
+          )}
+
+          {screen.name === 'profile' && (
+            <ProfileScreen
+              user={user}
+              progress={progress}
+              onEditDetails={() => setScreen({ name: 'edit_profile' })}
+              onOpenAdmin={() => openAdmin('students')}
+            />
+          )}
+
+          {screen.name === 'edit_profile' && (
+            <EditProfileScreen
+              user={user}
+              onBack={() => setScreen({ name: 'profile' })}
+              onSaved={(updated) => {
+                setUser(updated);
+                persistCachedUser(updated);
+              }}
+            />
+          )}
+
+          {screen.name === 'downloads' && (
+            <DownloadsPage
+              isAdmin={effectiveIsAdmin}
+              isOnline={isOnline}
+              isBatchUnlocked={hasBatchAccess}
+              onRequestUnlock={() => openUnlockModal(courses[0] || null)}
+              onBack={() => setScreen({ name: 'home' })}
+              onOpenPdf={handleOpenPdf}
+              onPlayLecture={handlePlayLecture}
+              onAddContent={() => openAdmin('content')}
+            />
+          )}
+
+          {screen.name === 'purchases' && (
+            <PurchaseHistoryPage
+              courses={courses}
+              isBatchUnlocked={hasBatchAccess}
+              onRequestUnlock={() => openUnlockModal(courses[0] || null)}
+              onBack={() => setScreen({ name: 'home' })}
+            />
+          )}
+
+          {screen.name === 'certificates' && (
+            <CertificatesPage onBack={() => setScreen({ name: 'home' })} />
+          )}
+
+          {screen.name === 'study_materials_hub' && (
+            <StudyMaterialsHubPage
+              materials={materials}
+              isAdmin={effectiveIsAdmin}
+              isBatchUnlocked={hasBatchAccess}
+              onRequestUnlock={() => openUnlockModal(courses[0] || null)}
+              onBack={() => setScreen({ name: 'home' })}
+              onOpenPdf={handleOpenPdf}
+              onAddContent={() => openAdmin('content')}
+            />
+          )}
+
+          {screen.name === 'help_support' && (
+            <HelpSupportPage
+              onBack={() => setScreen({ name: 'home' })}
+              initialTicketId={screen.initialTicketId}
+            />
+          )}
+
+          {screen.name === 'contact_us' && (
+            <ContactUsPage
+              onBack={() => setScreen({ name: 'home' })}
+              onOpenSupport={() => setScreen({ name: 'help_support' })}
+            />
+          )}
+
+          {screen.name === 'about' && <AboutPage onBack={() => setScreen({ name: 'home' })} />}
+
+          {screen.name === 'settings' && (
+            <SettingsPage
+              user={user}
+              isRealAdmin={isRealAdmin}
+              studentTestingMode={studentTestingMode}
+              testingUnlocked={testingUnlocked}
+              onToggleStudentTestingMode={(enabled) => handleToggleStudentTestingMode(enabled, false)}
+              onChangeTestingUnlocked={handleChangeTestingUnlocked}
+              onPreviewStudentHome={() => handleToggleStudentTestingMode(true, true)}
+              theme={theme}
+              onChangeTheme={setTheme}
+              onBack={() => setScreen({ name: 'home' })}
+              onOpenAdmin={() => openAdmin('students')}
+              checkingForUpdate={checkingForUpdate}
+              updateCheckMessage={updateCheckMessage}
+              onCheckForUpdates={() => void handleCheckForUpdates()}
+            />
+          )}
+
+          {screen.name === 'privacy_policy' && (
+            <PrivacyPolicyPage onBack={() => setScreen({ name: 'home' })} />
+          )}
+
+          {screen.name === 'terms' && <TermsPage onBack={() => setScreen({ name: 'home' })} />}
+
+          {screen.name === 'admin' && isRealAdmin && (
+            <AdminPanel
+              courses={courses}
+              initialTab={screen.initialTab}
+              initialMaterialId={adminInitialMaterialId}
+              initialTestId={adminInitialTestId}
+              initialLiveClassId={adminInitialLiveClassId}
+              initialCategory={adminInitialCategory}
+              initialCourseId={adminInitialCourseId}
+              initialFolderId={adminInitialFolderId}
+              onBack={() => setScreen({ name: 'home' })}
+              onDataChanged={() => void loadDashboardData(true)}
+            />
+          )}
+        </>
       )}
 
-      {screen.name === 'live_classes' && (
-        <LiveClassesScreen
-          initialTab={screen.initialTab ?? 0}
-          classes={liveClasses}
-          courses={effectiveCourses}
-          isAdmin={isAdmin}
-          isBatchUnlocked={hasBatchAccess}
-          onRequestUnlock={(c) => openUnlockModal(c)}
-          onRefresh={() => loadDashboardData(true)}
-          onWatchInternalRecording={handleWatchRecordingById}
-          onAddLiveClass={isAdmin ? () => openAdmin('live') : undefined}
-        />
-      )}
+      {showBottomNav && <BottomNav activeTab={activeBottomTab} onSelect={handleBottomTab} />}
 
-      {screen.name === 'profile' && (
-        <ProfileScreen
-          user={effectiveUser}
-          progress={progress}
-          onEditDetails={() => setScreen({ name: 'edit_profile' })}
-          onOpenAdmin={() => openAdmin('content')}
-        />
-      )}
-
-      {screen.name === 'edit_profile' && (
-        <EditProfileScreen
-          user={effectiveUser}
-          onBack={() => setScreen({ name: 'profile' })}
-          onSaved={(updated) => {
-            setUser(updated);
-            persistCachedUser(updated);
-            setScreen({ name: 'profile' });
-          }}
-        />
-      )}
-
-      {screen.name === 'downloads' && (
-        <DownloadsPage
-          isAdmin={isAdmin}
-          isOnline={isOnline}
-          isBatchUnlocked={hasBatchAccess}
-          onRequestUnlock={() => openUnlockModal(null)}
-          onBack={() => setScreen({ name: 'home' })}
-          onOpenPdf={handleOpenPdf}
-          onPlayLecture={handlePlayLecture}
-          onAddContent={isAdmin ? () => openAdmin('content') : undefined}
-        />
-      )}
-      {screen.name === 'purchases' && (
-        <PurchaseHistoryPage
-          courses={effectiveCourses}
-          isBatchUnlocked={hasBatchAccess}
-          onRequestUnlock={() => openUnlockModal(null)}
-          onBack={() => setScreen({ name: 'home' })}
-        />
-      )}
-      {screen.name === 'certificates' && <CertificatesPage onBack={() => setScreen({ name: 'home' })} />}
-      {screen.name === 'study_materials_hub' && (
-        <StudyMaterialsHubPage
-          materials={materials}
-          isAdmin={isAdmin}
-          isBatchUnlocked={hasBatchAccess}
-          onRequestUnlock={() => openUnlockModal(null)}
-          onBack={() => setScreen({ name: 'home' })}
-          onOpenPdf={handleOpenPdf}
-          onAddContent={isAdmin ? () => openAdmin('content') : undefined}
-        />
-      )}
-      {screen.name === 'help_support' && (
-        <HelpSupportPage
-          initialTicketId={screen.initialTicketId}
-          onBack={() => setScreen({ name: 'home' })}
-        />
-      )}
-      {screen.name === 'contact_us' && (
-        <ContactUsPage
-          onBack={() => setScreen({ name: 'home' })}
-          onOpenSupport={() => setScreen({ name: 'help_support' })}
-        />
-      )}
-      {screen.name === 'about' && <AboutPage onBack={() => setScreen({ name: 'home' })} />}
-      {screen.name === 'settings' && (
-        <SettingsPage
-          user={effectiveUser}
-          isRealAdmin={isRealAdmin}
-          studentTestingMode={studentTestingMode}
-          testingUnlocked={testingUnlocked}
-          onToggleStudentTestingMode={(enabled) => handleToggleStudentTestingMode(enabled, enabled)}
-          onChangeTestingUnlocked={handleChangeTestingUnlocked}
-          onPreviewStudentHome={() => setScreen({ name: 'home' })}
-          theme={theme}
-          onChangeTheme={setTheme}
-          onBack={() => setScreen({ name: 'home' })}
-          onOpenAdmin={() => openAdmin('content')}
-          checkingForUpdate={checkingForUpdate}
-          updateCheckMessage={updateCheckMessage}
-          onCheckForUpdates={handleCheckForUpdates}
-        />
-      )}
-      {screen.name === 'privacy_policy' && <PrivacyPolicyPage onBack={() => setScreen({ name: 'home' })} />}
-      {screen.name === 'terms' && <TermsPage onBack={() => setScreen({ name: 'home' })} />}
-
-      {screen.name === 'admin' && isAdmin && (
-        <AdminPanel
-          courses={courses}
-          initialTab={screen.initialTab ?? 'content'}
-          initialMaterialId={adminInitialMaterialId}
-          initialTestId={adminInitialTestId}
-          initialLiveClassId={adminInitialLiveClassId}
-          initialCategory={adminInitialCategory}
-          initialCourseId={adminInitialCourseId}
-          initialFolderId={adminInitialFolderId}
-          onBack={() => setScreen({ name: 'home' })}
-          onDataChanged={() => void loadDashboardData(true)}
-        />
-      )}
-
-      {/* Consistent Bottom Navigation throughout main app screens (hidden while offline so user stays inside My Downloads) */}
-      {screen.name !== 'admin' && isOnline && <BottomNav activeTab={activeBottomTab} onSelect={handleBottomTab} />}
-
-      {/* Side Drawer */}
       <SideDrawer
         open={drawerOpen}
-        user={effectiveUser}
+        user={user}
         onClose={() => setDrawerOpen(false)}
-        onNavigate={navigateScreen}
+        onNavigate={(next) => {
+          setDrawerOpen(false);
+          navigateScreen(next);
+        }}
         onLogout={handleLogout}
       />
 
-      {/* Notification History Modal */}
       <NotificationsModal
         open={notifOpen}
         notifications={notifications}
@@ -2004,7 +1922,6 @@ export default function App() {
         onRefresh={() => loadDashboardData(true)}
       />
 
-      {/* Batch / Course Purchase Access Key Modal */}
       <AccessKeyModal
         open={accessModalOpen}
         course={unlockTargetCourse}
@@ -2015,146 +1932,167 @@ export default function App() {
         onUnlocked={(updatedUser) => {
           setUser(updatedUser);
           persistCachedUser(updatedUser);
-          if (isTestingStudent) {
-            handleChangeTestingUnlocked(true);
-          }
+          setAccessModalOpen(false);
+          setUnlockTargetCourse(null);
           void loadDashboardData(true);
         }}
       />
 
-      {/* First-Time Student Permissions Modal (Device Storage + System Push Notifications) */}
-      {firstTimePermsModal}
-
-      {/* Exit App Confirmation Modal */}
-      {exitConfirmOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 animate-fadeIn"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="exit-app-confirm-title"
-        >
-          <div className="w-full max-w-sm bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden animate-scaleIn">
-            <div className="bg-[#0A192F] text-white px-5 py-4 flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-amber-400/15 border border-amber-400/40 flex items-center justify-center shrink-0">
-                <LogOut className="w-5 h-5 text-amber-400" />
-              </div>
-              <h2 id="exit-app-confirm-title" className="font-display text-base font-bold">
-                Exit Prime Study
-              </h2>
-            </div>
-            <div className="p-5 space-y-5">
-              <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
-                Are you sure you want to exit Prime Study?
-              </p>
-              <div className="flex items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => setExitConfirmOpen(false)}
-                  className="flex-1 min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onClick={handleConfirmExitApp}
-                  className="flex-1 min-h-[44px] rounded-xl bg-[#0A192F] dark:bg-amber-400 text-amber-400 dark:text-[#0A192F] text-xs font-bold hover:bg-[#112240] dark:hover:bg-amber-300 transition"
-                >
-                  Exit
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Logout Confirmation Modal */}
-      {logoutConfirmOpen && (
-        <div
-          className="fixed inset-0 z-[120] bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 animate-fadeIn"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="logout-confirm-title"
-        >
-          <div className="w-full max-w-sm bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden animate-scaleIn">
-            <div className="bg-[#0A192F] text-white px-5 py-4 flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-amber-400/15 border border-amber-400/40 flex items-center justify-center shrink-0">
-                <LogOut className="w-5 h-5 text-amber-400" />
-              </div>
-              <h2 id="logout-confirm-title" className="font-display text-base font-bold">
-                Logout
-              </h2>
-            </div>
-            <div className="p-5 space-y-5">
-              <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
-                Are you sure you want to logout?
-              </p>
-              <div className="flex items-center gap-2.5">
-                <button
-                  type="button"
-                  disabled={loggingOut}
-                  onClick={() => setLogoutConfirmOpen(false)}
-                  className="flex-1 min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition disabled:opacity-50"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  disabled={loggingOut}
-                  onClick={() => void executeLogout()}
-                  className="flex-1 min-h-[44px] rounded-xl bg-[#0A192F] dark:bg-amber-400 text-amber-400 dark:text-[#0A192F] text-xs font-bold hover:bg-[#112240] dark:hover:bg-amber-300 transition disabled:opacity-60"
-                >
-                  {loggingOut ? 'Logging out...' : 'Logout'}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Video Lecture Player Modal */}
-      {activeLecture && (hasBatchAccess || screen.name === 'downloads' || !isOnline) && (
-        <VideoLecturePlayer
-          lecture={activeLecture}
-          relatedMaterials={materials.filter(
-            (m) => m.category !== 'lectures' && m.subject.toLowerCase() === activeLecture.subject.toLowerCase()
-          )}
-          onClose={() => setActiveLecture(null)}
-          onProgressUpdated={loadDashboardData}
-          onOpenMaterial={(mat) => {
-            setActiveLecture(null);
-            handleOpenPdf(mat);
-          }}
-        />
-      )}
-
-      {/* PDF Viewer & Offline Downloader Modal */}
-      {activePdf && (hasBatchAccess || screen.name === 'downloads' || !isOnline) && (
-        <PdfViewerModal
-          material={activePdf}
-          onClose={() => setActivePdf(null)}
-          onDownloaded={loadDashboardData}
-        />
-      )}
-
-      {/* APK App Update Popup (from Supabase app_updates) */}
       <AppUpdateModal
         open={updateModalOpen}
         update={availableUpdate}
         onLater={() => {
-          if (!availableUpdate?.force_update) {
-            setDismissedUpdateVersion(availableUpdate?.version || null);
-            setUpdateModalOpen(false);
-          }
+          setDismissedUpdateVersion(availableUpdate?.version || null);
+          setUpdateModalOpen(false);
         }}
       />
-      {/* Live Supabase UI Update Ready Toast (Android OTA) */}
-      {readyUiUpdate && !activeLecture && (
-        <div className="fixed bottom-20 left-4 right-4 sm:left-auto sm:right-6 sm:w-96 z-40 rounded-2xl bg-[#0A192F] text-white border border-amber-400/40 shadow-2xl p-4 flex items-center justify-between gap-3 animate-slideUp">
-          <div className="min-w-0">
-            <div className="text-xs font-bold text-amber-400">UI Update Ready (v{readyUiUpdate.version})</div>
-            <div className="text-[11px] text-slate-200 mt-0.5 break-words">
-              {readyUiUpdate.notes || 'New UI layout synced from Supabase.'}
+
+      {activeLecture && (
+        <VideoLecturePlayer
+          lecture={activeLecture}
+          relatedMaterials={materials.filter(
+            (m) => m.course_id === activeLecture.course_id && m.id !== activeLecture.id
+          )}
+          onClose={() => {
+            setActiveLecture(null);
+            void loadDashboardData(false);
+          }}
+          onProgressUpdated={() => void loadDashboardData(false)}
+          onOpenMaterial={(mat) => {
+            setActiveLecture(null);
+            if (mat.category === 'lectures' || mat.video_url) {
+              handlePlayLecture(mat);
+            } else {
+              handleOpenPdf(mat);
+            }
+          }}
+        />
+      )}
+
+      {activePdf && (
+        <PdfViewerModal
+          material={activePdf}
+          onClose={() => setActivePdf(null)}
+          onDownloaded={() => void loadDashboardData(false)}
+        />
+      )}
+
+      {showFirstTimePermsModal && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 max-w-sm w-full p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center gap-3">
+              <div className="w-11 h-11 rounded-xl bg-amber-400/20 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+                <ShieldCheck className="w-6 h-6" />
+              </div>
+              <div>
+                <h3 className="font-display text-base font-bold text-[#0A192F] dark:text-white">
+                  Enable App Permissions
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  For offline study files &amp; class alerts
+                </p>
+              </div>
             </div>
+            <div className="space-y-2 text-xs text-slate-600 dark:text-slate-300">
+              <div className="flex items-start gap-2">
+                <BellRing className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                <span>Notifications for live classes, new lectures, notes &amp; tests.</span>
+              </div>
+              <div className="flex items-start gap-2">
+                <HardDrive className="w-4 h-4 text-[#0A192F] dark:text-amber-400 shrink-0 mt-0.5" />
+                <span>Device storage so downloaded PDFs &amp; lectures work offline.</span>
+              </div>
+            </div>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  permsPromptedThisLaunchRef.current = true;
+                  setShowFirstTimePermsModal(false);
+                }}
+                className="flex-1 h-10 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-semibold"
+              >
+                Later
+              </button>
+              <button
+                type="button"
+                disabled={grantingPerms}
+                onClick={() => void handleGrantPermissions()}
+                className="flex-1 h-10 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-bold disabled:opacity-50"
+              >
+                {grantingPerms ? 'Enabling...' : 'Allow Access'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {exitConfirmOpen && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 max-w-sm w-full p-5 space-y-4 shadow-2xl">
+            <h3 className="font-display text-base font-bold text-[#0A192F] dark:text-white">Exit Prime Study?</h3>
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              Are you sure you want to close the app?
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setExitConfirmOpen(false)}
+                className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-semibold"
+              >
+                Stay
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmExitApp}
+                className="px-4 py-2 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-bold"
+              >
+                Exit
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {logoutConfirmOpen && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 max-w-sm w-full p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center gap-2.5">
+              <Lock className="w-5 h-5 text-red-600 shrink-0" />
+              <h3 className="font-display text-base font-bold text-[#0A192F] dark:text-white">Sign Out?</h3>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              You will need to verify your mobile number or admin passcode to sign back in.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={loggingOut}
+                onClick={() => setLogoutConfirmOpen(false)}
+                className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={loggingOut}
+                onClick={() => void executeLogout()}
+                className="px-4 py-2 rounded-xl bg-red-600 text-white text-xs font-bold hover:bg-red-700 disabled:opacity-50"
+              >
+                {loggingOut ? 'Signing Out...' : 'Sign Out'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {readyUiUpdate && !isExamLocked && (
+        <div className="fixed bottom-20 left-4 right-4 z-40 max-w-md mx-auto bg-[#0A192F] text-white rounded-2xl border border-amber-400/40 p-3.5 shadow-2xl flex items-center justify-between gap-3">
+          <div className="min-w-0 flex-1">
+            <div className="text-xs font-bold text-amber-400">UI Update Ready (v{readyUiUpdate.version})</div>
+            {readyUiUpdate.notes && (
+              <div className="text-[11px] text-slate-300 truncate">{readyUiUpdate.notes}</div>
+            )}
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
             <button
@@ -2164,26 +2102,22 @@ export default function App() {
                   window as { AndroidBridge?: { applyDownloadedUiUpdateNow?: () => void } }
                 ).AndroidBridge;
                 bridge?.applyDownloadedUiUpdateNow?.();
-                setReadyUiUpdate(null);
               }}
-              className="px-3 py-1.5 rounded-xl bg-amber-400 text-[#0A192F] text-[11px] font-bold"
+              className="px-3 py-1.5 rounded-lg bg-amber-400 text-[#0A192F] text-xs font-bold"
             >
-              Reload
+              Restart
             </button>
             <button
               type="button"
               onClick={() => setReadyUiUpdate(null)}
-              aria-label="Dismiss UI update"
-              className="p-1.5 rounded-lg text-slate-300 hover:text-white"
+              className="p-1.5 rounded-lg bg-white/10 text-white"
+              aria-label="Dismiss update banner"
             >
-              <X className="w-4 h-4" />
+              <X className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
       )}
-
-      {/* Non-dismissible Account Suspended Blocking Modal */}
-      {accountSuspendedModal}
     </div>
   );
 }

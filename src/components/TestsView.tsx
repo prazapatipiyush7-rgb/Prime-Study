@@ -1,5 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowUpDown,
   Award,
@@ -12,6 +14,7 @@ import {
   Edit3,
   FileText,
   Folder,
+  Globe,
   KeyRound,
   Loader2,
   Lock,
@@ -19,6 +22,8 @@ import {
   Paperclip,
   Play,
   Plus,
+  RotateCcw,
+  ShieldCheck,
   Target,
   Timer,
   Trash2,
@@ -27,16 +32,22 @@ import {
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import {
+  ResolvedFileForViewer,
+  resolveFileForDefaultViewer,
+} from '../lib/fileViewer';
+import { isNativeStandalone, localApiRequest } from '../lib/localBackend';
+import {
   cacheGeneratedBlobOffline,
   createStudySummaryPdfBlob,
   downloadFileWithProgress,
   DownloadProgress,
   formatBytesLabel,
-  getOfflineCachedBlobUrl,
   saveOfflineDownloadRecord,
 } from '../lib/offlineStorage';
+import { probePublicBackendServer, resolveRemoteServerOrigin } from '../lib/remoteOrigin';
 import { useHoldDragReorder } from '../lib/useHoldDragReorder';
 import { Course, FolderItem, StudyMaterial, TestAttachment, TestDetail, TestResultResponse, TestSummary } from '../types';
+import { InAppFileViewer } from './InAppFileViewer';
 
 interface TestsViewProps {
   initialTestId?: string;
@@ -45,6 +56,7 @@ interface TestsViewProps {
   isBatchUnlocked?: boolean;
   onRequestUnlock?: (course?: Course | null) => void;
   onTestCompleted?: () => void;
+  onExamLockChange?: (locked: boolean) => void;
   onAddTest?: () => void;
   onEditTest?: (test: TestSummary) => void;
   onDeleteTest?: (testId: string) => Promise<void>;
@@ -60,6 +72,84 @@ function formatDuration(totalSeconds: number): string {
   return `${mins}m ${String(secs).padStart(2, '0')}s`;
 }
 
+function formatPortalLoadErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : '';
+  if (raw.startsWith('There is an error in loading the test.')) {
+    return raw;
+  }
+  return 'There is an error in loading the test. Please try again.';
+}
+
+type NativePortalBridge = {
+  hasNativeTestPortal?: () => boolean;
+  openSecureTestPortal?: (targetUrl: string, title: string, subject: string, testId: string) => void;
+  closeSecureTestPortal?: () => void;
+};
+
+function getNativePortalBridge(): NativePortalBridge | null {
+  if (typeof window === 'undefined') return null;
+  const bridge = (window as { AndroidBridge?: NativePortalBridge }).AndroidBridge;
+  if (bridge && typeof bridge.openSecureTestPortal === 'function') {
+    return bridge;
+  }
+  return null;
+}
+
+function isNativeAndroidOrMobile(): boolean {
+  if (typeof window === 'undefined') return false;
+  const w = window as { AndroidBridge?: unknown };
+  if (w.AndroidBridge) return true;
+  if (/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)) return true;
+  return Boolean(window.matchMedia?.('(pointer: coarse)')?.matches);
+}
+
+function requestExamFullscreen(): void {
+  try {
+    // In Android WebView APK (MainActivity.onShowCustomView) and mobile browsers,
+    // calling element.requestFullscreen() automatically forces landscape orientation.
+    // Keep mobile/Android in natural portrait edge-to-edge full-screen portal instead.
+    if (isNativeAndroidOrMobile()) {
+      const orientation = screen.orientation as { lock?: (mode: string) => Promise<void> } | undefined;
+      void orientation?.lock?.('portrait')?.catch(() => {});
+      return;
+    }
+    const doc = document as Document & { webkitFullscreenElement?: Element | null };
+    if (document.fullscreenElement || doc.webkitFullscreenElement) return;
+    const el = document.documentElement as HTMLElement & {
+      webkitRequestFullscreen?: () => Promise<void> | void;
+    };
+    if (el.requestFullscreen) {
+      void el.requestFullscreen().catch(() => {});
+    } else if (el.webkitRequestFullscreen) {
+      el.webkitRequestFullscreen();
+    }
+  } catch {
+    // Ignore when native fullscreen is disallowed by host environment
+  }
+}
+
+function exitExamFullscreen(): void {
+  try {
+    const orientation = screen.orientation as { unlock?: () => void } | undefined;
+    try {
+      orientation?.unlock?.();
+    } catch {
+      // ignore unsupported unlock
+    }
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    if (document.fullscreenElement && document.exitFullscreen) {
+      void document.exitFullscreen().catch(() => {});
+    } else if (doc.webkitFullscreenElement && doc.webkitExitFullscreen) {
+      doc.webkitExitFullscreen();
+    }
+  } catch {
+    // Ignore fullscreen exit errors
+  }
+}
+
 export const TestsView: React.FC<TestsViewProps> = ({
   initialTestId,
   courses = [],
@@ -67,6 +157,7 @@ export const TestsView: React.FC<TestsViewProps> = ({
   isBatchUnlocked = false,
   onRequestUnlock,
   onTestCompleted,
+  onExamLockChange,
   onAddTest,
   onEditTest,
   onDeleteTest,
@@ -244,42 +335,324 @@ export const TestsView: React.FC<TestsViewProps> = ({
   const [result, setResult] = useState<TestResultResponse | null>(null);
   const [resultFilter, setResultFilter] = useState<'all' | 'correct' | 'wrong' | 'skipped'>('all');
   const [previewAttachment, setPreviewAttachment] = useState<TestAttachment | null>(null);
-  const [previewUrl, setPreviewUrl] = useState<string>('');
+  const [activeExternalTest, setActiveExternalTest] = useState<{
+    id: string;
+    title: string;
+    subject: string;
+    durationMinutes: number;
+    portalUrl: string | null;
+    nativeActive?: boolean;
+    startedAtMs: number;
+  } | null>(null);
+  const [externalFrameLoaded, setExternalFrameLoaded] = useState(false);
+  const [externalLoadError, setExternalLoadError] = useState<string | null>(null);
+  const [externalAttemptNonce, setExternalAttemptNonce] = useState(0);
+  const externalSessionSeqRef = useRef(0);
+  const [externalSubmitModalOpen, setExternalSubmitModalOpen] = useState(false);
+  const [externalConfirmedSubmitted, setExternalConfirmedSubmitted] = useState(false);
+  const [submittingExternal, setSubmittingExternal] = useState(false);
+  const [externalSubmitError, setExternalSubmitError] = useState<string | null>(null);
+  const [resolvedAttachment, setResolvedAttachment] = useState<ResolvedFileForViewer | null>(null);
+  const [resolvingAttachment, setResolvingAttachment] = useState<boolean>(false);
   const [previewFailed, setPreviewFailed] = useState<boolean>(false);
+  const previewRevokeRef = useRef<string | null>(null);
   const [attProgressMap, setAttProgressMap] = useState<Record<string, DownloadProgress>>({});
   const [attStatusMap, setAttStatusMap] = useState<Record<string, string>>({});
   const [attErrorMap, setAttErrorMap] = useState<Record<string, string>>({});
 
-  const isPdfAttachment = (att: TestAttachment) =>
-    att.mimeType.toLowerCase().includes('pdf') || /\.pdf(\?|$)/i.test(att.url) || /\.pdf$/i.test(att.name);
-
-  const isImageAttachment = (att: TestAttachment) =>
-    att.mimeType.toLowerCase().startsWith('image/') || /\.(png|jpe?g|webp|gif)(\?|$)/i.test(att.url);
-
   useEffect(() => {
     let active = true;
-    let revokeUrl: string | null = null;
     setPreviewFailed(false);
+    setResolvedAttachment(null);
+    if (previewRevokeRef.current) {
+      URL.revokeObjectURL(previewRevokeRef.current);
+      previewRevokeRef.current = null;
+    }
     if (!previewAttachment) {
-      setPreviewUrl('');
+      setResolvingAttachment(false);
       return;
     }
-    setPreviewUrl(previewAttachment.url);
-    getOfflineCachedBlobUrl(previewAttachment.url).then((blobUrl) => {
-      if (!active) {
-        if (blobUrl) URL.revokeObjectURL(blobUrl);
-        return;
-      }
-      if (blobUrl) {
-        revokeUrl = blobUrl;
-        setPreviewUrl(blobUrl);
-      }
-    });
+    setResolvingAttachment(true);
+    resolveFileForDefaultViewer({
+      url: previewAttachment.url,
+      fileName: previewAttachment.name,
+      mimeType: previewAttachment.mimeType,
+    })
+      .then((resolved) => {
+        if (!active) {
+          if (resolved.kind === 'blob') URL.revokeObjectURL(resolved.blobUrl);
+          return;
+        }
+        if (resolved.kind === 'blob') {
+          previewRevokeRef.current = resolved.blobUrl;
+        }
+        setResolvedAttachment(resolved);
+        setResolvingAttachment(false);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setResolvingAttachment(false);
+        setPreviewFailed(true);
+        setAttErrorMap((p) => ({
+          ...p,
+          [previewAttachment.id]: err instanceof Error ? err.message : 'Unable to open file inside app.',
+        }));
+      });
     return () => {
       active = false;
-      if (revokeUrl) URL.revokeObjectURL(revokeUrl);
+      if (previewRevokeRef.current) {
+        URL.revokeObjectURL(previewRevokeRef.current);
+        previewRevokeRef.current = null;
+      }
     };
   }, [previewAttachment]);
+
+  const isExamSessionLocked = Boolean(activeExternalTest || (activeTest && !result));
+
+  useEffect(() => {
+    onExamLockChange?.(isExamSessionLocked);
+    return () => {
+      onExamLockChange?.(false);
+    };
+  }, [isExamSessionLocked, onExamLockChange]);
+
+  useEffect(() => {
+    if (!isExamSessionLocked) {
+      return;
+    }
+
+    const prevBodyOverflow = document.body.style.overflow;
+    const prevHtmlOverflow = document.documentElement.style.overflow;
+    document.body.style.overflow = 'hidden';
+    document.documentElement.style.overflow = 'hidden';
+
+    requestExamFullscreen();
+
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const key = (e.key || '').toUpperCase();
+      if (
+        e.key === 'F12' ||
+        ((e.ctrlKey || e.metaKey) && e.shiftKey && ['I', 'J', 'C'].includes(key)) ||
+        ((e.ctrlKey || e.metaKey) && ['U', 'S'].includes(key))
+      ) {
+        e.preventDefault();
+      }
+    };
+
+    const handleDesktopFullscreenGuard = () => {
+      if (!isNativeAndroidOrMobile()) {
+        requestExamFullscreen();
+      }
+    };
+
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('pointerdown', handleDesktopFullscreenGuard);
+    return () => {
+      document.body.style.overflow = prevBodyOverflow;
+      document.documentElement.style.overflow = prevHtmlOverflow;
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('pointerdown', handleDesktopFullscreenGuard);
+    };
+  }, [isExamSessionLocked]);
+
+  useEffect(() => {
+    if (!activeExternalTest) return;
+    const onMessage = (ev: MessageEvent) => {
+      const data = ev.data;
+      if (data && typeof data === 'object') {
+        const rec = data as Record<string, unknown>;
+        if (rec.type === 'ps_portal_error') {
+          setExternalFrameLoaded(false);
+          setExternalLoadError('There is an error in loading the test. Please try again.');
+          return;
+        }
+        if (rec.type === 'ps_portal_ready') {
+          setExternalFrameLoaded(true);
+          return;
+        }
+        if (
+          rec.submitted === true ||
+          rec.type === 'test_submitted' ||
+          rec.event === 'testSubmitted' ||
+          rec.status === 'submitted'
+        ) {
+          setExternalConfirmedSubmitted(true);
+        }
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => {
+      window.removeEventListener('message', onMessage);
+    };
+  }, [activeExternalTest]);
+
+  useEffect(() => {
+    if (!activeExternalTest?.nativeActive) return;
+
+    const onNativeReady = () => {
+      setExternalFrameLoaded(true);
+    };
+    const onNativeError = () => {
+      setExternalFrameLoaded(false);
+      setExternalLoadError('There is an error in loading the test. Please try again.');
+    };
+    const onNativeClosed = () => {
+      externalSessionSeqRef.current += 1;
+      setExternalLoadError(null);
+      setActiveExternalTest(null);
+      exitExamFullscreen();
+    };
+    const onNativeSubmitted = async (ev: Event) => {
+      const detail = (ev as CustomEvent<{ testId?: string; timeTakenSeconds?: number }>).detail || {};
+      const targetId = detail.testId || activeExternalTest.id;
+      const elapsedSeconds = Math.max(
+        1,
+        Math.round(Number(detail.timeTakenSeconds || (Date.now() - activeExternalTest.startedAtMs) / 1000))
+      );
+      try {
+        await apiRequest(`/api/tests/${targetId}/submit-external`, {
+          method: 'POST',
+          body: JSON.stringify({ timeTakenSeconds: elapsedSeconds }),
+        });
+        setExternalSubmitModalOpen(false);
+        setActiveExternalTest(null);
+        exitExamFullscreen();
+        await loadTests();
+        onTestCompleted?.();
+      } catch (err) {
+        setExternalLoadError(formatPortalLoadErrorMessage(err));
+      }
+    };
+
+    window.addEventListener('prime-study-native-portal-ready', onNativeReady);
+    window.addEventListener('prime-study-native-portal-error', onNativeError);
+    window.addEventListener('prime-study-native-portal-closed', onNativeClosed);
+    window.addEventListener('prime-study-native-portal-submitted', onNativeSubmitted as EventListener);
+    return () => {
+      window.removeEventListener('prime-study-native-portal-ready', onNativeReady);
+      window.removeEventListener('prime-study-native-portal-error', onNativeError);
+      window.removeEventListener('prime-study-native-portal-closed', onNativeClosed);
+      window.removeEventListener('prime-study-native-portal-submitted', onNativeSubmitted as EventListener);
+    };
+  }, [activeExternalTest]);
+
+  useEffect(() => {
+    if (!activeExternalTest?.portalUrl || activeExternalTest?.nativeActive || externalFrameLoaded || externalLoadError) {
+      return;
+    }
+    const watchdog = window.setTimeout(() => {
+      setExternalLoadError('There is an error in loading the test. Please try again.');
+    }, 25000);
+    return () => {
+      window.clearTimeout(watchdog);
+    };
+  }, [activeExternalTest?.portalUrl, activeExternalTest?.nativeActive, externalFrameLoaded, externalLoadError, externalAttemptNonce]);
+
+  const openExternalTest = async (testMeta: {
+    id: string;
+    title: string;
+    subject: string;
+    durationMinutes?: number;
+  }) => {
+    const mins = Math.max(5, Number(testMeta.durationMinutes || 30));
+    const seq = ++externalSessionSeqRef.current;
+    requestExamFullscreen();
+    setExternalFrameLoaded(false);
+    setExternalLoadError(null);
+    setExternalAttemptNonce((n) => n + 1);
+    setExternalSubmitModalOpen(false);
+    setExternalConfirmedSubmitted(false);
+    setExternalSubmitError(null);
+    setActiveExternalTest({
+      id: testMeta.id,
+      title: testMeta.title,
+      subject: testMeta.subject,
+      durationMinutes: mins,
+      portalUrl: null,
+      nativeActive: false,
+      startedAtMs: Date.now(),
+    });
+
+    try {
+      const nativeBridge = getNativePortalBridge();
+      const rawAndroidBridge =
+        typeof window !== 'undefined' ? (window as { AndroidBridge?: unknown }).AndroidBridge : undefined;
+      if (isNativeStandalone() && nativeBridge?.openSecureTestPortal) {
+        const localRes = await localApiRequest<{ portalPath?: string; nativeDirectUrl?: string }>(
+          `/api/tests/${testMeta.id}/portal-session`,
+          { method: 'POST' }
+        ).catch(() => null);
+        if (seq !== externalSessionSeqRef.current) return;
+        if (localRes?.nativeDirectUrl && /^https?:\/\//i.test(localRes.nativeDirectUrl)) {
+          setActiveExternalTest((prev) =>
+            prev && prev.id === testMeta.id
+              ? { ...prev, portalUrl: null, nativeActive: true, startedAtMs: Date.now() }
+              : prev
+          );
+          nativeBridge.openSecureTestPortal(
+            localRes.nativeDirectUrl,
+            testMeta.title,
+            testMeta.subject,
+            testMeta.id
+          );
+          return;
+        }
+      }
+
+      const res = await apiRequest<{ portalPath?: string; nativeDirectUrl?: string }>(
+        `/api/tests/${testMeta.id}/portal-session`,
+        {
+          method: 'POST',
+        }
+      );
+      if (seq !== externalSessionSeqRef.current) return;
+      if (res?.nativeDirectUrl && nativeBridge?.openSecureTestPortal) {
+        setActiveExternalTest((prev) =>
+          prev && prev.id === testMeta.id
+            ? { ...prev, portalUrl: null, nativeActive: true, startedAtMs: Date.now() }
+            : prev
+        );
+        nativeBridge.openSecureTestPortal(
+          res.nativeDirectUrl,
+          testMeta.title,
+          testMeta.subject,
+          testMeta.id
+        );
+        return;
+      }
+      if (!res?.portalPath || !res.portalPath.startsWith('/api/test-portal/s/')) {
+        if (isNativeStandalone() && rawAndroidBridge && !nativeBridge?.openSecureTestPortal) {
+          setExternalLoadError(
+            'There is an error in loading the test. Please update your Prime Study app to the latest APK version and try again.'
+          );
+          return;
+        }
+        setExternalLoadError('There is an error in loading the test. Please try again.');
+        return;
+      }
+      let resolvedPortalUrl = res.portalPath;
+      if (isNativeStandalone()) {
+        const origin = (await probePublicBackendServer()) || resolveRemoteServerOrigin();
+        if (seq !== externalSessionSeqRef.current) return;
+        resolvedPortalUrl = `${origin}${res.portalPath}`;
+      }
+      setActiveExternalTest((prev) =>
+        prev && prev.id === testMeta.id
+          ? { ...prev, portalUrl: resolvedPortalUrl, nativeActive: false, startedAtMs: Date.now() }
+          : prev
+      );
+    } catch (err) {
+      if (seq !== externalSessionSeqRef.current) return;
+      setExternalLoadError(formatPortalLoadErrorMessage(err));
+    }
+  };
 
   const handleDownloadAttachment = async (
     att: TestAttachment,
@@ -484,13 +857,14 @@ export const TestsView: React.FC<TestsViewProps> = ({
   }, [hasAccess]);
 
   useEffect(() => {
-    if (initialTestId && tests.length > 0 && !activeTest) {
+    if (initialTestId && tests.length > 0 && !activeTest && !activeExternalTest) {
       const target = tests.find((t) => t.id === initialTestId);
       if (target) {
+        const hasExternal = Boolean(target.has_external_url || target.external_url);
         if (target.attempt_count > 0 && target.question_count > 0) {
           viewResults(target.id);
-        } else if (target.question_count > 0) {
-          startTest(target.id);
+        } else if (target.question_count > 0 || hasExternal) {
+          void startTest(target.id);
         } else if (target.attachments && target.attachments.length > 0) {
           setPreviewAttachment(target.attachments[0]);
         }
@@ -512,7 +886,19 @@ export const TestsView: React.FC<TestsViewProps> = ({
     return () => window.clearInterval(timer);
   }, [activeTest, result, secondsLeft]);
 
-  const startTest = async (testId: string) => {
+  const startTest = async (testId: string, options?: { forceExternalPortal?: boolean }) => {
+    const knownSummary = tests.find((t) => t.id === testId);
+    const knownHasExternal = Boolean(knownSummary?.has_external_url || knownSummary?.external_url);
+    if (options?.forceExternalPortal && knownSummary && knownHasExternal) {
+      await openExternalTest({
+        id: knownSummary.id,
+        title: knownSummary.title,
+        subject: knownSummary.subject,
+        durationMinutes: knownSummary.duration_minutes,
+      });
+      return;
+    }
+    requestExamFullscreen();
     setLoading(true);
     setError(null);
     setResult(null);
@@ -520,18 +906,39 @@ export const TestsView: React.FC<TestsViewProps> = ({
     setAnswers({});
     try {
       const res = await apiRequest<{ test: TestDetail }>(`/api/tests/${testId}`);
+      const hasExternalPortal = Boolean(res.test.has_external_url || res.test.external_url);
+      if (options?.forceExternalPortal && hasExternalPortal) {
+        await openExternalTest({
+          id: res.test.id,
+          title: res.test.title,
+          subject: res.test.subject,
+          durationMinutes: res.test.duration_minutes,
+        });
+        return;
+      }
       if (res.test.questions.length === 0) {
+        if (hasExternalPortal) {
+          await openExternalTest({
+            id: res.test.id,
+            title: res.test.title,
+            subject: res.test.subject,
+            durationMinutes: res.test.duration_minutes,
+          });
+          return;
+        }
+        exitExamFullscreen();
         const firstFile = res.test.attachments?.[0];
         if (firstFile) {
           setPreviewAttachment(firstFile);
         } else {
-          setError('This test has no questions or files attached yet.');
+          setError('This test has no questions, online portal, or files attached yet.');
         }
         return;
       }
       setActiveTest(res.test);
       setSecondsLeft(res.test.duration_minutes * 60);
     } catch (err) {
+      exitExamFullscreen();
       setError(err instanceof Error ? err.message : 'Unable to start test.');
     } finally {
       setLoading(false);
@@ -579,12 +986,35 @@ export const TestsView: React.FC<TestsViewProps> = ({
       });
       setResult(res);
       setResultFilter('all');
+      exitExamFullscreen();
       await loadTests();
       onTestCompleted?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to submit test.');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleConfirmExternalSubmit = async () => {
+    if (!activeExternalTest || !externalConfirmedSubmitted || submittingExternal) return;
+    setSubmittingExternal(true);
+    setExternalSubmitError(null);
+    try {
+      const elapsedSeconds = Math.max(1, Math.round((Date.now() - activeExternalTest.startedAtMs) / 1000));
+      await apiRequest(`/api/tests/${activeExternalTest.id}/submit-external`, {
+        method: 'POST',
+        body: JSON.stringify({ timeTakenSeconds: elapsedSeconds }),
+      });
+      setExternalSubmitModalOpen(false);
+      setActiveExternalTest(null);
+      exitExamFullscreen();
+      await loadTests();
+      onTestCompleted?.();
+    } catch (err) {
+      setExternalSubmitError(err instanceof Error ? err.message : 'Unable to complete submission.');
+    } finally {
+      setSubmittingExternal(false);
     }
   };
 
@@ -606,6 +1036,226 @@ export const TestsView: React.FC<TestsViewProps> = ({
         </button>
       </div>
     );
+  }
+
+  if (activeExternalTest) {
+    const externalExamOverlay = (
+      <div
+        onContextMenu={(e) => e.preventDefault()}
+        className="fixed inset-0 z-[9999] w-screen h-[100dvh] bg-white dark:bg-slate-950 flex flex-col overflow-hidden m-0 p-0 pb-safe select-none"
+      >
+        <div className="h-12 bg-[#0A192F] text-white px-3 sm:px-4 flex items-center justify-between gap-2 shrink-0 border-b border-white/10">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <div className="w-7 h-7 rounded-lg bg-amber-400/15 border border-amber-400/30 flex items-center justify-center shrink-0">
+              <ShieldCheck className="w-4 h-4 text-amber-400" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="text-[10px] text-amber-400 font-semibold truncate leading-tight">
+                {activeExternalTest.subject} · Secure Exam Mode
+              </div>
+              <div className="text-xs font-bold truncate leading-tight">{activeExternalTest.title}</div>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {!externalLoadError ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setExternalSubmitError(null);
+                  setExternalSubmitModalOpen(true);
+                }}
+                className="min-h-[34px] px-3 rounded-lg bg-amber-400 hover:bg-amber-300 text-[#0A192F] text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span>Submit & Return</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  externalSessionSeqRef.current += 1;
+                  setExternalLoadError(null);
+                  setActiveExternalTest(null);
+                  exitExamFullscreen();
+                }}
+                className="min-h-[34px] px-3 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 transition"
+              >
+                <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
+                <span>Back to Tests</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="relative flex-1 min-h-0 w-full overflow-hidden bg-white">
+          {externalLoadError ? (
+            <div className="absolute inset-0 z-20 flex items-center justify-center p-5 bg-slate-50 dark:bg-slate-950">
+              <div className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 text-center shadow-xl space-y-4">
+                <div className="w-12 h-12 rounded-2xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 flex items-center justify-center mx-auto">
+                  <AlertTriangle className="w-6 h-6" />
+                </div>
+                <div className="space-y-1.5">
+                  <h4 className="font-display text-base font-bold text-[#0A192F] dark:text-white">
+                    Unable to Open Test
+                  </h4>
+                  <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                    {externalLoadError}
+                  </p>
+                </div>
+                <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void openExternalTest({
+                        id: activeExternalTest.id,
+                        title: activeExternalTest.title,
+                        subject: activeExternalTest.subject,
+                        durationMinutes: activeExternalTest.durationMinutes,
+                      })
+                    }
+                    className="flex-1 min-h-[42px] px-4 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-bold hover:bg-[#112240] transition inline-flex items-center justify-center gap-1.5"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Try Again</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      externalSessionSeqRef.current += 1;
+                      setExternalLoadError(null);
+                      setActiveExternalTest(null);
+                      exitExamFullscreen();
+                    }}
+                    className="flex-1 min-h-[42px] px-4 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold hover:bg-slate-200 dark:hover:bg-slate-700 transition inline-flex items-center justify-center gap-1.5"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    <span>Back to Tests</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <>
+              <div
+                aria-hidden={externalFrameLoaded}
+                className={`absolute inset-0 z-10 flex flex-col items-center justify-center bg-slate-50 dark:bg-slate-950 transition-opacity duration-300 ${
+                  externalFrameLoaded ? 'opacity-0 pointer-events-none' : 'opacity-100'
+                }`}
+              >
+                <Loader2 className="w-9 h-9 text-[#0A192F] dark:text-amber-400 animate-spin" />
+                <p className="mt-3 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  Loading test screen...
+                </p>
+              </div>
+              {activeExternalTest.portalUrl && (
+                <iframe
+                  key={`${activeExternalTest.id}_${externalAttemptNonce}`}
+                  src={activeExternalTest.portalUrl}
+                  title={activeExternalTest.title}
+                  sandbox="allow-scripts allow-same-origin allow-forms allow-modals"
+                  referrerPolicy="same-origin"
+                  allow="camera; microphone; fullscreen; clipboard-read; clipboard-write"
+                  onLoad={(e) => {
+                    try {
+                      const doc = e.currentTarget.contentDocument;
+                      if (
+                        doc?.documentElement?.getAttribute('data-ps-portal-error') === '1' ||
+                        doc?.body?.getAttribute('data-ps-portal-error') === '1'
+                      ) {
+                        setExternalFrameLoaded(false);
+                        setExternalLoadError('There is an error in loading the test. Please try again.');
+                        return;
+                      }
+                    } catch {
+                      // cross-origin check fallback is safe
+                    }
+                    setExternalFrameLoaded(true);
+                  }}
+                  onError={() => {
+                    setExternalFrameLoaded(false);
+                    setExternalLoadError('There is an error in loading the test. Please try again.');
+                  }}
+                  className="block w-full h-full border-0 m-0 p-0"
+                />
+              )}
+            </>
+          )}
+
+          {externalSubmitModalOpen && (
+            <div className="absolute inset-0 z-30 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+              <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 w-full max-w-md p-5 space-y-4 shadow-2xl animate-scaleUp">
+                <div className="flex items-start gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-amber-100 dark:bg-amber-900/50 text-amber-700 dark:text-amber-400 flex items-center justify-center shrink-0">
+                    <ShieldCheck className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h4 className="font-display text-base font-bold text-[#0A192F] dark:text-white">
+                      Submit Test to Return
+                    </h4>
+                    <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">
+                      Students can only return to Prime Study after submitting the test. Make sure you have clicked Submit inside the test above.
+                    </p>
+                  </div>
+                </div>
+
+                {externalSubmitError && (
+                  <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300">
+                    {externalSubmitError}
+                  </div>
+                )}
+
+                <label className="flex items-start gap-2.5 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={externalConfirmedSubmitted}
+                    onChange={(e) => setExternalConfirmedSubmitted(e.target.checked)}
+                    className="mt-0.5 w-4 h-4 accent-[#0A192F] dark:accent-amber-400 rounded shrink-0"
+                  />
+                  <span className="text-xs font-medium text-[#0A192F] dark:text-slate-200 leading-snug">
+                    I confirm that I have submitted my test answers and completed this test.
+                  </span>
+                </label>
+
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <button
+                    type="button"
+                    disabled={submittingExternal}
+                    onClick={() => setExternalSubmitModalOpen(false)}
+                    className="flex-1 min-h-[42px] px-4 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold hover:bg-slate-200 dark:hover:bg-slate-700 transition"
+                  >
+                    Continue Test
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!externalConfirmedSubmitted || submittingExternal}
+                    onClick={handleConfirmExternalSubmit}
+                    className="flex-1 min-h-[42px] px-4 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-bold hover:bg-[#112240] disabled:opacity-45 transition inline-flex items-center justify-center gap-1.5"
+                  >
+                    {submittingExternal && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    <span>{submittingExternal ? 'Submitting...' : 'Return to Prime Study'}</span>
+                  </button>
+                </div>
+
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExternalSubmitModalOpen(false);
+                      setActiveExternalTest(null);
+                      exitExamFullscreen();
+                    }}
+                    className="w-full py-1.5 text-[11px] font-semibold text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 transition"
+                  >
+                    Exit Admin Preview (Without Recording Attempt)
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+    return typeof document !== 'undefined' ? createPortal(externalExamOverlay, document.body) : externalExamOverlay;
   }
 
   if (loading && tests.length === 0 && folders.length === 0 && !activeTest) {
@@ -639,9 +1289,9 @@ export const TestsView: React.FC<TestsViewProps> = ({
   }
 
   const attachmentModal = previewAttachment && (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6">
-      <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">
-        <div className="bg-[#0A192F] text-white px-4 py-3 flex items-center justify-between gap-3">
+    <div className="fixed inset-0 z-[10010] bg-black/75 backdrop-blur-sm flex items-center justify-center p-0 sm:p-5">
+      <div className="bg-white dark:bg-slate-900 sm:rounded-2xl border border-slate-200 dark:border-slate-800 w-full max-w-5xl h-screen sm:h-[92vh] flex flex-col overflow-hidden shadow-2xl">
+        <div className="bg-[#0A192F] text-white px-4 py-3 flex items-center justify-between gap-2 sm:gap-3 shrink-0">
           <div className="flex items-center gap-2 min-w-0 flex-1">
             <FileText className="w-4 h-4 text-amber-400 shrink-0" />
             <span className="text-xs sm:text-sm font-semibold truncate">{previewAttachment.name}</span>
@@ -649,7 +1299,7 @@ export const TestsView: React.FC<TestsViewProps> = ({
               <span className="text-[11px] text-slate-300 shrink-0">({previewAttachment.sizeLabel})</span>
             )}
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
               disabled={Boolean(attProgressMap[previewAttachment.id])}
@@ -680,58 +1330,47 @@ export const TestsView: React.FC<TestsViewProps> = ({
           </div>
         </div>
         {attStatusMap[previewAttachment.id] && (
-          <div className="bg-emerald-50 dark:bg-emerald-950/40 border-b border-emerald-200 dark:border-emerald-900 px-4 py-1.5 text-xs text-emerald-800 dark:text-emerald-300 font-medium">
+          <div className="bg-emerald-50 dark:bg-emerald-950/40 border-b border-emerald-200 dark:border-emerald-900 px-4 py-1.5 text-xs text-emerald-800 dark:text-emerald-300 font-medium shrink-0">
             {attStatusMap[previewAttachment.id]} — Available offline in My Downloads.
           </div>
         )}
         {attErrorMap[previewAttachment.id] && (
-          <div className="bg-red-50 dark:bg-red-950/40 border-b border-red-200 dark:border-red-900 px-4 py-1.5 text-xs text-red-700 dark:text-red-300 font-medium">
+          <div className="bg-red-50 dark:bg-red-950/40 border-b border-red-200 dark:border-red-900 px-4 py-1.5 text-xs text-red-700 dark:text-red-300 font-medium shrink-0">
             {attErrorMap[previewAttachment.id]}
           </div>
         )}
-        <div className="flex-1 bg-slate-100 dark:bg-slate-950 overflow-auto flex items-center justify-center min-h-[60vh]">
-          {previewFailed ? (
-            <div className="p-8 text-center space-y-3 max-w-sm">
-              <FileText className="w-10 h-10 text-amber-500 mx-auto" />
-              <div className="text-sm font-bold text-[#0A192F] dark:text-white break-words">
-                Unable to open {previewAttachment.name}
+        <div className="flex-1 min-h-0 bg-slate-100 dark:bg-slate-950 overflow-hidden flex flex-col">
+          {resolvingAttachment ? (
+            <div className="flex-1 flex items-center justify-center p-8">
+              <div className="text-center space-y-3 max-w-sm">
+                <Loader2 className="w-9 h-9 text-[#0A192F] dark:text-amber-400 animate-spin mx-auto" />
+                <div className="text-sm font-bold text-[#0A192F] dark:text-white">
+                  Opening file inside app...
+                </div>
+                <p className="text-xs text-slate-600 dark:text-slate-400">
+                  Loading {previewAttachment.name} from cache or server.
+                </p>
               </div>
-              <p className="text-xs text-slate-600 dark:text-slate-400">
-                This file could not be previewed due to an error. Please try downloading it or contact your Administrator.
-              </p>
             </div>
-          ) : isPdfAttachment(previewAttachment) ? (
-            <iframe
-              src={previewUrl || previewAttachment.url}
-              title={previewAttachment.name}
-              onError={() => setPreviewFailed(true)}
-              className="w-full h-[75vh] border-0 bg-white"
-            />
-          ) : isImageAttachment(previewAttachment) ? (
-            <img
-              src={previewUrl || previewAttachment.url}
-              alt={previewAttachment.name}
-              referrerPolicy="no-referrer"
-              onError={() => setPreviewFailed(true)}
-              className="max-w-full max-h-[75vh] object-contain p-3"
-            />
+          ) : previewFailed || !resolvedAttachment ? (
+            <div className="flex-1 flex items-center justify-center p-8">
+              <div className="text-center space-y-3 max-w-sm">
+                <FileText className="w-10 h-10 text-amber-500 mx-auto" />
+                <div className="text-sm font-bold text-[#0A192F] dark:text-white break-words">
+                  Unable to open {previewAttachment.name}
+                </div>
+                <p className="text-xs text-slate-600 dark:text-slate-400">
+                  {attErrorMap[previewAttachment.id] ||
+                    'Please try downloading the file or check your connection.'}
+                </p>
+              </div>
+            </div>
           ) : (
-            <div className="p-8 text-center space-y-3 max-w-sm">
-              <FileText className="w-10 h-10 text-[#0A192F] dark:text-amber-400 mx-auto" />
-              <div className="text-sm font-bold text-[#0A192F] dark:text-white break-words">{previewAttachment.name}</div>
-              <p className="text-xs text-slate-600 dark:text-slate-400">
-                Download this file to save it offline and view it on your device.
-              </p>
-              <button
-                type="button"
-                disabled={Boolean(attProgressMap[previewAttachment.id])}
-                onClick={() => handleDownloadAttachment(previewAttachment)}
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-bold"
-              >
-                <Download className="w-4 h-4" />
-                <span>Download File</span>
-              </button>
-            </div>
+            <InAppFileViewer
+              resolvedFile={resolvedAttachment}
+              onDownload={() => handleDownloadAttachment(previewAttachment)}
+              downloading={Boolean(attProgressMap[previewAttachment.id])}
+            />
           )}
         </div>
       </div>
@@ -1100,23 +1739,50 @@ export const TestsView: React.FC<TestsViewProps> = ({
                     key={item.questionId}
                     className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3"
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="text-sm font-semibold text-[#0A192F] dark:text-white min-w-0 break-words">
-                        Q{qNumber}. {item.question}
+                    <div className="space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="text-sm font-semibold text-[#0A192F] dark:text-white min-w-0 break-words whitespace-pre-wrap">
+                          Q{qNumber}. {item.question}
+                        </div>
+                        {item.isCorrect ? (
+                          <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 px-2 py-0.5 rounded-md shrink-0">
+                            <CheckCircle2 className="w-3.5 h-3.5" /> Correct (+{item.marks})
+                          </span>
+                        ) : isSkipped ? (
+                          <span className="inline-flex items-center gap-1 text-xs font-semibold text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 px-2 py-0.5 rounded-md shrink-0">
+                            <MinusCircle className="w-3.5 h-3.5" /> Skipped (0)
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-xs font-semibold text-red-600 dark:text-red-300 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 px-2 py-0.5 rounded-md shrink-0">
+                            <XCircle className="w-3.5 h-3.5" /> Wrong (0)
+                          </span>
+                        )}
                       </div>
-                      {item.isCorrect ? (
-                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 px-2 py-0.5 rounded-md shrink-0">
-                          <CheckCircle2 className="w-3.5 h-3.5" /> Correct (+{item.marks})
-                        </span>
-                      ) : isSkipped ? (
-                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 px-2 py-0.5 rounded-md shrink-0">
-                          <MinusCircle className="w-3.5 h-3.5" /> Skipped (0)
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-red-600 dark:text-red-300 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 px-2 py-0.5 rounded-md shrink-0">
-                          <XCircle className="w-3.5 h-3.5" /> Wrong (0)
-                        </span>
-                      )}
+                      {(() => {
+                        const imgs =
+                          Array.isArray(item.imageUrls) && item.imageUrls.length > 0
+                            ? item.imageUrls.map((u) => String(u).trim()).filter(Boolean)
+                            : item.imageUrl && item.imageUrl.trim()
+                              ? [item.imageUrl.trim()]
+                              : [];
+                        if (imgs.length === 0) return null;
+                        return (
+                          <div className={`grid gap-2.5 pt-1 ${imgs.length === 1 ? 'max-w-md' : 'grid-cols-1 sm:grid-cols-2'}`}>
+                            {imgs.map((url, i) => (
+                              <div
+                                key={i}
+                                className="rounded-xl overflow-hidden max-h-72 border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 p-1 flex items-center justify-center"
+                              >
+                                <img
+                                  src={url}
+                                  alt={`Question ${qNumber} figure ${i + 1}`}
+                                  className="w-full h-auto max-h-68 object-contain rounded-lg"
+                                />
+                              </div>
+                            ))}
+                          </div>
+                        );
+                      })()}
                     </div>
 
                     <div className="grid sm:grid-cols-2 gap-2 text-xs">
@@ -1190,84 +1856,173 @@ export const TestsView: React.FC<TestsViewProps> = ({
       );
     }
 
-    return (
-      <div className="space-y-5">
+    const answeredCount = activeTest.questions.reduce(
+      (acc, q) => (typeof answers[q.id] === 'number' ? acc + 1 : acc),
+      0
+    );
+
+    const activeExamOverlay = (
+      <div
+        onContextMenu={(e) => e.preventDefault()}
+        className="fixed inset-0 z-[9999] w-screen h-[100dvh] bg-slate-50 dark:bg-slate-950 flex flex-col overflow-hidden m-0 p-0 pb-safe"
+      >
         {attachmentModal}
-        <div className="bg-[#0A192F] text-white rounded-2xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0 flex-1">
-            <button
-              type="button"
-              onClick={() => {
-                setActiveTest(null);
-                setResult(null);
-              }}
-              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl bg-white/10 hover:bg-white/20 shrink-0"
-            >
-              <ArrowLeft className="w-5 h-5" />
-            </button>
+        <div className="bg-[#0A192F] text-white px-3 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-2.5 shrink-0 border-b border-white/10">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            <div className="w-8 h-8 rounded-xl bg-amber-400/15 border border-amber-400/30 flex items-center justify-center shrink-0">
+              <ShieldCheck className="w-4 h-4 text-amber-400" />
+            </div>
             <div className="min-w-0 flex-1">
-              <div className="text-xs text-amber-400 font-semibold truncate">{activeTest.subject}</div>
-              <h3 className="font-display text-base sm:text-lg font-bold truncate">{activeTest.title}</h3>
+              <div className="text-[11px] text-amber-400 font-semibold truncate">
+                {activeTest.subject} · {answeredCount}/{activeTest.questions.length} Answered
+              </div>
+              <h3 className="font-display text-sm sm:text-base font-bold truncate">{activeTest.title}</h3>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 bg-[#112240] border border-amber-400/40 px-3.5 py-2 rounded-xl font-mono text-sm font-bold text-amber-400 tabular-nums shrink-0">
-            <Clock className="w-4 h-4 shrink-0" />
-            <span>
-              {String(mins).padStart(2, '0')}:{String(secs).padStart(2, '0')}
-            </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-1.5 bg-[#112240] border border-amber-400/40 px-3 py-1.5 rounded-xl font-mono text-xs sm:text-sm font-bold text-amber-400 tabular-nums shrink-0">
+              <Clock className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                {String(mins).padStart(2, '0')}:{String(secs).padStart(2, '0')}
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={handleSubmitTest}
+              className="min-h-[36px] px-3.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#0A192F] text-xs font-bold inline-flex items-center gap-1.5 shrink-0 disabled:opacity-50 transition"
+            >
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              <span>{submitting ? 'Submitting...' : 'Submit Test'}</span>
+            </button>
           </div>
         </div>
 
-        {renderAttachmentBar(activeTest.attachments, {
-          testId: activeTest.id,
-          courseId: activeTest.course_id,
-          subject: activeTest.subject,
-          testTitle: activeTest.title,
-        })}
+        {activeTest.questions.length > 0 && (
+          <div className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-3 sm:px-5 py-2 flex items-center gap-1.5 overflow-x-auto shrink-0">
+            <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mr-1 shrink-0">
+              Questions:
+            </span>
+            {activeTest.questions.map((q, idx) => {
+              const isAnswered = typeof answers[q.id] === 'number';
+              return (
+                <button
+                  key={q.id}
+                  type="button"
+                  onClick={() =>
+                    document.getElementById(`exam-q-${q.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                  }
+                  className={`min-w-[30px] h-7 px-2 rounded-lg text-[11px] font-bold tabular-nums shrink-0 transition ${
+                    isAnswered
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  {idx + 1}
+                </button>
+              );
+            })}
+          </div>
+        )}
 
-        <div className="space-y-4">
-          {activeTest.questions.map((q, idx) => (
-            <div key={q.id} className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3">
-              <div className="flex items-start justify-between gap-3">
-                <div className="text-sm font-semibold text-[#0A192F] dark:text-white min-w-0 break-words">
-                  Q{idx + 1}. {q.question}
+        <div className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-6 py-4">
+          <div className="max-w-4xl mx-auto space-y-4 pb-8">
+            {renderAttachmentBar(activeTest.attachments, {
+              testId: activeTest.id,
+              courseId: activeTest.course_id,
+              subject: activeTest.subject,
+              testTitle: activeTest.title,
+            })}
+
+            <div className="space-y-4">
+              {activeTest.questions.map((q, idx) => (
+                <div
+                  id={`exam-q-${q.id}`}
+                  key={q.id}
+                  className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3"
+                >
+                  <div className="space-y-2">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="text-sm font-semibold text-[#0A192F] dark:text-white min-w-0 break-words whitespace-pre-wrap">
+                        Q{idx + 1}. {q.question}
+                      </div>
+                      <span className="text-xs text-slate-500 dark:text-slate-400 font-mono shrink-0 tabular-nums">
+                        {q.marks} Marks
+                      </span>
+                    </div>
+                    {(() => {
+                      const imgs =
+                        Array.isArray(q.imageUrls) && q.imageUrls.length > 0
+                          ? q.imageUrls.map((u) => String(u).trim()).filter(Boolean)
+                          : q.imageUrl && q.imageUrl.trim()
+                            ? [q.imageUrl.trim()]
+                            : [];
+                      if (imgs.length === 0) return null;
+                      return (
+                        <div className={`grid gap-2.5 pt-1 ${imgs.length === 1 ? 'max-w-md' : 'grid-cols-1 sm:grid-cols-2'}`}>
+                          {imgs.map((url, i) => (
+                            <div
+                              key={i}
+                              className="rounded-xl overflow-hidden max-h-72 border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 p-1 flex items-center justify-center"
+                            >
+                              <img
+                                src={url}
+                                alt={`Question ${idx + 1} figure ${i + 1}`}
+                                className="w-full h-auto max-h-68 object-contain rounded-lg"
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      );
+                    })()}
+                  </div>
+                  <div className="grid sm:grid-cols-2 gap-2.5">
+                    {q.options.map((opt, optIdx) => {
+                      const selected = answers[q.id] === optIdx;
+                      const optionLabel = String.fromCharCode(65 + optIdx);
+                      return (
+                        <button
+                          key={optIdx}
+                          type="button"
+                          onClick={() => setAnswers((prev) => ({ ...prev, [q.id]: optIdx }))}
+                          className={`min-w-0 w-full min-h-[46px] text-left px-3.5 py-2.5 rounded-xl border text-xs sm:text-sm font-medium transition break-words flex items-start gap-2.5 ${
+                            selected
+                              ? 'bg-[#0A192F] text-white border-[#0A192F] dark:border-amber-400 ring-2 ring-amber-400/40'
+                              : 'bg-slate-50 dark:bg-slate-800 text-slate-800 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-[#0A192F] dark:hover:border-amber-400'
+                          }`}
+                        >
+                          <span
+                            className={`w-6 h-6 rounded-md text-xs font-bold flex items-center justify-center shrink-0 mt-0.5 ${
+                              selected
+                                ? 'bg-amber-400 text-[#0A192F]'
+                                : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                            }`}
+                          >
+                            {optionLabel}
+                          </span>
+                          <span className="min-w-0 flex-1 break-words">{opt}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-                <span className="text-xs text-slate-500 dark:text-slate-400 font-mono shrink-0 tabular-nums">{q.marks} Marks</span>
-              </div>
-              <div className="grid sm:grid-cols-2 gap-2.5">
-                {q.options.map((opt, optIdx) => {
-                  const selected = answers[q.id] === optIdx;
-                  return (
-                    <button
-                      key={optIdx}
-                      type="button"
-                      onClick={() => setAnswers((prev) => ({ ...prev, [q.id]: optIdx }))}
-                      className={`min-w-0 w-full min-h-[44px] text-left px-3.5 py-2.5 rounded-xl border text-xs sm:text-sm font-medium transition break-words ${
-                        selected
-                          ? 'bg-[#0A192F] text-white border-[#0A192F] dark:border-amber-400'
-                          : 'bg-slate-50 dark:bg-slate-800 text-slate-800 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-[#0A192F] dark:hover:border-amber-400'
-                      }`}
-                    >
-                      {opt}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          ))}
+              ))}
 
-          <button
-            type="button"
-            disabled={submitting}
-            onClick={handleSubmitTest}
-            className="w-full h-12 rounded-xl bg-[#0A192F] text-amber-400 font-semibold text-sm hover:bg-[#112240] transition disabled:opacity-50"
-          >
-            {submitting ? 'Submitting & Grading...' : 'Submit Test'}
-          </button>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={handleSubmitTest}
+                className="w-full h-12 rounded-xl bg-[#0A192F] text-amber-400 font-semibold text-sm hover:bg-[#112240] transition disabled:opacity-50"
+              >
+                {submitting ? 'Submitting & Grading...' : 'Submit Test & Return to Prime Study'}
+              </button>
+            </div>
+          </div>
         </div>
       </div>
     );
+    return typeof document !== 'undefined' ? createPortal(activeExamOverlay, document.body) : activeExamOverlay;
   }
 
   // Unified Test List
@@ -1581,6 +2336,7 @@ export const TestsView: React.FC<TestsViewProps> = ({
           const hasAttempted = test.attempt_count > 0;
           const attachments = test.attachments || [];
           const hasQuestions = test.question_count > 0;
+          const hasExternalPortal = Boolean(test.has_external_url || test.external_url);
           const scorePct =
             test.latest_score !== null && test.total_marks > 0
               ? Math.round((test.latest_score / test.total_marks) * 100)
@@ -1613,6 +2369,7 @@ export const TestsView: React.FC<TestsViewProps> = ({
                 <div className="p-4 sm:p-5 min-w-0">
                   <div className="text-xs text-amber-600 dark:text-amber-400 font-semibold break-words">
                     {test.subject}
+                    {hasExternalPortal ? ' · Online Test' : ''}
                     {hasQuestions ? ` · ${test.question_count} Questions` : ''}
                     {attachments.length > 0
                       ? ` · ${attachments.length} File${attachments.length === 1 ? '' : 's'}`
@@ -1720,6 +2477,23 @@ export const TestsView: React.FC<TestsViewProps> = ({
                     <Lock className="w-4 h-4 shrink-0" />
                     <span>Unlock Course to Start</span>
                   </button>
+                ) : !hasQuestions && hasExternalPortal ? (
+                  <div className="space-y-2">
+                    {hasAttempted && (
+                      <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>Submitted</span>
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void startTest(test.id, { forceExternalPortal: true })}
+                      className="w-full min-h-[44px] rounded-xl bg-[#0A192F] text-white text-xs font-semibold flex items-center justify-center gap-2 hover:bg-[#112240] transition"
+                    >
+                      <Globe className="w-4 h-4 text-amber-400 shrink-0" />
+                      <span>{hasAttempted ? 'Retake Test in Full Screen' : 'Start Test'}</span>
+                    </button>
+                  </div>
                 ) : !hasQuestions && attachments.length > 0 ? (
                   <div className="flex flex-col sm:flex-row gap-2">
                     <button
@@ -1741,44 +2515,68 @@ export const TestsView: React.FC<TestsViewProps> = ({
                     </button>
                   </div>
                 ) : hasAttempted ? (
-                  <div className="flex flex-col sm:flex-row gap-2">
-                    <button
-                      type="button"
-                      onClick={() => viewResults(test.id)}
-                      className="flex-1 min-h-[44px] rounded-xl bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-2 hover:bg-emerald-800 transition"
-                    >
-                      <BarChart3 className="w-4 h-4 text-amber-300 shrink-0" />
-                      <span>See Results</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={Boolean(attProgressMap[`testpaper_${test.id}`])}
-                      onClick={() => void handleDownloadTestPaper(test)}
-                      className="min-h-[44px] px-3.5 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold flex items-center justify-center gap-1.5 hover:bg-amber-300 transition disabled:opacity-60"
-                    >
-                      <Download className="w-4 h-4 shrink-0" />
-                      <span>{attProgressMap[`testpaper_${test.id}`] ? 'Saving...' : 'Download'}</span>
-                    </button>
+                  <div className="space-y-2">
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <button
+                        type="button"
+                        onClick={() => viewResults(test.id)}
+                        className="flex-1 min-h-[44px] rounded-xl bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-2 hover:bg-emerald-800 transition"
+                      >
+                        <BarChart3 className="w-4 h-4 text-amber-300 shrink-0" />
+                        <span>See Results</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(attProgressMap[`testpaper_${test.id}`])}
+                        onClick={() => void handleDownloadTestPaper(test)}
+                        className="min-h-[44px] px-3.5 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold flex items-center justify-center gap-1.5 hover:bg-amber-300 transition disabled:opacity-60"
+                      >
+                        <Download className="w-4 h-4 shrink-0" />
+                        <span>{attProgressMap[`testpaper_${test.id}`] ? 'Saving...' : 'Download'}</span>
+                      </button>
+                    </div>
+                    {hasExternalPortal && (
+                      <button
+                        type="button"
+                        onClick={() => void startTest(test.id, { forceExternalPortal: true })}
+                        className="w-full min-h-[40px] rounded-xl bg-slate-100 dark:bg-slate-800 text-[#0A192F] dark:text-amber-400 text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-slate-200 dark:hover:bg-slate-700 transition"
+                      >
+                        <Globe className="w-3.5 h-3.5 shrink-0" />
+                        <span>Start Online Test</span>
+                      </button>
+                    )}
                   </div>
                 ) : (
-                  <div className="flex flex-col sm:flex-row gap-2">
-                    <button
-                      type="button"
-                      onClick={() => startTest(test.id)}
-                      className="flex-1 min-h-[44px] rounded-xl bg-[#0A192F] text-white text-xs font-semibold flex items-center justify-center gap-2 hover:bg-[#112240] transition"
-                    >
-                      <Play className="w-4 h-4 text-amber-400 shrink-0" />
-                      <span>Start Test</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={Boolean(attProgressMap[`testpaper_${test.id}`])}
-                      onClick={() => void handleDownloadTestPaper(test)}
-                      className="min-h-[44px] px-3.5 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold flex items-center justify-center gap-1.5 hover:bg-amber-300 transition disabled:opacity-60"
-                    >
-                      <Download className="w-4 h-4 shrink-0" />
-                      <span>{attProgressMap[`testpaper_${test.id}`] ? 'Saving...' : 'Download'}</span>
-                    </button>
+                  <div className="space-y-2">
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void startTest(test.id)}
+                        className="flex-1 min-h-[44px] rounded-xl bg-[#0A192F] text-white text-xs font-semibold flex items-center justify-center gap-2 hover:bg-[#112240] transition"
+                      >
+                        <Play className="w-4 h-4 text-amber-400 shrink-0" />
+                        <span>Start Test</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(attProgressMap[`testpaper_${test.id}`])}
+                        onClick={() => void handleDownloadTestPaper(test)}
+                        className="min-h-[44px] px-3.5 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold flex items-center justify-center gap-1.5 hover:bg-amber-300 transition disabled:opacity-60"
+                      >
+                        <Download className="w-4 h-4 shrink-0" />
+                        <span>{attProgressMap[`testpaper_${test.id}`] ? 'Saving...' : 'Download'}</span>
+                      </button>
+                    </div>
+                    {hasExternalPortal && (
+                      <button
+                        type="button"
+                        onClick={() => void startTest(test.id, { forceExternalPortal: true })}
+                        className="w-full min-h-[40px] rounded-xl bg-slate-100 dark:bg-slate-800 text-[#0A192F] dark:text-amber-400 text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-slate-200 dark:hover:bg-slate-700 transition"
+                      >
+                        <Globe className="w-3.5 h-3.5 shrink-0" />
+                        <span>Start Online Test</span>
+                      </button>
+                    )}
                   </div>
                 )}
 

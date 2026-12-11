@@ -216,6 +216,9 @@ jobs:
                 { key: "android.permission.VIBRATE", tag: "    <uses-permission android:name=\"android.permission.VIBRATE\" />" },
                 { key: "android.permission.RECEIVE_BOOT_COMPLETED", tag: "    <uses-permission android:name=\"android.permission.RECEIVE_BOOT_COMPLETED\" />" },
                 { key: "android.permission.WAKE_LOCK", tag: "    <uses-permission android:name=\"android.permission.WAKE_LOCK\" />" },
+                { key: "android.permission.SCHEDULE_EXACT_ALARM", tag: "    <uses-permission android:name=\"android.permission.SCHEDULE_EXACT_ALARM\" />" },
+                { key: "android.permission.USE_EXACT_ALARM", tag: "    <uses-permission android:name=\"android.permission.USE_EXACT_ALARM\" />" },
+                { key: "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", tag: "    <uses-permission android:name=\"android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS\" />" },
                 { key: "android.permission.READ_MEDIA_IMAGES", tag: "    <uses-permission android:name=\"android.permission.READ_MEDIA_IMAGES\" />" },
                 { key: "android.permission.READ_MEDIA_VIDEO", tag: "    <uses-permission android:name=\"android.permission.READ_MEDIA_VIDEO\" />" },
                 { key: "android.permission.READ_MEDIA_AUDIO", tag: "    <uses-permission android:name=\"android.permission.READ_MEDIA_AUDIO\" />" },
@@ -238,7 +241,7 @@ jobs:
               if (!manifest.includes("NotificationAlarmReceiver")) {
                 manifest = manifest.replace(
                   "</application>",
-                  "        <receiver\n            android:name=\".NotificationAlarmReceiver\"\n            android:enabled=\"true\"\n            android:exported=\"true\">\n            <intent-filter>\n                <action android:name=\"android.intent.action.BOOT_COMPLETED\" />\n                <action android:name=\"android.intent.action.MY_PACKAGE_REPLACED\" />\n                <action android:name=\"edu.primestudy.class10.v2.ACTION_NOTIFICATION_POLL\" />\n            </intent-filter>\n        </receiver>\n    </application>"
+                  "        <receiver\n            android:name=\".NotificationAlarmReceiver\"\n            android:enabled=\"true\"\n            android:exported=\"true\">\n            <intent-filter>\n                <action android:name=\"android.intent.action.BOOT_COMPLETED\" />\n                <action android:name=\"android.intent.action.LOCKED_BOOT_COMPLETED\" />\n                <action android:name=\"android.intent.action.QUICKBOOT_POWERON\" />\n                <action android:name=\"com.htc.intent.action.QUICKBOOT_POWERON\" />\n                <action android:name=\"android.intent.action.MY_PACKAGE_REPLACED\" />\n                <action android:name=\"android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED\" />\n                <action android:name=\"edu.primestudy.class10.v2.ACTION_NOTIFICATION_POLL\" />\n            </intent-filter>\n        </receiver>\n    </application>"
                 );
               }
               if (!manifest.includes("android:hardwareAccelerated")) {
@@ -256,6 +259,24 @@ jobs:
               );
               fs.writeFileSync(manifestPath, manifest);
             }
+
+            // Ensure res/xml/file_paths.xml includes cache-path & files-path for FileProvider default file viewer Intents
+            const xmlDir = path.join(appMain, "res", "xml");
+            fs.mkdirSync(xmlDir, { recursive: true });
+            const filePathsXml = path.join(xmlDir, "file_paths.xml");
+            let fpXml = fs.existsSync(filePathsXml)
+              ? fs.readFileSync(filePathsXml, "utf8")
+              : "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<paths xmlns:android=\"http://schemas.android.com/apk/res/android\">\n</paths>\n";
+            if (!fpXml.includes("<cache-path")) {
+              fpXml = fpXml.replace("</paths>", "    <cache-path name=\"shared_cache\" path=\".\" />\n</paths>");
+            }
+            if (!fpXml.includes("<files-path")) {
+              fpXml = fpXml.replace("</paths>", "    <files-path name=\"shared_files\" path=\".\" />\n</paths>");
+            }
+            if (!fpXml.includes("<external-path")) {
+              fpXml = fpXml.replace("</paths>", "    <external-path name=\"my_images\" path=\".\" />\n</paths>");
+            }
+            fs.writeFileSync(filePathsXml, fpXml);
 
             // 3. Patch styles.xml so statusBarColor and navigationBarColor are #000000 (never bright white)
             for (const rel of ["res/values/styles.xml", "res/values-night/styles.xml"]) {

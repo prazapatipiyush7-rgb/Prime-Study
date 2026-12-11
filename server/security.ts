@@ -35,6 +35,8 @@ const SESSION_SECRET_KEY = (() => {
   return crypto.randomBytes(32).toString('hex');
 })();
 
+const PORTAL_CIPHER_KEY = crypto.createHash('sha256').update(SESSION_SECRET_KEY).digest();
+
 export const COOKIE_NAME = 'prime_study_session';
 
 export interface SessionPayload {
@@ -113,6 +115,38 @@ export function verifySessionToken(token: string | undefined): SessionPayload | 
   }
 }
 
+export function sealPortalPayload(payload: Record<string, unknown>): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', PORTAL_CIPHER_KEY, iv);
+  const encrypted = Buffer.concat([
+    cipher.update(JSON.stringify(payload), 'utf8'),
+    cipher.final(),
+  ]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([iv, tag, encrypted]).toString('base64url');
+}
+
+export function unsealPortalPayload<T = Record<string, unknown>>(token: string | undefined): T | null {
+  if (!token || typeof token !== 'string') return null;
+  try {
+    const raw = Buffer.from(token, 'base64url');
+    if (raw.length <= 28) return null;
+    const iv = raw.subarray(0, 12);
+    const tag = raw.subarray(12, 28);
+    const encrypted = raw.subarray(28);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', PORTAL_CIPHER_KEY, iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
+    const parsed = JSON.parse(decrypted) as T & { exp?: unknown };
+    if (parsed && typeof parsed.exp === 'number' && Date.now() > parsed.exp) {
+      return null;
+    }
+    return parsed as T;
+  } catch {
+    return null;
+  }
+}
+
 export function parseCookies(cookieHeader: string | undefined): Record<string, string> {
   const cookies: Record<string, string> = {};
   if (!cookieHeader) return cookies;
@@ -160,6 +194,10 @@ export function extractSession(req: Request): SessionPayload | null {
 }
 
 export function verifyCsrfIfCookieAuth(req: Request, res: Response, next: NextFunction): void {
+  if (req.path.startsWith('/test-portal/s/') || req.originalUrl.startsWith('/api/test-portal/s/')) {
+    next();
+    return;
+  }
   const method = req.method.toUpperCase();
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
     next();

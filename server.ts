@@ -17,8 +17,10 @@ import {
   isValidHttpOrLocalUrl,
   normalizeMobile,
   resolveSafeUploadPath,
+  sealPortalPayload,
   setSessionCookie,
   signSessionToken,
+  unsealPortalPayload,
   verifyCsrfIfCookieAuth,
   verifyPassword,
 } from './server/security.ts';
@@ -71,28 +73,6 @@ let activeCloudAdminPasscode = process.env.ADMIN_PASSCODE?.trim() || readStoredC
 let inflightSqliteSync: Promise<void> | null = null;
 let hasInitialBatchSqliteSync = false;
 
-function getServerCloudAdminPasscode(): string {
-  if (!activeCloudAdminPasscode) {
-    activeCloudAdminPasscode = readStoredCloudAdminPasscode();
-  }
-  return process.env.ADMIN_PASSCODE?.trim() || activeCloudAdminPasscode;
-}
-
-function setServerCloudAdminPasscode(passcode: string): void {
-  const clean = String(passcode || '').trim();
-  if (!clean) return;
-  activeCloudAdminPasscode = clean;
-  try {
-    db.prepare(
-      `INSERT INTO app_settings (key, value, updated_at)
-       VALUES ('cloud_admin_passcode', ?, ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
-    ).run(clean, new Date().toISOString());
-  } catch {
-    // ignore non-fatal SQLite settings write failure
-  }
-}
-
 function resolveVapidSubject(rawSubject?: string): string {
   const candidate = (rawSubject || '').trim();
   if (candidate) {
@@ -132,38 +112,328 @@ function applyVapidDetails(subject: string, publicKey: string, privateKey: strin
   }
 }
 
-const VAPID_KEYS = (() => {
+const VAPID_SUBJECT = resolveVapidSubject(process.env.VAPID_SUBJECT);
+const HAS_ENV_VAPID = Boolean(process.env.VAPID_PUBLIC_KEY?.trim() && process.env.VAPID_PRIVATE_KEY?.trim());
+const VAPID_FILE_PATH = path.resolve(path.dirname(UPLOADS_DIR), '.vapid_keys.json');
+
+const VAPID_KEYS: { publicKey: string; privateKey: string } = (() => {
   const envPub = process.env.VAPID_PUBLIC_KEY?.trim();
   const envPriv = process.env.VAPID_PRIVATE_KEY?.trim();
-  const subject = resolveVapidSubject(process.env.VAPID_SUBJECT);
-  if (envPub && envPriv && applyVapidDetails(subject, envPub, envPriv)) {
+  if (envPub && envPriv && applyVapidDetails(VAPID_SUBJECT, envPub, envPriv)) {
     return { publicKey: envPub, privateKey: envPriv };
   }
-  const dataDir = path.resolve(process.cwd(), 'data');
-  const vapidFile = path.resolve(dataDir, '.vapid_keys.json');
-  try {
-    if (!fs.existsSync(dataDir)) {
-      fs.mkdirSync(dataDir, { recursive: true });
+  const candidateFiles = Array.from(
+    new Set([VAPID_FILE_PATH, path.resolve(process.cwd(), 'data', '.vapid_keys.json')])
+  );
+  for (const file of candidateFiles) {
+    try {
+      if (fs.existsSync(file)) {
+        const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as {
+          publicKey?: string;
+          privateKey?: string;
+        };
+        if (parsed.publicKey && parsed.privateKey && applyVapidDetails(VAPID_SUBJECT, parsed.publicKey, parsed.privateKey)) {
+          return { publicKey: parsed.publicKey, privateKey: parsed.privateKey };
+        }
+      }
+    } catch {
+      // try next candidate
     }
-    if (fs.existsSync(vapidFile)) {
-      const parsed = JSON.parse(fs.readFileSync(vapidFile, 'utf8')) as {
-        publicKey?: string;
-        privateKey?: string;
-      };
-      if (parsed.publicKey && parsed.privateKey && applyVapidDetails(subject, parsed.publicKey, parsed.privateKey)) {
-        return { publicKey: parsed.publicKey, privateKey: parsed.privateKey };
+  }
+  const generated = generateVAPIDKeys();
+  try {
+    const dir = path.dirname(VAPID_FILE_PATH);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(VAPID_FILE_PATH, JSON.stringify(generated), { mode: 0o600 });
+  } catch {
+    // ignore write error on read-only path
+  }
+  applyVapidDetails(VAPID_SUBJECT, generated.publicKey, generated.privateKey);
+  return generated;
+})();
+
+let fallbackBootVapidKeys: { publicKey: string; privateKey: string } | null = null;
+
+function persistVapidKeysToDisk(keys: { publicKey: string; privateKey: string }): void {
+  try {
+    const dir = path.dirname(VAPID_FILE_PATH);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(VAPID_FILE_PATH, JSON.stringify(keys), { mode: 0o600 });
+  } catch {
+    // ignore
+  }
+}
+
+const PUSH_SUBS_JSON = path.resolve(path.dirname(UPLOADS_DIR), 'push_subscriptions.json');
+let pushVaultSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let pushVaultHydrated = false;
+
+interface PersistedPushSubRow {
+  id: string;
+  user_id: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  user_agent?: string;
+  created_at: string;
+}
+
+function derivePushVaultKey(passcode: string): Buffer {
+  return crypto.createHash('sha256').update(`prime-study-push-vault-v1:${passcode}`).digest();
+}
+
+function encryptPushVaultPayload(passcode: string, data: unknown): string {
+  const key = derivePushVaultKey(passcode);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(JSON.stringify(data), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return JSON.stringify({
+    v: 1,
+    iv: iv.toString('base64'),
+    tag: tag.toString('base64'),
+    ct: encrypted.toString('base64'),
+  });
+}
+
+function decryptPushVaultPayload(
+  passcode: string,
+  rawMessage: string
+): {
+  vapid?: { publicKey?: string; privateKey?: string };
+  subscriptions?: PersistedPushSubRow[];
+} | null {
+  try {
+    const outer = JSON.parse(rawMessage) as { vault?: string; v?: number; iv?: string; tag?: string; ct?: string };
+    const blob = outer.vault ? (JSON.parse(outer.vault) as { iv?: string; tag?: string; ct?: string }) : outer;
+    if (!blob?.iv || !blob?.tag || !blob?.ct) return null;
+    const key = derivePushVaultKey(passcode);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(blob.iv, 'base64'));
+    decipher.setAuthTag(Buffer.from(blob.tag, 'base64'));
+    const decrypted = Buffer.concat([
+      decipher.update(Buffer.from(blob.ct, 'base64')),
+      decipher.final(),
+    ]).toString('utf8');
+    return JSON.parse(decrypted) as {
+      vapid?: { publicKey?: string; privateKey?: string };
+      subscriptions?: PersistedPushSubRow[];
+    };
+  } catch {
+    return null;
+  }
+}
+
+function mergePushSubscriptionsIntoDb(subs: PersistedPushSubRow[]): number {
+  let added = 0;
+  for (const s of subs) {
+    if (!s?.endpoint || !s?.p256dh || !s?.auth || !s.endpoint.startsWith('https://')) continue;
+    const existing = db.prepare('SELECT id FROM push_subscriptions WHERE endpoint = ?').get(s.endpoint);
+    if (!existing) {
+      db.prepare(
+        'INSERT OR IGNORE INTO push_subscriptions (id, user_id, endpoint, p256dh, auth, user_agent, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      ).run(
+        s.id || generateId('psh'),
+        s.user_id || '',
+        s.endpoint,
+        s.p256dh,
+        s.auth,
+        s.user_agent || '',
+        s.created_at || new Date().toISOString()
+      );
+      added += 1;
+    }
+  }
+  return added;
+}
+
+async function syncPushVaultToCloud(passcodeOverride?: string): Promise<void> {
+  const passcode = (passcodeOverride || getServerCloudAdminPasscode()).trim();
+  if (!passcode) return;
+  try {
+    const subs = db
+      .prepare('SELECT id, user_id, endpoint, p256dh, auth, user_agent, created_at FROM push_subscriptions')
+      .all() as unknown as PersistedPushSubRow[];
+    const vaultCipher = encryptPushVaultPayload(passcode, {
+      vapid: { publicKey: VAPID_KEYS.publicKey, privateKey: VAPID_KEYS.privateKey },
+      subscriptions: subs,
+    });
+    await upsertBatchEntity(passcode, 'notification', {
+      id: 'meta_push_vault_v1',
+      user_id: '__entity_meta__',
+      type: 'entity_meta_sync',
+      title: 'meta:push_vault:v1',
+      message: JSON.stringify({ kind: 'push_vault', vault: vaultCipher }),
+      target_screen: 'admin',
+      target_id: 'push_vault_v1',
+      created_at: new Date().toISOString(),
+    });
+  } catch {
+    // non-fatal cloud vault sync failure
+  }
+}
+
+function schedulePushVaultCloudSync(): void {
+  if (!getServerCloudAdminPasscode()) return;
+  if (pushVaultSyncTimer) {
+    clearTimeout(pushVaultSyncTimer);
+  }
+  pushVaultSyncTimer = setTimeout(() => {
+    pushVaultSyncTimer = null;
+    void syncPushVaultToCloud();
+  }, 1200);
+}
+
+async function hydratePushVaultFromCloud(passcodeOverride?: string, forcePull = false): Promise<void> {
+  const passcode = (passcodeOverride || getServerCloudAdminPasscode()).trim();
+  if (!passcode) return;
+  try {
+    const cloud = await pullBatchContent(forcePull);
+    const vaultRow = cloud.notifications.find(
+      (n) => n.id === 'meta_push_vault_v1' || (n.type === 'entity_meta_sync' && n.target_id === 'push_vault_v1')
+    );
+    if (!vaultRow?.message) {
+      pushVaultHydrated = true;
+      await syncPushVaultToCloud(passcode);
+      return;
+    }
+    const decoded = decryptPushVaultPayload(passcode, vaultRow.message);
+    if (!decoded) return;
+
+    let mergedCount = 0;
+    if (Array.isArray(decoded.subscriptions) && decoded.subscriptions.length > 0) {
+      mergedCount = mergePushSubscriptionsIntoDb(decoded.subscriptions);
+      if (mergedCount > 0) {
+        savePersistedPushSubscriptions(false);
       }
     }
-    const generated = generateVAPIDKeys();
-    fs.writeFileSync(vapidFile, JSON.stringify(generated), { mode: 0o600 });
-    applyVapidDetails(subject, generated.publicKey, generated.privateKey);
-    return generated;
+
+    if (
+      !HAS_ENV_VAPID &&
+      decoded.vapid?.publicKey &&
+      decoded.vapid?.privateKey &&
+      decoded.vapid.publicKey !== VAPID_KEYS.publicKey
+    ) {
+      const previous = { publicKey: VAPID_KEYS.publicKey, privateKey: VAPID_KEYS.privateKey };
+      if (applyVapidDetails(VAPID_SUBJECT, decoded.vapid.publicKey, decoded.vapid.privateKey)) {
+        fallbackBootVapidKeys = previous;
+        VAPID_KEYS.publicKey = decoded.vapid.publicKey;
+        VAPID_KEYS.privateKey = decoded.vapid.privateKey;
+        persistVapidKeysToDisk(VAPID_KEYS);
+      }
+    }
+    pushVaultHydrated = true;
   } catch {
-    const generated = generateVAPIDKeys();
-    applyVapidDetails(subject, generated.publicKey, generated.privateKey);
-    return generated;
+    // non-fatal vault hydration failure
   }
-})();
+}
+
+function getServerCloudAdminPasscode(): string {
+  if (!activeCloudAdminPasscode) {
+    activeCloudAdminPasscode = readStoredCloudAdminPasscode();
+  }
+  return process.env.ADMIN_PASSCODE?.trim() || activeCloudAdminPasscode;
+}
+
+function setServerCloudAdminPasscode(passcode: string): void {
+  const clean = String(passcode || '').trim();
+  if (!clean) return;
+  activeCloudAdminPasscode = clean;
+  try {
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('cloud_admin_passcode', ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    ).run(clean, new Date().toISOString());
+  } catch {
+    // ignore non-fatal SQLite settings write failure
+  }
+  if (!pushVaultHydrated) {
+    void hydratePushVaultFromCloud(clean, false);
+  }
+}
+
+function loadPersistedPushSubscriptions(): void {
+  try {
+    const dir = path.dirname(PUSH_SUBS_JSON);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    if (fs.existsSync(PUSH_SUBS_JSON)) {
+      const subs = JSON.parse(fs.readFileSync(PUSH_SUBS_JSON, 'utf8')) as PersistedPushSubRow[];
+      if (Array.isArray(subs)) {
+        mergePushSubscriptionsIntoDb(subs);
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function savePersistedPushSubscriptions(syncCloud = true): void {
+  try {
+    const dir = path.dirname(PUSH_SUBS_JSON);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const all = db.prepare('SELECT id, user_id, endpoint, p256dh, auth, user_agent, created_at FROM push_subscriptions').all();
+    fs.writeFileSync(PUSH_SUBS_JSON, JSON.stringify(all, null, 2), { mode: 0o600 });
+  } catch {
+    // ignore
+  }
+  if (syncCloud) {
+    schedulePushVaultCloudSync();
+  }
+}
+
+async function deliverSingleWebPush(
+  sub: { id: string; endpoint: string; p256dh: string; auth: string },
+  message: string,
+  topic?: string
+): Promise<'sent' | 'deleted' | 'failed'> {
+  const subscription = {
+    endpoint: sub.endpoint,
+    keys: { p256dh: sub.p256dh, auth: sub.auth },
+  };
+  const safeTopic = topic ? topic.replace(/[^a-zA-Z0-9\-_]/g, '').slice(0, 32) : undefined;
+  const baseOptions = {
+    TTL: 60 * 60 * 24 * 7,
+    urgency: 'high' as const,
+    timeout: 7000,
+    ...(safeTopic ? { topic: safeTopic } : {}),
+  };
+
+  try {
+    await sendNotification(subscription, message, baseOptions);
+    return 'sent';
+  } catch (err: unknown) {
+    const statusCode =
+      err && typeof err === 'object' && 'statusCode' in err ? Number((err as { statusCode?: unknown }).statusCode) : 0;
+    if ((statusCode === 401 || statusCode === 403) && fallbackBootVapidKeys) {
+      try {
+        await sendNotification(subscription, message, {
+          ...baseOptions,
+          vapidDetails: {
+            subject: VAPID_SUBJECT,
+            publicKey: fallbackBootVapidKeys.publicKey,
+            privateKey: fallbackBootVapidKeys.privateKey,
+          },
+        });
+        return 'sent';
+      } catch (retryErr: unknown) {
+        const retryCode =
+          retryErr && typeof retryErr === 'object' && 'statusCode' in retryErr
+            ? Number((retryErr as { statusCode?: unknown }).statusCode)
+            : 0;
+        if (retryCode === 400 || retryCode === 401 || retryCode === 403 || retryCode === 404 || retryCode === 410) {
+          db.prepare('DELETE FROM push_subscriptions WHERE id = ?').run(sub.id);
+          return 'deleted';
+        }
+        return 'failed';
+      }
+    }
+    if (statusCode === 400 || statusCode === 401 || statusCode === 403 || statusCode === 404 || statusCode === 410) {
+      db.prepare('DELETE FROM push_subscriptions WHERE id = ?').run(sub.id);
+      return 'deleted';
+    }
+    return 'failed';
+  }
+}
 
 async function sendPushToAllSubscribers(payload: {
   title: string;
@@ -172,45 +442,49 @@ async function sendPushToAllSubscribers(payload: {
   tag?: string;
   targetScreen?: string;
   targetId?: string;
-}): Promise<void> {
+}): Promise<{ sent: number; deleted: number; total: number }> {
+  const passcode = getServerCloudAdminPasscode();
+  if (passcode && !pushVaultHydrated) {
+    await hydratePushVaultFromCloud(passcode, false);
+  }
   const subs = db
     .prepare('SELECT id, endpoint, p256dh, auth FROM push_subscriptions')
     .all() as Array<{ id: string; endpoint: string; p256dh: string; auth: string }>;
-  if (subs.length === 0) return;
+  if (subs.length === 0) return { sent: 0, deleted: 0, total: 0 };
+
+  const safeImage =
+    payload.image && (payload.image.startsWith('http://') || payload.image.startsWith('https://') || payload.image.startsWith('/'))
+      ? payload.image
+      : undefined;
+  const targetScreen = payload.targetScreen || 'home';
+  const targetId = payload.targetId || '';
+  const targetQuery = new URLSearchParams();
+  if (targetScreen) targetQuery.set('targetScreen', targetScreen);
+  if (targetId) targetQuery.set('targetId', targetId);
 
   const message = JSON.stringify({
     title: payload.title,
     body: payload.body,
     icon: '/pwa-192x192.png',
     badge: '/pwa-192x192.png',
-    image: payload.image && payload.image.startsWith('http') ? payload.image : undefined,
+    image: safeImage,
     tag: payload.tag || `prime-study-${Date.now()}`,
     data: {
-      targetScreen: payload.targetScreen || 'home',
-      targetId: payload.targetId || '',
-      url: '/',
+      targetScreen,
+      targetId,
+      url: targetQuery.toString() ? `/?${targetQuery.toString()}` : '/',
     },
   });
 
-  await Promise.allSettled(
-    subs.map(async (sub) => {
-      try {
-        await sendNotification(
-          {
-            endpoint: sub.endpoint,
-            keys: { p256dh: sub.p256dh, auth: sub.auth },
-          },
-          message
-        );
-      } catch (err: unknown) {
-        const statusCode =
-          err && typeof err === 'object' && 'statusCode' in err ? Number((err as { statusCode?: unknown }).statusCode) : 0;
-        if (statusCode === 404 || statusCode === 410) {
-          db.prepare('DELETE FROM push_subscriptions WHERE id = ?').run(sub.id);
-        }
-      }
-    })
+  const results = await Promise.all(
+    subs.map((sub) => deliverSingleWebPush(sub, message, payload.tag))
   );
+  const sent = results.filter((r) => r === 'sent').length;
+  const deleted = results.filter((r) => r === 'deleted').length;
+  if (deleted > 0) {
+    savePersistedPushSubscriptions(true);
+  }
+  return { sent, deleted, total: subs.length };
 }
 
 async function sendPushToUser(
@@ -223,10 +497,20 @@ async function sendPushToUser(
     targetId?: string;
   }
 ): Promise<void> {
+  const passcode = getServerCloudAdminPasscode();
+  if (passcode && !pushVaultHydrated) {
+    await hydratePushVaultFromCloud(passcode, false);
+  }
   const subs = db
     .prepare('SELECT id, endpoint, p256dh, auth FROM push_subscriptions WHERE user_id = ?')
     .all(userId) as Array<{ id: string; endpoint: string; p256dh: string; auth: string }>;
   if (subs.length === 0) return;
+
+  const targetScreen = payload.targetScreen || 'help_support';
+  const targetId = payload.targetId || '';
+  const targetQuery = new URLSearchParams();
+  if (targetScreen) targetQuery.set('targetScreen', targetScreen);
+  if (targetId) targetQuery.set('targetId', targetId);
 
   const message = JSON.stringify({
     title: payload.title,
@@ -235,31 +519,18 @@ async function sendPushToUser(
     badge: '/pwa-192x192.png',
     tag: payload.tag || `prime-study-reply-${Date.now()}`,
     data: {
-      targetScreen: payload.targetScreen || 'help_support',
-      targetId: payload.targetId || '',
-      url: '/',
+      targetScreen,
+      targetId,
+      url: targetQuery.toString() ? `/?${targetQuery.toString()}` : '/',
     },
   });
 
-  await Promise.allSettled(
-    subs.map(async (sub) => {
-      try {
-        await sendNotification(
-          {
-            endpoint: sub.endpoint,
-            keys: { p256dh: sub.p256dh, auth: sub.auth },
-          },
-          message
-        );
-      } catch (err: unknown) {
-        const statusCode =
-          err && typeof err === 'object' && 'statusCode' in err ? Number((err as { statusCode?: unknown }).statusCode) : 0;
-        if (statusCode === 404 || statusCode === 410) {
-          db.prepare('DELETE FROM push_subscriptions WHERE id = ?').run(sub.id);
-        }
-      }
-    })
+  const results = await Promise.all(
+    subs.map((sub) => deliverSingleWebPush(sub, message, payload.tag))
   );
+  if (results.some((r) => r === 'deleted')) {
+    savePersistedPushSubscriptions(true);
+  }
 }
 
 const DEFAULT_COURSE_TITLE = '10th Abhay Batch 2027';
@@ -1292,6 +1563,9 @@ async function syncAllStudentsWithSupabase(pushLocal = false): Promise<{
     }
 
     const passcode = getServerCloudAdminPasscode();
+    if (passcode && !pushVaultHydrated) {
+      await hydratePushVaultFromCloud(passcode, false);
+    }
     if (pushLocal && passcode) {
       const students = db.prepare("SELECT id FROM users WHERE role = 'student'").all() as Array<{ id: string }>;
       for (const s of students) {
@@ -1331,6 +1605,7 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
       {
         thumbnail_url?: string;
         folder_id?: string;
+        external_url?: string;
         attachments?: Array<{ id: string; name: string; url: string; mimeType: string; sizeLabel?: string }>;
       }
     >();
@@ -1375,6 +1650,7 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
             modules?: unknown;
             thumbnail_url?: string;
             folder_id?: string;
+            external_url?: string;
             attachments?: Array<{ id: string; name: string; url: string; mimeType: string; sizeLabel?: string }>;
             id?: string;
             course_id?: string;
@@ -1407,6 +1683,7 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
             testMetaMap.set(n.target_id, {
               thumbnail_url: parsed.thumbnail_url || '',
               folder_id: parsed.folder_id || '',
+              external_url: parsed.external_url || '',
               attachments: Array.isArray(parsed.attachments) ? parsed.attachments : [],
             });
           } else if (metaKind === 'notification') {
@@ -1550,14 +1827,15 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
 
       db.exec('DELETE FROM tests;');
       const upsertTest = db.prepare(`
-        INSERT OR REPLACE INTO tests (id, course_id, folder_id, title, subject, description, thumbnail_url, duration_minutes, total_marks, scheduled_date, questions_json, attachments_json, is_published, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT OR REPLACE INTO tests (id, course_id, folder_id, title, subject, description, thumbnail_url, duration_minutes, total_marks, scheduled_date, questions_json, attachments_json, external_url, is_published, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const t of cloud.tests) {
         const qJson = typeof t.questions_json === 'string' ? t.questions_json : JSON.stringify(t.questions_json || []);
         const meta = testMetaMap.get(String(t.id));
         const thumbUrl = String(meta?.thumbnail_url ?? t.thumbnail_url ?? '').trim();
         const folderId = String(meta?.folder_id ?? (t as unknown as Record<string, unknown>).folder_id ?? '').trim();
+        const externalUrl = String(meta?.external_url ?? (t as unknown as Record<string, unknown>).external_url ?? '').trim();
         const attachmentsJson = JSON.stringify(Array.isArray(meta?.attachments) ? meta.attachments : []);
         upsertTest.run(
           String(t.id),
@@ -1572,6 +1850,7 @@ async function syncBatchContentToSqlite(forceRefresh = false): Promise<void> {
           String(t.scheduled_date || ''),
           qJson,
           attachmentsJson,
+          externalUrl,
           t.is_published === false || t.is_published === 0 ? 0 : 1,
           String(t.created_at || new Date().toISOString())
         );
@@ -1869,10 +2148,25 @@ function applyApiCorsHeaders(req: express.Request, res: express.Response): void 
 }
 
 async function startServer() {
+  loadPersistedPushSubscriptions();
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '250mb' }));
-  app.use(express.urlencoded({ limit: '250mb', extended: true }));
+  const jsonParser = express.json({ limit: '250mb' });
+  const urlencodedParser = express.urlencoded({ limit: '250mb', extended: true });
+  app.use((req, res, next) => {
+    if (req.originalUrl.startsWith('/api/test-portal/s/')) {
+      next();
+      return;
+    }
+    jsonParser(req, res, next);
+  });
+  app.use((req, res, next) => {
+    if (req.originalUrl.startsWith('/api/test-portal/s/')) {
+      next();
+      return;
+    }
+    urlencodedParser(req, res, next);
+  });
   app.use('/api', (req, res, next) => {
     applyApiCorsHeaders(req, res);
     if (req.method === 'OPTIONS') {
@@ -1888,7 +2182,8 @@ async function startServer() {
   });
 
   // ==================== WEB PUSH SUBSCRIPTIONS ====================
-  app.get('/api/push/vapid-public-key', requireAuth, (_req, res) => {
+  app.get('/api/push/vapid-public-key', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.json({ publicKey: VAPID_KEYS.publicKey });
   });
 
@@ -1918,6 +2213,7 @@ async function startServer() {
         'INSERT INTO push_subscriptions (id, user_id, endpoint, p256dh, auth, user_agent, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
       ).run(generateId('psh'), req.authUser!.id, endpoint, p256dh, auth, userAgent, nowIso);
     }
+    savePersistedPushSubscriptions();
     res.json({ success: true });
   });
 
@@ -1928,6 +2224,7 @@ async function startServer() {
         endpoint,
         req.authUser!.id
       );
+      savePersistedPushSubscriptions();
     }
     res.json({ success: true });
   });
@@ -3009,7 +3306,7 @@ async function startServer() {
           ? minOrderRow.min_order - 1
           : 0;
       db.prepare(`
-        INSERT INTO folders (id, course_id, category, parent_folder_id, title, sort_order, created_at)
+        INSERT OR REPLACE INTO folders (id, course_id, category, parent_folder_id, title, sort_order, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?)
       `).run(id, courseId, category, parentFolderId, title, sortOrder, nowIso);
 
@@ -3307,6 +3604,34 @@ async function startServer() {
     }
   });
 
+  const FILE_MIME_BY_EXT: Record<string, string> = {
+    '.mp4': 'video/mp4',
+    '.m4v': 'video/mp4',
+    '.webm': 'video/webm',
+    '.ogg': 'video/ogg',
+    '.ogv': 'video/ogg',
+    '.mov': 'video/quicktime',
+    '.mkv': 'video/x-matroska',
+    '.m3u8': 'application/vnd.apple.mpegurl',
+    '.pdf': 'application/pdf',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+    '.svg': 'image/svg+xml',
+    '.txt': 'text/plain; charset=utf-8',
+    '.csv': 'text/csv; charset=utf-8',
+    '.doc': 'application/msword',
+    '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    '.ppt': 'application/vnd.ms-powerpoint',
+    '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    '.xls': 'application/vnd.ms-excel',
+    '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    '.zip': 'application/zip',
+    '.apk': 'application/vnd.android.package-archive',
+  };
+
   // Serve safe uploaded files with proper MIME types and byte-range support
   app.get('/api/files/upload/:filename', (req, res) => {
     const safePath = resolveSafeUploadPath(UPLOADS_DIR, req.params.filename);
@@ -3315,34 +3640,8 @@ async function startServer() {
       return;
     }
     const ext = path.extname(safePath).toLowerCase();
-    const mimeByExt: Record<string, string> = {
-      '.mp4': 'video/mp4',
-      '.m4v': 'video/mp4',
-      '.webm': 'video/webm',
-      '.ogg': 'video/ogg',
-      '.ogv': 'video/ogg',
-      '.mov': 'video/quicktime',
-      '.mkv': 'video/x-matroska',
-      '.m3u8': 'application/vnd.apple.mpegurl',
-      '.pdf': 'application/pdf',
-      '.png': 'image/png',
-      '.jpg': 'image/jpeg',
-      '.jpeg': 'image/jpeg',
-      '.webp': 'image/webp',
-      '.gif': 'image/gif',
-      '.txt': 'text/plain; charset=utf-8',
-      '.csv': 'text/csv; charset=utf-8',
-      '.doc': 'application/msword',
-      '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      '.ppt': 'application/vnd.ms-powerpoint',
-      '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-      '.xls': 'application/vnd.ms-excel',
-      '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      '.zip': 'application/zip',
-      '.apk': 'application/vnd.android.package-archive',
-    };
-    if (mimeByExt[ext]) {
-      res.type(mimeByExt[ext]);
+    if (FILE_MIME_BY_EXT[ext]) {
+      res.type(FILE_MIME_BY_EXT[ext]);
     }
     if (req.query.download === '1' || ext === '.apk') {
       const requestedName =
@@ -3385,13 +3684,27 @@ async function startServer() {
       return;
     }
 
-    // If an actual uploaded PDF exists in /api/files/upload/, stream that file
-    if (mat.file_url.startsWith('/api/files/upload/')) {
-      const filename = mat.file_url.replace('/api/files/upload/', '');
-      const safePath = resolveSafeUploadPath(UPLOADS_DIR, filename);
+    // If an actual uploaded file exists via /api/files/upload/, stream that file with accurate MIME type
+    const uploadMarker = '/api/files/upload/';
+    const markerIdx = mat.file_url ? mat.file_url.indexOf(uploadMarker) : -1;
+    if (markerIdx !== -1) {
+      const rawAfterMarker = mat.file_url.slice(markerIdx + uploadMarker.length);
+      const rawFilename = rawAfterMarker.split(/[?#]/)[0];
+      let decodedFilename = rawFilename;
+      try {
+        decodedFilename = decodeURIComponent(rawFilename);
+      } catch {
+        decodedFilename = rawFilename;
+      }
+      const safePath = resolveSafeUploadPath(UPLOADS_DIR, decodedFilename);
       if (safePath && fs.existsSync(safePath)) {
-        res.setHeader('Content-Type', 'application/pdf');
-        res.setHeader('Content-Disposition', `inline; filename="${mat.id}.pdf"`);
+        const ext = path.extname(safePath).toLowerCase();
+        const detectedMime = FILE_MIME_BY_EXT[ext] || 'application/octet-stream';
+        const download = req.query.download === '1';
+        const cleanTitle = mat.title.replace(/[^a-zA-Z0-9._ -]/g, '_').slice(0, 64) || mat.id;
+        const outName = ext && !cleanTitle.toLowerCase().endsWith(ext) ? `${cleanTitle}${ext}` : cleanTitle;
+        res.setHeader('Content-Type', detectedMime);
+        res.setHeader('Content-Disposition', `${download ? 'attachment' : 'inline'}; filename="${outName}"`);
         res.sendFile(safePath);
         return;
       }
@@ -3534,6 +3847,7 @@ async function startServer() {
         isEntityUnlockedForUser(req.authUser, t.course_id, unlockedSet, coursesById)
       );
 
+      const isAdmin = req.authUser?.role === 'admin';
       const tests = unlockedRows.map((t) => {
         let questionCount = 0;
         try {
@@ -3549,6 +3863,7 @@ async function startServer() {
         } catch {
           attachments = [];
         }
+        const rawExternalUrl = String((t as any).external_url || '').trim();
         return {
           id: t.id,
           course_id: t.course_id,
@@ -3563,6 +3878,8 @@ async function startServer() {
           created_at: t.created_at || '',
           question_count: questionCount,
           attachments,
+          external_url: isAdmin ? rawExternalUrl : '',
+          has_external_url: Boolean(rawExternalUrl),
           latest_score: t.latest_score,
           last_attempted_at: t.last_attempted_at,
           attempt_count: t.attempt_count,
@@ -3616,6 +3933,8 @@ async function startServer() {
         correctIndex: number;
         marks: number;
         explanation?: string;
+        imageUrl?: string;
+        imageUrls?: string[];
       }>;
       let attachments: Array<{ id: string; name: string; url: string; mimeType: string; sizeLabel?: string }> = [];
       try {
@@ -3627,13 +3946,23 @@ async function startServer() {
 
       // Strip correctIndex for active student attempt unless admin
       const isAdmin = req.authUser?.role === 'admin';
-      const questions = rawQuestions.map((q) => ({
-        id: q.id,
-        question: q.question,
-        options: q.options,
-        marks: q.marks,
-        ...(isAdmin ? { correctIndex: q.correctIndex, explanation: q.explanation } : {}),
-      }));
+      const questions = rawQuestions.map((q) => {
+        const imgs =
+          Array.isArray(q.imageUrls) && q.imageUrls.length > 0
+            ? q.imageUrls.map((u) => String(u).trim()).filter(Boolean)
+            : q.imageUrl && q.imageUrl.trim()
+              ? [q.imageUrl.trim()]
+              : [];
+        return {
+          id: q.id,
+          question: q.question,
+          options: q.options,
+          marks: q.marks,
+          ...(imgs[0] ? { imageUrl: imgs[0] } : {}),
+          ...(imgs.length > 0 ? { imageUrls: imgs } : {}),
+          ...(isAdmin ? { correctIndex: q.correctIndex, explanation: q.explanation } : {}),
+        };
+      });
 
       const attempts = db
         .prepare('SELECT * FROM test_attempts WHERE test_id = ? AND user_id = ? ORDER BY submitted_at DESC')
@@ -3653,6 +3982,8 @@ async function startServer() {
           scheduled_date: row.scheduled_date,
           questions,
           attachments,
+          external_url: isAdmin ? String((row as any).external_url || '') : '',
+          has_external_url: Boolean(String((row as any).external_url || '').trim()),
         },
         attempts,
       });
@@ -3728,6 +4059,8 @@ async function startServer() {
         correctIndex: number;
         marks: number;
         explanation?: string;
+        imageUrl?: string;
+        imageUrls?: string[];
       }>;
       let attachments: Array<{ id: string; name: string; url: string; mimeType: string; sizeLabel?: string }> = [];
       try {
@@ -3741,6 +4074,12 @@ async function startServer() {
         const chosen = typeof parsedAnswers[q.id] === 'number' ? parsedAnswers[q.id] : -1;
         const isSkipped = chosen === -1;
         const isCorrect = !isSkipped && chosen === q.correctIndex;
+        const imgs =
+          Array.isArray(q.imageUrls) && q.imageUrls.length > 0
+            ? q.imageUrls.map((u) => String(u).trim()).filter(Boolean)
+            : q.imageUrl && q.imageUrl.trim()
+              ? [q.imageUrl.trim()]
+              : [];
         return {
           questionId: q.id,
           question: q.question,
@@ -3751,6 +4090,8 @@ async function startServer() {
           isSkipped,
           marks: q.marks,
           explanation: q.explanation || '',
+          imageUrl: imgs[0] || '',
+          imageUrls: imgs,
         };
       });
 
@@ -3799,6 +4140,655 @@ async function startServer() {
       });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load test result.' });
+    }
+  });
+
+  app.post('/api/tests/:id/submit-external', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const row = db.prepare('SELECT * FROM tests WHERE id = ?').get(req.params.id) as
+        | { id: string; course_id: string; total_marks: number; external_url?: string }
+        | undefined;
+      if (!row) {
+        res.status(404).json({ error: 'Test not found.' });
+        return;
+      }
+      const { unlockedSet, coursesById } = getCourseLockMapForUser(req.authUser!);
+      if (!isEntityUnlockedForUser(req.authUser, row.course_id, unlockedSet, coursesById)) {
+        res.status(403).json({
+          error: 'This course is locked. Please enter its Access Key to submit tests.',
+          code: 'COURSE_LOCKED',
+          courseId: row.course_id,
+        });
+        return;
+      }
+      if (!String(row.external_url || '').trim()) {
+        res.status(400).json({ error: 'This endpoint is only for external portal tests.' });
+        return;
+      }
+
+      const timeTakenSeconds = Math.max(1, Math.min(18000, Number(req.body?.timeTakenSeconds || 60)));
+      const nowIso = new Date().toISOString();
+      const attemptId = generateId('att');
+      db.prepare(`
+        INSERT INTO test_attempts (id, test_id, user_id, answers_json, score, total_marks, correct_count, wrong_count, time_taken_seconds, submitted_at)
+        VALUES (?, ?, ?, '{}', 0, ?, 0, 0, ?, ?)
+      `).run(attemptId, row.id, req.authUser!.id, Number(row.total_marks || 0), timeTakenSeconds, nowIso);
+
+      if (req.authUser!.role === 'student') {
+        await syncStudentWithTimeout(req.authUser!.id);
+      }
+
+      res.json({ success: true, attemptId, submittedAt: nowIso });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to record test submission.' });
+    }
+  });
+
+  // ==================== SECURE WEBSITE TEST PORTAL PROXY ====================
+  const PORTAL_UA =
+    'Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36';
+  const PORTAL_GENERIC_ERROR_MSG = 'There is an error in loading the test. Please try again.';
+
+  interface TestPortalTokenPayload {
+    tid: string;
+    uid: string;
+    orig: string;
+    exp: number;
+  }
+
+  const resolveSafeExternalTarget = async (
+    rawUrl: string
+  ): Promise<{ ok: true; url: URL } | { ok: false; status: number; error: string }> => {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return { ok: false, status: 400, error: PORTAL_GENERIC_ERROR_MSG };
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return { ok: false, status: 400, error: PORTAL_GENERIC_ERROR_MSG };
+    }
+    const hostname = parsed.hostname.toLowerCase();
+    if (
+      !hostname ||
+      hostname === 'localhost' ||
+      hostname.endsWith('.local') ||
+      hostname.endsWith('.internal')
+    ) {
+      return { ok: false, status: 403, error: PORTAL_GENERIC_ERROR_MSG };
+    }
+    if (net.isIP(hostname) !== 0) {
+      if (isPrivateIp(hostname)) {
+        return { ok: false, status: 403, error: PORTAL_GENERIC_ERROR_MSG };
+      }
+      return { ok: true, url: parsed };
+    }
+    try {
+      const addrs = await dns.lookup(hostname, { all: true });
+      if (!addrs.length || addrs.some((a) => isPrivateIp(a.address))) {
+        return { ok: false, status: 403, error: PORTAL_GENERIC_ERROR_MSG };
+      }
+      return { ok: true, url: parsed };
+    } catch {
+      return { ok: false, status: 502, error: PORTAL_GENERIC_ERROR_MSG };
+    }
+  };
+
+  const fetchWithSsrfGuard = async (
+    initialUrl: string,
+    opts: {
+      method?: string;
+      headers?: Record<string, string>;
+      body?: Uint8Array | null;
+      timeoutMs?: number;
+      maxRedirects?: number;
+    } = {}
+  ): Promise<{ response: globalThis.Response; finalUrl: URL }> => {
+    const maxRedirects = opts.maxRedirects ?? 5;
+    const timeoutMs = opts.timeoutMs ?? 15000;
+    let currentUrl = initialUrl;
+    let currentMethod = (opts.method || 'GET').toUpperCase();
+    let currentBody = opts.body ?? null;
+
+    for (let hop = 0; hop <= maxRedirects; hop += 1) {
+      const targetCheck = await resolveSafeExternalTarget(currentUrl);
+      if (!targetCheck.ok) {
+        throw new Error(PORTAL_GENERIC_ERROR_MSG);
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      let response: globalThis.Response;
+      try {
+        response = await fetch(targetCheck.url.toString(), {
+          method: currentMethod,
+          headers: opts.headers,
+          body:
+            currentMethod !== 'GET' && currentMethod !== 'HEAD' && currentBody
+              ? (currentBody as unknown as BodyInit)
+              : undefined,
+          redirect: 'manual',
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (
+        response.status === 301 ||
+        response.status === 302 ||
+        response.status === 303 ||
+        response.status === 307 ||
+        response.status === 308
+      ) {
+        const loc = response.headers.get('location');
+        await response.body?.cancel().catch(() => {});
+        if (!loc || hop === maxRedirects) {
+          throw new Error(PORTAL_GENERIC_ERROR_MSG);
+        }
+        const resolvedRedirect = new URL(loc, targetCheck.url);
+        if (response.status !== 307 && response.status !== 308) {
+          currentMethod = 'GET';
+          currentBody = null;
+        }
+        currentUrl = resolvedRedirect.toString();
+        continue;
+      }
+
+      return { response, finalUrl: targetCheck.url };
+    }
+
+    throw new Error(PORTAL_GENERIC_ERROR_MSG);
+  };
+
+  const rewritePortalUrlValue = (
+    rawValue: string,
+    proxyPrefix: string,
+    targetOrigin: string,
+    baseUrl?: string
+  ): string => {
+    const trimmed = rawValue.trim();
+    if (
+      !trimmed ||
+      trimmed.startsWith('#') ||
+      trimmed.startsWith(proxyPrefix) ||
+      /^(?:data:|blob:|javascript:|mailto:|tel:|about:)/i.test(trimmed)
+    ) {
+      return rawValue;
+    }
+    if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+      return `${proxyPrefix}${trimmed}`;
+    }
+    let targetHost = '';
+    try {
+      targetHost = new URL(targetOrigin).host.toLowerCase();
+    } catch {
+      targetHost = '';
+    }
+    if (trimmed.startsWith('//') && targetHost) {
+      const withoutSlashes = trimmed.slice(2);
+      const slashIdx = withoutSlashes.indexOf('/');
+      const hostPart = (slashIdx === -1 ? withoutSlashes : withoutSlashes.slice(0, slashIdx)).toLowerCase();
+      if (hostPart === targetHost) {
+        const rest = slashIdx === -1 ? '/' : withoutSlashes.slice(slashIdx);
+        return `${proxyPrefix}${rest}`;
+      }
+      return rawValue;
+    }
+    if (/^https?:\/\//i.test(trimmed)) {
+      try {
+        const parsed = new URL(trimmed);
+        if (parsed.origin.toLowerCase() === targetOrigin.toLowerCase()) {
+          return `${proxyPrefix}${parsed.pathname}${parsed.search}${parsed.hash}`;
+        }
+      } catch {
+        return rawValue;
+      }
+      return rawValue;
+    }
+    if (baseUrl) {
+      try {
+        const resolved = new URL(trimmed, baseUrl);
+        if (resolved.origin.toLowerCase() === targetOrigin.toLowerCase()) {
+          return `${proxyPrefix}${resolved.pathname}${resolved.search}${resolved.hash}`;
+        }
+      } catch {
+        // leave unparseable values unchanged
+      }
+    }
+    return rawValue;
+  };
+
+  const rewritePortalCssUrls = (
+    css: string,
+    proxyPrefix: string,
+    targetOrigin: string,
+    baseUrl?: string
+  ): string => {
+    let out = css.replace(/url\(\s*(['"]?)([^)'"\s]+)\1\s*\)/gi, (full, quote, rawUrl) => {
+      const nextUrl = rewritePortalUrlValue(rawUrl, proxyPrefix, targetOrigin, baseUrl);
+      if (nextUrl === rawUrl) return full;
+      return `url(${quote}${nextUrl}${quote})`;
+    });
+    out = out.replace(/@import\s+(['"])([^'"]+)\1/gi, (full, quote, rawUrl) => {
+      const nextUrl = rewritePortalUrlValue(rawUrl, proxyPrefix, targetOrigin, baseUrl);
+      if (nextUrl === rawUrl) return full;
+      return `@import ${quote}${nextUrl}${quote}`;
+    });
+    return out;
+  };
+
+  const rewritePortalTagAttributes = (
+    tag: string,
+    proxyPrefix: string,
+    targetOrigin: string,
+    baseUrl?: string
+  ): string => {
+    let updated = tag.replace(
+      /(\s(?:href|src|action|poster|data-src)\s*=\s*)(?:"([^"]*)"|'([^']*)')/gi,
+      (full, prefix, dqVal, sqVal) => {
+        const quote = dqVal !== undefined ? '"' : "'";
+        const rawVal = dqVal !== undefined ? dqVal : sqVal;
+        const nextVal = rewritePortalUrlValue(rawVal, proxyPrefix, targetOrigin, baseUrl);
+        if (nextVal === rawVal) return full;
+        return `${prefix}${quote}${nextVal}${quote}`;
+      }
+    );
+    updated = updated.replace(
+      /(\ssrcset\s*=\s*)(?:"([^"]*)"|'([^']*)')/gi,
+      (full, prefix, dqVal, sqVal) => {
+        const quote = dqVal !== undefined ? '"' : "'";
+        const rawVal = dqVal !== undefined ? dqVal : sqVal;
+        const rewrittenEntries = rawVal
+          .split(',')
+          .map((entry: string) => {
+            const parts = entry.trim().split(/\s+/);
+            if (!parts[0]) return entry;
+            parts[0] = rewritePortalUrlValue(parts[0], proxyPrefix, targetOrigin, baseUrl);
+            return parts.join(' ');
+          })
+          .join(', ');
+        return `${prefix}${quote}${rewrittenEntries}${quote}`;
+      }
+    );
+    if (/^<(?:a|form)[\s>]/i.test(updated)) {
+      updated = updated.replace(/\starget\s*=\s*(?:"(?:_blank|_top|_parent)"|'(?:_blank|_top|_parent)'|(?:_blank|_top|_parent))/gi, ' target="_self"');
+    }
+    return updated;
+  };
+
+  const buildPortalBootstrapScript = (proxyPrefix: string, originalPathAndSearch: string, targetOrigin: string): string => {
+    const safeP = JSON.stringify(proxyPrefix).replace(/</g, '\\u003c');
+    const safeR = JSON.stringify(originalPathAndSearch || '/').replace(/</g, '\\u003c');
+    const safeTO = JSON.stringify(targetOrigin || '').replace(/</g, '\\u003c');
+    return `<script data-ps-portal="1">(function(){var P=${safeP};var R=${safeR};var TO=${safeTO}.toLowerCase();try{if(window.parent&&window.parent!==window){window.parent.postMessage({type:'ps_portal_ready'},'*');}}catch(e){}try{if(R&&typeof history!=='undefined'&&typeof history.replaceState==='function'){history.replaceState(history.state,'',R);}}catch(e){}try{if(typeof navigator!=='undefined'&&navigator.serviceWorker){var swNoop=function(){return Promise.resolve({unregister:function(){return Promise.resolve(true);},update:function(){return Promise.resolve();}});};try{navigator.serviceWorker.register=swNoop;}catch(e1){try{Object.defineProperty(navigator,'serviceWorker',{configurable:true,get:function(){return {register:swNoop,getRegistrations:function(){return Promise.resolve([]);},getRegistration:function(){return Promise.resolve(undefined);},ready:new Promise(function(){}),addEventListener:function(){},removeEventListener:function(){}};}});}catch(e2){}}}}catch(e){}function rw(u){if(typeof u!=='string')return u;var s=u.trim();if(!s||s.charAt(0)==='#'||/^(?:data:|blob:|javascript:|mailto:|tel:|about:)/i.test(s))return u;if(s===P||s.indexOf(P+'/')===0)return u;if(s.charAt(0)==='/'&&s.charAt(1)!=='/')return P+s;try{var b=(window.location&&window.location.href)?window.location.href:(window.location.origin+(R||'/'));var parsed=new URL(s,b);var pOr=parsed.origin.toLowerCase();if((pOr===window.location.origin.toLowerCase()||(TO&&pOr===TO))&&parsed.pathname!==P&&parsed.pathname.indexOf(P+'/')!==0){return P+parsed.pathname+parsed.search+parsed.hash;}}catch(e){}return u;}var origFetch=window.fetch;if(typeof origFetch==='function'){window.fetch=function(input,init){try{if(typeof input==='string'){input=rw(input);}else if(input&&typeof URL!=='undefined'&&input instanceof URL){input=rw(input.href);}else if(input&&typeof Request!=='undefined'&&input instanceof Request){var nu=rw(input.url);if(nu!==input.url){try{input=new Request(nu,input);}catch(reqErr){var nextInit=init?Object.assign({},init):{};if(!nextInit.method)nextInit.method=input.method;if(!nextInit.headers)nextInit.headers=input.headers;if(nextInit.body===undefined&&input.body!==undefined&&input.method!=='GET'&&input.method!=='HEAD'){nextInit.body=input.body;nextInit.duplex='half';}input=new Request(nu,nextInit);}}}}catch(e){}return origFetch.call(this,input,init);};}if(typeof XMLHttpRequest!=='undefined'&&XMLHttpRequest.prototype&&XMLHttpRequest.prototype.open){var origOpen=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,url){try{if(typeof url==='string'){arguments[1]=rw(url);}else if(url&&typeof URL!=='undefined'&&url instanceof URL){arguments[1]=rw(url.href);}}catch(e){}return origOpen.apply(this,arguments);};}if(typeof navigator!=='undefined'&&typeof navigator.sendBeacon==='function'){var origBeacon=navigator.sendBeacon.bind(navigator);navigator.sendBeacon=function(url,data){return origBeacon(typeof url==='string'?rw(url):url,data);};}var urlAttrs={src:1,href:1,action:1,poster:1,'data-src':1};if(typeof Element!=='undefined'&&Element.prototype&&Element.prototype.setAttribute){var origSet=Element.prototype.setAttribute;Element.prototype.setAttribute=function(n,v){try{if(typeof n==='string'&&urlAttrs[n.toLowerCase()]&&typeof v==='string'){v=rw(v);}}catch(e){}return origSet.call(this,n,v);};}function patchProp(proto,prop){try{if(!proto)return;var d=Object.getOwnPropertyDescriptor(proto,prop);if(!d||!d.set||!d.configurable)return;Object.defineProperty(proto,prop,{configurable:true,enumerable:d.enumerable,get:d.get,set:function(v){return d.set.call(this,typeof v==='string'?rw(v):v);}});}catch(e){}}if(typeof HTMLScriptElement!=='undefined')patchProp(HTMLScriptElement.prototype,'src');if(typeof HTMLLinkElement!=='undefined')patchProp(HTMLLinkElement.prototype,'href');if(typeof HTMLImageElement!=='undefined')patchProp(HTMLImageElement.prototype,'src');if(typeof HTMLSourceElement!=='undefined')patchProp(HTMLSourceElement.prototype,'src');if(typeof HTMLMediaElement!=='undefined')patchProp(HTMLMediaElement.prototype,'src');if(typeof HTMLAnchorElement!=='undefined')patchProp(HTMLAnchorElement.prototype,'href');if(typeof HTMLFormElement!=='undefined')patchProp(HTMLFormElement.prototype,'action');window.open=function(){return null;};try{document.addEventListener('contextmenu',function(ev){ev.preventDefault();},true);document.addEventListener('click',function(ev){var el=ev.target&&ev.target.closest?ev.target.closest('a[href]'):null;if(!el)return;var h=el.getAttribute('href')||'';if(!h||h.charAt(0)==='#'||/^javascript:/i.test(h))return;if(/^https?:\\/\\//i.test(h)){try{var lu=new URL(h);if(lu.origin!==window.location.origin&&(!TO||lu.origin.toLowerCase()!==TO)){ev.preventDefault();return;}}catch(e){ev.preventDefault();return;}}var rwHref=rw(h);if(rwHref!==h)el.setAttribute('href',rwHref);var tgt=(el.getAttribute('target')||'').toLowerCase();if(tgt==='_blank'||tgt==='_top'||tgt==='_parent')el.setAttribute('target','_self');},true);document.addEventListener('submit',function(ev){var f=ev.target;if(!f||!f.getAttribute)return;var a=f.getAttribute('action')||'';if(a){var rwa=rw(a);if(rwa!==a)f.setAttribute('action',rwa);}var ft=(f.getAttribute('target')||'').toLowerCase();if(ft==='_blank'||ft==='_top'||ft==='_parent')f.setAttribute('target','_self');},true);}catch(e){}})();</script>`;
+  };
+
+  const rewritePortalHtml = (
+    html: string,
+    proxyPrefix: string,
+    targetOrigin: string,
+    originalPathAndSearch: string,
+    baseUrl?: string
+  ): string => {
+    const tokenized = html.replace(
+      /(<!--[\s\S]*?-->|<script\b[^>]*>[\s\S]*?<\/script>|<style\b[^>]*>[\s\S]*?<\/style>|<[^>]+>)/gi,
+      (segment) => {
+        if (segment.startsWith('<!--')) {
+          return segment;
+        }
+        if (/^<script\b/i.test(segment)) {
+          const openEnd = segment.indexOf('>');
+          if (openEnd === -1) return segment;
+          const openTag = rewritePortalTagAttributes(segment.slice(0, openEnd + 1), proxyPrefix, targetOrigin, baseUrl).replace(
+            /\sintegrity\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi,
+            ''
+          );
+          let scriptBody = segment.slice(openEnd + 1);
+          if (scriptBody.includes('anti-clone-ninja') || scriptBody.includes('window.top.location.replace')) {
+            scriptBody = scriptBody
+              .replace(/window\.top\.location\.replace\s*\([^)]*\)/g, 'void 0')
+              .replace(/if\s*\(\s*!isAllowed\s*\)\s*\{\s*window\.location\.replace\s*\([^)]*\)\s*;?\s*\}/g, '');
+          }
+          return openTag + scriptBody;
+        }
+        if (/^<style\b/i.test(segment)) {
+          const openEnd = segment.indexOf('>');
+          const closeStart = segment.lastIndexOf('</');
+          if (openEnd === -1 || closeStart <= openEnd) return segment;
+          const openTag = segment.slice(0, openEnd + 1);
+          const cssBody = rewritePortalCssUrls(segment.slice(openEnd + 1, closeStart), proxyPrefix, targetOrigin, baseUrl);
+          return openTag + cssBody + segment.slice(closeStart);
+        }
+        if (/^<meta\b/i.test(segment)) {
+          if (
+            /\bhttp-equiv\s*=\s*(?:"(?:content-security-policy|x-frame-options|refresh)"|'(?:content-security-policy|x-frame-options|refresh)'|(?:content-security-policy|x-frame-options|refresh))/i.test(
+              segment
+            )
+          ) {
+            return '';
+          }
+          return rewritePortalTagAttributes(segment, proxyPrefix, targetOrigin, baseUrl);
+        }
+        return rewritePortalTagAttributes(segment, proxyPrefix, targetOrigin, baseUrl).replace(
+          /\sintegrity\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi,
+          ''
+        );
+      }
+    );
+
+    const bootstrap = buildPortalBootstrapScript(proxyPrefix, originalPathAndSearch, targetOrigin);
+    if (/<head\b[^>]*>/i.test(tokenized)) {
+      return tokenized.replace(/<head\b[^>]*>/i, (m) => `${m}${bootstrap}`);
+    }
+    if (/<html\b[^>]*>/i.test(tokenized)) {
+      return tokenized.replace(/<html\b[^>]*>/i, (m) => `${m}<head>${bootstrap}</head>`);
+    }
+    return `${bootstrap}${tokenized}`;
+  };
+
+  const renderPortalErrorHtml = (): string => `<!doctype html>
+<html lang="en" data-ps-portal-error="1">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Test Loading Error</title>
+<script>try{if(window.parent&&window.parent!==window){window.parent.postMessage({type:'ps_portal_error'},'*');}}catch(e){}</script>
+<style>
+  html,body{margin:0;padding:0;height:100%;font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center}
+  .card{max-width:360px;margin:20px;padding:28px 22px;background:#fff;border:1px solid #e2e8f0;border-radius:16px;text-align:center;box-shadow:0 10px 25px rgba(15,23,42,.06)}
+  h1{margin:0 0 8px;font-size:16px;font-weight:700}
+  p{margin:0;font-size:13px;line-height:1.5;color:#475569}
+</style>
+</head>
+<body data-ps-portal-error="1">
+  <div class="card">
+    <h1>Unable to Open Test</h1>
+    <p>${PORTAL_GENERIC_ERROR_MSG}</p>
+  </div>
+</body>
+</html>`;
+
+  app.post('/api/tests/:id/portal-session', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      await syncBatchContentToSqlite(false);
+      let row = db.prepare('SELECT * FROM tests WHERE id = ?').get(req.params.id) as
+        | { id: string; course_id: string; external_url?: string }
+        | undefined;
+      if (!row || !String(row.external_url || '').trim()) {
+        await syncBatchContentToSqlite(true);
+        row = db.prepare('SELECT * FROM tests WHERE id = ?').get(req.params.id) as
+          | { id: string; course_id: string; external_url?: string }
+          | undefined;
+      }
+      if (!row) {
+        res.status(404).json({ error: 'Test not found.' });
+        return;
+      }
+
+      const { unlockedSet, coursesById } = getCourseLockMapForUser(req.authUser!);
+      if (!isEntityUnlockedForUser(req.authUser, row.course_id, unlockedSet, coursesById)) {
+        res.status(403).json({
+          error: 'This course is locked. Please enter its Access Key to attempt tests.',
+          code: 'COURSE_LOCKED',
+          courseId: row.course_id,
+        });
+        return;
+      }
+
+      const rawUrl = String(row.external_url || '').trim();
+      if (!rawUrl) {
+        res.status(400).json({ error: 'This test does not have a website test portal configured.' });
+        return;
+      }
+
+      const safeTarget = await resolveSafeExternalTarget(rawUrl);
+      if (!safeTarget.ok) {
+        res.status(safeTarget.status).json({ error: PORTAL_GENERIC_ERROR_MSG });
+        return;
+      }
+
+      try {
+        const { response: upstream, finalUrl } = await fetchWithSsrfGuard(safeTarget.url.toString(), {
+          method: 'GET',
+          timeoutMs: 12000,
+          headers: {
+            'User-Agent': PORTAL_UA,
+            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.9',
+          },
+        });
+        await upstream.body?.cancel().catch(() => {});
+        if (upstream.status >= 400) {
+          res.status(502).json({ error: PORTAL_GENERIC_ERROR_MSG });
+          return;
+        }
+
+        const token = sealPortalPayload({
+          tid: row.id,
+          uid: req.authUser!.id,
+          orig: finalUrl.origin,
+          exp: Date.now() + 1000 * 60 * 60 * 4,
+        } satisfies TestPortalTokenPayload);
+
+        const entrySuffix = `${finalUrl.pathname || '/'}${finalUrl.search || ''}`;
+        const portalPath = `/api/test-portal/s/${token}${entrySuffix.startsWith('/') ? entrySuffix : `/${entrySuffix}`}`;
+        res.json({ portalPath });
+      } catch {
+        res.status(502).json({ error: PORTAL_GENERIC_ERROR_MSG });
+      }
+    } catch {
+      res.status(500).json({ error: PORTAL_GENERIC_ERROR_MSG });
+    }
+  });
+
+  app.use('/api/test-portal/s/:token', async (req, res) => {
+    const token = String(req.params.token || '').trim();
+    const sessionData = unsealPortalPayload<TestPortalTokenPayload>(token);
+    const methodUpper = req.method.toUpperCase();
+    const wantsHtml = String(req.headers.accept || '').toLowerCase().includes('text/html');
+    const isDocumentNav =
+      methodUpper === 'GET' &&
+      wantsHtml &&
+      !req.headers.rsc &&
+      !req.headers['next-action'] &&
+      !req.headers['next-router-prefetch'] &&
+      !req.headers['next-router-state-tree'];
+
+    if (!sessionData || !sessionData.orig || !sessionData.tid) {
+      if (isDocumentNav) {
+        res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8').send(renderPortalErrorHtml());
+      } else {
+        res.status(403).json({ error: PORTAL_GENERIC_ERROR_MSG });
+      }
+      return;
+    }
+
+    const proxyPrefix = `/api/test-portal/s/${token}`;
+    const rawRelative = req.url && req.url.startsWith('/') ? req.url : `/${req.url || ''}`;
+    let targetUrl: URL;
+    try {
+      targetUrl = new URL(rawRelative, sessionData.orig);
+    } catch {
+      if (isDocumentNav) {
+        res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8').send(renderPortalErrorHtml());
+      } else {
+        res.status(400).json({ error: PORTAL_GENERIC_ERROR_MSG });
+      }
+      return;
+    }
+
+    const skippedReqHeaders = new Set([
+      'host',
+      'connection',
+      'keep-alive',
+      'proxy-authenticate',
+      'proxy-authorization',
+      'te',
+      'trailer',
+      'transfer-encoding',
+      'upgrade',
+      'content-length',
+      'accept-encoding',
+      'origin',
+      'referer',
+      'cookie',
+      'x-forwarded-host',
+      'x-forwarded-for',
+      'x-forwarded-proto',
+      'x-forwarded-port',
+      'sec-fetch-site',
+      'sec-fetch-mode',
+      'sec-fetch-dest',
+      'sec-fetch-user',
+    ]);
+    const forwardHeaders: Record<string, string> = {};
+    for (const [rawKey, rawVal] of Object.entries(req.headers)) {
+      const lowerKey = rawKey.toLowerCase();
+      if (skippedReqHeaders.has(lowerKey) || rawVal === undefined) continue;
+      forwardHeaders[rawKey] = Array.isArray(rawVal) ? rawVal.join(', ') : String(rawVal);
+    }
+    if (!forwardHeaders['user-agent'] && !forwardHeaders['User-Agent']) {
+      forwardHeaders['User-Agent'] = PORTAL_UA;
+    }
+    if (!forwardHeaders.accept && !forwardHeaders.Accept) {
+      forwardHeaders.Accept = '*/*';
+    }
+    if (!forwardHeaders['accept-language'] && !forwardHeaders['Accept-Language']) {
+      forwardHeaders['Accept-Language'] = 'en-US,en;q=0.9';
+    }
+    forwardHeaders.Origin = sessionData.orig;
+    forwardHeaders.Referer = `${sessionData.orig}${targetUrl.pathname}${targetUrl.search}`;
+
+    if (req.headers.cookie) {
+      const filteredCookies = String(req.headers.cookie)
+        .split(';')
+        .map((c) => c.trim())
+        .filter((c) => c && !c.startsWith('prime_study_session='))
+        .join('; ');
+      if (filteredCookies) {
+        forwardHeaders.Cookie = filteredCookies;
+      }
+    }
+
+    let requestBody: Uint8Array | null = null;
+    if (methodUpper !== 'GET' && methodUpper !== 'HEAD') {
+      requestBody = await new Promise<Uint8Array | null>((resolve) => {
+        const chunks: Buffer[] = [];
+        req.on('data', (chunk: Buffer) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+        req.on('end', () => {
+          if (chunks.length === 0) resolve(null);
+          else resolve(new Uint8Array(Buffer.concat(chunks)));
+        });
+        req.on('error', () => resolve(null));
+      });
+    }
+
+    try {
+      const { response: upstream, finalUrl } = await fetchWithSsrfGuard(targetUrl.toString(), {
+        method: methodUpper,
+        headers: forwardHeaders,
+        body: requestBody,
+        timeoutMs: 20000,
+      });
+
+      const contentType = (upstream.headers.get('content-type') || 'application/octet-stream').toLowerCase();
+      const isHtml = contentType.includes('text/html');
+      const isCss = contentType.includes('text/css');
+
+      if (upstream.status >= 400 && (isHtml || isDocumentNav)) {
+        await upstream.body?.cancel().catch(() => {});
+        res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8').send(renderPortalErrorHtml());
+        return;
+      }
+
+      const strippedHeaders = new Set([
+        'x-frame-options',
+        'content-security-policy',
+        'content-security-policy-report-only',
+        'permissions-policy',
+        'cross-origin-embedder-policy',
+        'cross-origin-opener-policy',
+        'cross-origin-resource-policy',
+        'content-encoding',
+        'content-length',
+        'transfer-encoding',
+        'connection',
+        'keep-alive',
+        'set-cookie',
+        'report-to',
+        'reporting-endpoints',
+        'nel',
+      ]);
+
+      upstream.headers.forEach((value, key) => {
+        const lowerKey = key.toLowerCase();
+        if (!strippedHeaders.has(lowerKey)) {
+          if (lowerKey === 'x-action-redirect' || lowerKey === 'x-nextjs-redirect' || lowerKey === 'location') {
+            res.setHeader(key, rewritePortalUrlValue(value, proxyPrefix, finalUrl.origin, finalUrl.toString()));
+          } else {
+            res.setHeader(key, value);
+          }
+        }
+      });
+
+      const rawSetCookies =
+        typeof (upstream.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie === 'function'
+          ? (upstream.headers as unknown as { getSetCookie: () => string[] }).getSetCookie()
+          : [];
+      if (rawSetCookies.length > 0) {
+        const scopedCookies = rawSetCookies
+          .filter((sc) => !sc.trim().toLowerCase().startsWith('prime_study_session='))
+          .map((sc) =>
+            sc
+              .replace(/;\s*domain=[^;]*/gi, '')
+              .replace(/;\s*path=[^;]*/gi, '')
+              .concat(`; Path=${proxyPrefix}`)
+          );
+        if (scopedCookies.length > 0) {
+          res.setHeader('Set-Cookie', scopedCookies);
+        }
+      }
+
+      if (isHtml) {
+        const rawHtml = await upstream.text();
+        const rewritten = rewritePortalHtml(
+          rawHtml,
+          proxyPrefix,
+          finalUrl.origin,
+          `${finalUrl.pathname || '/'}${finalUrl.search || ''}`,
+          finalUrl.toString()
+        );
+        res.status(upstream.status).setHeader('Content-Type', 'text/html; charset=utf-8').send(rewritten);
+        return;
+      }
+
+      if (isCss) {
+        const rawCss = await upstream.text();
+        const rewrittenCss = rewritePortalCssUrls(rawCss, proxyPrefix, finalUrl.origin, finalUrl.toString());
+        res.status(upstream.status).setHeader('Content-Type', upstream.headers.get('content-type') || 'text/css; charset=utf-8').send(rewrittenCss);
+        return;
+      }
+
+      res.status(upstream.status);
+      if (!upstream.body) {
+        res.end();
+        return;
+      }
+      const nodeStream = Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]);
+      nodeStream.on('error', () => {
+        if (!res.headersSent) res.status(502).end();
+        else res.end();
+      });
+      nodeStream.pipe(res);
+    } catch {
+      if (isDocumentNav) {
+        if (!res.headersSent) {
+          res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8').send(renderPortalErrorHtml());
+        }
+      } else if (!res.headersSent) {
+        res.status(502).json({ error: PORTAL_GENERIC_ERROR_MSG });
+      }
     }
   });
 
@@ -3853,6 +4843,8 @@ async function startServer() {
       correctIndex: number;
       marks: number;
       explanation?: string;
+      imageUrl?: string;
+      imageUrls?: string[];
     }>;
     let attachments: Array<{ id: string; name: string; url: string; mimeType: string; sizeLabel?: string }> = [];
     try {
@@ -3878,6 +4870,12 @@ async function startServer() {
           wrongCount += 1;
         }
       }
+      const imgs =
+        Array.isArray(q.imageUrls) && q.imageUrls.length > 0
+          ? q.imageUrls.map((u) => String(u).trim()).filter(Boolean)
+          : q.imageUrl && q.imageUrl.trim()
+            ? [q.imageUrl.trim()]
+            : [];
       return {
         questionId: q.id,
         question: q.question,
@@ -3888,6 +4886,8 @@ async function startServer() {
         isSkipped,
         marks: q.marks,
         explanation: q.explanation || '',
+        imageUrl: imgs[0] || '',
+        imageUrls: imgs,
       };
     });
 
@@ -4598,7 +5598,7 @@ async function startServer() {
     }
     syncDistUiBundleToSupabaseIfChanged({
       cloudPasscode: getServerCloudAdminPasscode(),
-      rebuildIfStale: true,
+      rebuildIfStale: false,
     }).catch(() => {});
 
     const adminUser = db.prepare('SELECT * FROM users WHERE id = ?').get(adminId) as AuthenticatedRequest['authUser'];
@@ -4669,7 +5669,7 @@ async function startServer() {
             await syncAllStudentsWithSupabase(true);
             await syncDistUiBundleToSupabaseIfChanged({
               cloudPasscode: passcode,
-              rebuildIfStale: true,
+              rebuildIfStale: false,
             });
           } catch {
             // Non-blocking background normalization
@@ -4726,7 +5726,7 @@ async function startServer() {
       setServerCloudAdminPasscode(passcode);
       syncDistUiBundleToSupabaseIfChanged({
         cloudPasscode: passcode,
-        rebuildIfStale: true,
+        rebuildIfStale: false,
       }).catch(() => {});
       const freshToken = signSessionToken({ userId: req.authUser!.id, role: 'admin' });
       setSessionCookie(res, freshToken);
@@ -5021,17 +6021,20 @@ async function startServer() {
       const notifMsg = incomingReply || 'Your support ticket has been marked as solved by the Admin.';
 
       db.prepare(
-        `INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
+        `INSERT OR REPLACE INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
          VALUES (?, ?, 'support_reply', ?, ?, 'help_support', ?, ?)`
       ).run(notifId, existing.user_id, notifTitle, notifMsg.slice(0, 500), existing.id, nowIso);
 
-      sendPushToUser(existing.user_id, {
-        title: notifTitle,
-        body: notifMsg.slice(0, 200),
-        tag: `support-${existing.id}`,
-        targetScreen: 'help_support',
-        targetId: existing.id,
-      }).catch(() => {});
+      await Promise.race([
+        sendPushToUser(existing.user_id, {
+          title: notifTitle,
+          body: notifMsg.slice(0, 200),
+          tag: `support-${existing.id}`,
+          targetScreen: 'help_support',
+          targetId: existing.id,
+        }).catch(() => {}),
+        new Promise<void>((resolve) => setTimeout(resolve, 4500)),
+      ]);
 
       const passcode = getServerCloudAdminPasscode();
       if (passcode) {
@@ -5167,7 +6170,7 @@ async function startServer() {
       }).catch(() => {});
 
       db.prepare(`
-        INSERT INTO courses (id, title, class_name, academic_session, description, banner_url, logo_url, price_label, access_key, modules_json, is_active, created_at, updated_at)
+        INSERT OR REPLACE INTO courses (id, title, class_name, academic_session, description, banner_url, logo_url, price_label, access_key, modules_json, is_active, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, 1, ?, ?)
       `).run(id, title, className, academicSession, description, bannerUrl, priceLabel, accessKey, modulesJson, nowIso, nowIso);
       invalidateBatchPullCache();
@@ -5549,7 +6552,7 @@ async function startServer() {
             updated_at: courseIso,
           });
           db.prepare(`
-            INSERT INTO courses (id, title, class_name, academic_session, description, banner_url, logo_url, price_label, access_key, is_active, created_at, updated_at)
+            INSERT OR REPLACE INTO courses (id, title, class_name, academic_session, description, banner_url, logo_url, price_label, access_key, is_active, created_at, updated_at)
             VALUES (?, ?, '10th', '2026-27', 'Complete Class 10th Board Preparation Batch', ?, '', 'Purchase', '', 1, ?, ?)
           `).run(courseId, DEFAULT_COURSE_TITLE, DEFAULT_COURSE_BANNER, courseIso, courseIso);
         }
@@ -5707,7 +6710,7 @@ async function startServer() {
       }
 
       db.prepare(`
-        INSERT INTO study_materials (id, course_id, category, subject, title, description, teacher_name, file_url, video_url, thumbnail_url, duration_seconds, file_size_label, chapter_number, content_body, created_at, folder_id, download_folder_id, attached_note_id, attached_note_title, attached_note_file_url)
+        INSERT OR REPLACE INTO study_materials (id, course_id, category, subject, title, description, teacher_name, file_url, video_url, thumbnail_url, duration_seconds, file_size_label, chapter_number, content_body, created_at, folder_id, download_folder_id, attached_note_id, attached_note_title, attached_note_file_url)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         id,
@@ -5755,17 +6758,20 @@ async function startServer() {
         });
 
         db.prepare(`
-          INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
+          INSERT OR REPLACE INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
           VALUES (?, NULL, ?, ?, ?, 'course_category', ?, ?)
         `).run(ntfId, ntfType, ntfTitle, ntfMsg, category, nowIso);
-        sendPushToAllSubscribers({
-          title: ntfTitle,
-          body: ntfMsg,
-          image: thumbnailUrl,
-          tag: ntfId,
-          targetScreen: 'course_category',
-          targetId: category,
-        }).catch(() => {});
+        await Promise.race([
+          sendPushToAllSubscribers({
+            title: ntfTitle,
+            body: ntfMsg,
+            image: thumbnailUrl,
+            tag: ntfId,
+            targetScreen: 'course_category',
+            targetId: category,
+          }).catch(() => {}),
+          new Promise<void>((resolve) => setTimeout(resolve, 4500)),
+        ]);
       }
 
       invalidateBatchPullCache();
@@ -6179,6 +7185,23 @@ async function startServer() {
     return cleaned;
   }
 
+  function normalizeValidExternalTestUrl(raw: unknown): { url: string; valid: boolean } {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return { url: '', valid: true };
+    if (trimmed.length > 2000) return { url: '', valid: false };
+    const candidate = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) ? trimmed : `https://${trimmed}`;
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return { url: '', valid: false };
+      }
+      if (!parsed.hostname) return { url: '', valid: false };
+      return { url: parsed.toString(), valid: true };
+    } catch {
+      return { url: '', valid: false };
+    }
+  }
+
   app.post('/api/admin/tests', requireAdmin, async (req, res) => {
     try {
       const cloudPasscode = getServerCloudAdminPasscode();
@@ -6200,14 +7223,20 @@ async function startServer() {
       const questions = Array.isArray(req.body?.questions) ? req.body.questions : [];
       const existingAttachments = sanitizeExistingTestAttachments(req.body?.attachments);
       const uploadedFiles = Array.isArray(req.body?.uploadedFiles) ? req.body.uploadedFiles : [];
+      const externalUrlCheck = normalizeValidExternalTestUrl(req.body?.externalUrl ?? req.body?.external_url);
       let thumbnailUrl = String(req.body?.thumbnailUrl || '').trim();
 
       if (title.length < 3 || subject.length < 2) {
         res.status(400).json({ error: 'Test title and subject are required.' });
         return;
       }
-      if (questions.length === 0 && existingAttachments.length === 0 && uploadedFiles.length === 0) {
-        res.status(400).json({ error: 'Add at least one question or upload a test PDF/file.' });
+      if (!externalUrlCheck.valid) {
+        res.status(400).json({ error: 'Invalid Test Website URL. Only http:// and https:// links are supported.' });
+        return;
+      }
+      const externalUrl = externalUrlCheck.url;
+      if (!externalUrl && questions.length === 0 && existingAttachments.length === 0 && uploadedFiles.length === 0) {
+        res.status(400).json({ error: 'Add a test website link, at least one question, or upload a test PDF/file.' });
         return;
       }
 
@@ -6239,14 +7268,23 @@ async function startServer() {
       }
       const finalAttachments = [...existingAttachments, ...newAttachments];
 
-      const sanitizedQuestions = questions.map((q: Record<string, unknown>, idx: number) => ({
-        id: `q_${idx + 1}_${crypto.randomBytes(2).toString('hex')}`,
-        question: String(q.question || '').trim(),
-        options: Array.isArray(q.options) ? q.options.map((o) => String(o).trim()).slice(0, 4) : ['A', 'B', 'C', 'D'],
-        correctIndex: Math.max(0, Math.min(3, Number(q.correctIndex || 0))),
-        marks: Math.max(1, Math.min(20, Number(q.marks || 4))),
-        explanation: String(q.explanation || '').trim(),
-      }));
+      const sanitizedQuestions = questions.map((q: Record<string, unknown>, idx: number) => {
+        const rawImgs = Array.isArray(q.imageUrls)
+          ? (q.imageUrls as unknown[]).map((u) => String(u || '').trim()).filter(Boolean)
+          : typeof q.imageUrl === 'string' && q.imageUrl.trim()
+            ? [q.imageUrl.trim()]
+            : [];
+        return {
+          id: `q_${idx + 1}_${crypto.randomBytes(2).toString('hex')}`,
+          question: String(q.question || '').trim(),
+          options: Array.isArray(q.options) ? q.options.map((o) => String(o).trim()).slice(0, 4) : ['A', 'B', 'C', 'D'],
+          correctIndex: Math.max(0, Math.min(3, Number(q.correctIndex || 0))),
+          marks: Math.max(1, Math.min(20, Number(q.marks || 4))),
+          explanation: String(q.explanation || '').trim(),
+          ...(rawImgs[0] ? { imageUrl: rawImgs[0] } : {}),
+          ...(rawImgs.length > 0 ? { imageUrls: rawImgs } : {}),
+        };
+      });
 
       const totalMarks =
         sanitizedQuestions.length > 0
@@ -6282,6 +7320,7 @@ async function startServer() {
           thumbnail_url: thumbnailUrl,
           attachments: finalAttachments,
           folder_id: folderId,
+          external_url: externalUrl,
         }),
         target_screen: 'admin',
         target_id: id,
@@ -6295,7 +7334,9 @@ async function startServer() {
           ? `${totalMarks} Marks · ${sanitizedQuestions.length} Questions · ${finalAttachments.length} File(s)`
           : sanitizedQuestions.length > 0
             ? `${totalMarks} Marks · ${durationMinutes} mins`
-            : `${finalAttachments.length} Test File(s) · ${durationMinutes} mins`;
+            : externalUrl
+              ? `Online Website Test · ${durationMinutes} mins`
+              : `${finalAttachments.length} Test File(s) · ${durationMinutes} mins`;
       const ntfMsg = `${subject} (${detailSummary}) is now available in Tests.`;
 
       await upsertBatchEntity(cloudPasscode, 'notification', {
@@ -6310,8 +7351,8 @@ async function startServer() {
       });
 
       db.prepare(`
-        INSERT INTO tests (id, course_id, folder_id, title, subject, description, thumbnail_url, duration_minutes, total_marks, scheduled_date, questions_json, attachments_json, is_published, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+        INSERT OR REPLACE INTO tests (id, course_id, folder_id, title, subject, description, thumbnail_url, duration_minutes, total_marks, scheduled_date, questions_json, attachments_json, external_url, is_published, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
       `).run(
         id,
         courseId,
@@ -6325,22 +7366,26 @@ async function startServer() {
         scheduledDate,
         questionsJson,
         attachmentsJson,
+        externalUrl,
         nowIso
       );
 
       db.prepare(`
-        INSERT INTO notifications (id, user_id, type, title, message, thumbnail_url, target_screen, target_id, created_at)
+        INSERT OR REPLACE INTO notifications (id, user_id, type, title, message, thumbnail_url, target_screen, target_id, created_at)
         VALUES (?, NULL, 'new_test', ?, ?, ?, 'tests', ?, ?)
       `).run(ntfId, ntfTitle, ntfMsg, thumbnailUrl, id, nowIso);
 
-      sendPushToAllSubscribers({
-        title: ntfTitle,
-        body: ntfMsg,
-        image: thumbnailUrl,
-        tag: ntfId,
-        targetScreen: 'tests',
-        targetId: id,
-      }).catch(() => {});
+      await Promise.race([
+        sendPushToAllSubscribers({
+          title: ntfTitle,
+          body: ntfMsg,
+          image: thumbnailUrl,
+          tag: ntfId,
+          targetScreen: 'tests',
+          targetId: id,
+        }).catch(() => {}),
+        new Promise<void>((resolve) => setTimeout(resolve, 4500)),
+      ]);
 
       invalidateBatchPullCache();
       res.status(201).json({ success: true, id });
@@ -6399,13 +7444,22 @@ async function startServer() {
           ? sanitizeExistingTestAttachments(req.body.attachments)
           : sanitizeExistingTestAttachments(JSON.parse(existing.attachments_json || '[]'));
       const uploadedFiles = Array.isArray(req.body?.uploadedFiles) ? req.body.uploadedFiles : [];
+      const hasExternalUrlField = req.body?.externalUrl !== undefined || req.body?.external_url !== undefined;
+      const externalUrlCheck = hasExternalUrlField
+        ? normalizeValidExternalTestUrl(req.body?.externalUrl ?? req.body?.external_url)
+        : normalizeValidExternalTestUrl((existing as any).external_url || '');
 
       if (title.length < 3 || subject.length < 2) {
         res.status(400).json({ error: 'Test title and subject are required.' });
         return;
       }
-      if (rawQuestions.length === 0 && baseExistingAttachments.length === 0 && uploadedFiles.length === 0) {
-        res.status(400).json({ error: 'Add at least one question or upload a test PDF/file.' });
+      if (!externalUrlCheck.valid) {
+        res.status(400).json({ error: 'Invalid Test Website URL. Only http:// and https:// links are supported.' });
+        return;
+      }
+      const externalUrl = externalUrlCheck.url;
+      if (!externalUrl && rawQuestions.length === 0 && baseExistingAttachments.length === 0 && uploadedFiles.length === 0) {
+        res.status(400).json({ error: 'Add a test website link, at least one question, or upload a test PDF/file.' });
         return;
       }
 
@@ -6436,14 +7490,23 @@ async function startServer() {
       }
       const finalAttachments = [...baseExistingAttachments, ...newAttachments];
 
-      const sanitizedQuestions = rawQuestions.map((q: Record<string, unknown>, idx: number) => ({
-        id: typeof q.id === 'string' && q.id ? q.id : `q_${idx + 1}_${crypto.randomBytes(2).toString('hex')}`,
-        question: String(q.question || '').trim(),
-        options: Array.isArray(q.options) ? q.options.map((o) => String(o).trim()).slice(0, 4) : ['A', 'B', 'C', 'D'],
-        correctIndex: Math.max(0, Math.min(3, Number(q.correctIndex || 0))),
-        marks: Math.max(1, Math.min(20, Number(q.marks || 4))),
-        explanation: String(q.explanation || '').trim(),
-      }));
+      const sanitizedQuestions = rawQuestions.map((q: Record<string, unknown>, idx: number) => {
+        const rawImgs = Array.isArray(q.imageUrls)
+          ? (q.imageUrls as unknown[]).map((u) => String(u || '').trim()).filter(Boolean)
+          : typeof q.imageUrl === 'string' && q.imageUrl.trim()
+            ? [q.imageUrl.trim()]
+            : [];
+        return {
+          id: typeof q.id === 'string' && q.id ? q.id : `q_${idx + 1}_${crypto.randomBytes(2).toString('hex')}`,
+          question: String(q.question || '').trim(),
+          options: Array.isArray(q.options) ? q.options.map((o) => String(o).trim()).slice(0, 4) : ['A', 'B', 'C', 'D'],
+          correctIndex: Math.max(0, Math.min(3, Number(q.correctIndex || 0))),
+          marks: Math.max(1, Math.min(20, Number(q.marks || 4))),
+          explanation: String(q.explanation || '').trim(),
+          ...(rawImgs[0] ? { imageUrl: rawImgs[0] } : {}),
+          ...(rawImgs.length > 0 ? { imageUrls: rawImgs } : {}),
+        };
+      });
 
       const totalMarks =
         sanitizedQuestions.length > 0
@@ -6478,6 +7541,7 @@ async function startServer() {
           thumbnail_url: thumbnailUrl,
           attachments: finalAttachments,
           folder_id: folderId,
+          external_url: externalUrl,
         }),
         target_screen: 'admin',
         target_id: existing.id,
@@ -6486,7 +7550,7 @@ async function startServer() {
 
       db.prepare(`
         UPDATE tests
-        SET course_id = ?, folder_id = ?, title = ?, subject = ?, description = ?, thumbnail_url = ?, duration_minutes = ?, total_marks = ?, scheduled_date = ?, questions_json = ?, attachments_json = ?
+        SET course_id = ?, folder_id = ?, title = ?, subject = ?, description = ?, thumbnail_url = ?, duration_minutes = ?, total_marks = ?, scheduled_date = ?, questions_json = ?, attachments_json = ?, external_url = ?
         WHERE id = ?
       `).run(
         courseId,
@@ -6500,6 +7564,7 @@ async function startServer() {
         scheduledDate,
         questionsJson,
         attachmentsJson,
+        externalUrl,
         existing.id
       );
 
@@ -6637,7 +7702,7 @@ async function startServer() {
       });
 
       db.prepare(`
-        INSERT INTO live_classes (id, course_id, title, subject, teacher_name, thumbnail_url, scheduled_start, scheduled_end, status_override, meeting_url, recording_url, duration_label, created_at)
+        INSERT OR REPLACE INTO live_classes (id, course_id, title, subject, teacher_name, thumbnail_url, scheduled_start, scheduled_end, status_override, meeting_url, recording_url, duration_label, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         id,
@@ -6656,18 +7721,21 @@ async function startServer() {
       );
 
       db.prepare(`
-        INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
+        INSERT OR REPLACE INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
         VALUES (?, NULL, ?, ?, ?, 'live_classes', ?, ?)
       `).run(ntfId, ntfType, ntfTitle, ntfMsg, id, nowIso);
 
-      sendPushToAllSubscribers({
-        title: ntfTitle,
-        body: ntfMsg,
-        image: thumbnailUrl,
-        tag: ntfId,
-        targetScreen: 'live_classes',
-        targetId: id,
-      }).catch(() => {});
+      await Promise.race([
+        sendPushToAllSubscribers({
+          title: ntfTitle,
+          body: ntfMsg,
+          image: thumbnailUrl,
+          tag: ntfId,
+          targetScreen: 'live_classes',
+          targetId: id,
+        }).catch(() => {}),
+        new Promise<void>((resolve) => setTimeout(resolve, 4500)),
+      ]);
 
       invalidateBatchPullCache();
       res.status(201).json({ success: true, id });
@@ -6819,17 +7887,20 @@ async function startServer() {
           created_at: nowIso,
         });
         db.prepare(`
-          INSERT INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
+          INSERT OR REPLACE INTO notifications (id, user_id, type, title, message, target_screen, target_id, created_at)
           VALUES (?, NULL, 'live_starting', ?, ?, 'live_classes', ?, ?)
         `).run(ntfId, ntfTitle, ntfMsg, existing.id, nowIso);
-        sendPushToAllSubscribers({
-          title: ntfTitle,
-          body: ntfMsg,
-          image: thumbnailUrl,
-          tag: ntfId,
-          targetScreen: 'live_classes',
-          targetId: existing.id,
-        }).catch(() => {});
+        await Promise.race([
+          sendPushToAllSubscribers({
+            title: ntfTitle,
+            body: ntfMsg,
+            image: thumbnailUrl,
+            tag: ntfId,
+            targetScreen: 'live_classes',
+            targetId: existing.id,
+          }).catch(() => {}),
+          new Promise<void>((resolve) => setTimeout(resolve, 4500)),
+        ]);
       }
 
       invalidateBatchPullCache();
@@ -6917,18 +7988,21 @@ async function startServer() {
       }).catch(() => {});
 
       db.prepare(`
-        INSERT INTO notifications (id, user_id, type, title, message, thumbnail_url, target_screen, target_id, created_at)
+        INSERT OR REPLACE INTO notifications (id, user_id, type, title, message, thumbnail_url, target_screen, target_id, created_at)
         VALUES (?, NULL, ?, ?, ?, ?, ?, '', ?)
       `).run(id, type, title, message, thumbnailUrl, targetScreen, nowIso);
 
-      sendPushToAllSubscribers({
-        title,
-        body: message,
-        image: thumbnailUrl,
-        tag: id,
-        targetScreen,
-        targetId: '',
-      }).catch(() => {});
+      await Promise.race([
+        sendPushToAllSubscribers({
+          title,
+          body: message,
+          image: thumbnailUrl,
+          tag: id,
+          targetScreen,
+          targetId: '',
+        }).catch(() => ({ sent: 0, deleted: 0, total: 0 })),
+        new Promise<void>((resolve) => setTimeout(resolve, 6500)),
+      ]);
 
       invalidateBatchPullCache();
       res.status(201).json({ success: true, id });
@@ -7418,15 +8492,35 @@ async function startServer() {
         res.status(400).json({ error: 'Notification title and body are required.' });
         return;
       }
-      await sendPushToAllSubscribers({
-        title,
-        body: bodyText,
-        image: typeof req.body?.image === 'string' ? req.body.image : undefined,
-        tag: typeof req.body?.tag === 'string' ? req.body.tag : undefined,
-        targetScreen: typeof req.body?.targetScreen === 'string' ? req.body.targetScreen : 'home',
-        targetId: typeof req.body?.targetId === 'string' ? req.body.targetId : '',
-      });
-      res.json({ success: true });
+      const targetUserId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
+      if (targetUserId) {
+        await Promise.race([
+          sendPushToUser(targetUserId, {
+            title,
+            body: bodyText,
+            tag: typeof req.body?.tag === 'string' ? req.body.tag : undefined,
+            targetScreen: typeof req.body?.targetScreen === 'string' ? req.body.targetScreen : 'help_support',
+            targetId: typeof req.body?.targetId === 'string' ? req.body.targetId : '',
+          }),
+          new Promise<void>((resolve) => setTimeout(resolve, 6500)),
+        ]);
+        res.json({ success: true, targeted: true });
+        return;
+      }
+      const pushStats = await Promise.race([
+        sendPushToAllSubscribers({
+          title,
+          body: bodyText,
+          image: typeof req.body?.image === 'string' ? req.body.image : undefined,
+          tag: typeof req.body?.tag === 'string' ? req.body.tag : undefined,
+          targetScreen: typeof req.body?.targetScreen === 'string' ? req.body.targetScreen : 'home',
+          targetId: typeof req.body?.targetId === 'string' ? req.body.targetId : '',
+        }),
+        new Promise<{ sent: number; deleted: number; total: number }>((resolve) =>
+          setTimeout(() => resolve({ sent: 0, deleted: 0, total: 0 }), 6500)
+        ),
+      ]);
+      res.json({ success: true, ...pushStats });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to relay push notification.' });
     }
@@ -8008,9 +9102,22 @@ The compiled APK will be output at:
     next();
   });
 
+  // Ensure push Service Worker script never serves stale browser caches
+  app.get('/sw-push.js', (_req, res, next) => {
+    const prodSwPush = path.resolve(distPath, 'sw-push.js');
+    const publicSwPush = path.resolve(process.cwd(), 'public', 'sw-push.js');
+    const target = fs.existsSync(prodSwPush) && isProd ? prodSwPush : publicSwPush;
+    if (fs.existsSync(target)) {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Service-Worker-Allowed', '/');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      return res.sendFile(target);
+    }
+    next();
+  });
+
   // ==================== VITE / STATIC SERVING ====================
-  const useProdStatic = isProd && distIndexExists;
-  if (!useProdStatic && fs.existsSync(path.resolve(process.cwd(), 'src'))) {
+  if (!isProd && fs.existsSync(path.resolve(process.cwd(), 'src'))) {
     // Clean up any stale vite-plugin-pwa dev-dist artifacts so raw index.html is never precached in dev
     const devDistDir = path.resolve(process.cwd(), 'dev-dist');
     if (fs.existsSync(devDistDir)) {
@@ -8063,7 +9170,7 @@ self.addEventListener('activate', (event) => {
       if (fs.existsSync(swPath)) {
         res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
         res.setHeader('Service-Worker-Allowed', '/');
-        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
         return res.sendFile(swPath);
       }
       next();
@@ -8114,7 +9221,7 @@ self.addEventListener('activate', (event) => {
         .finally(() => {
           syncDistUiBundleToSupabaseIfChanged({
             cloudPasscode: getServerCloudAdminPasscode(),
-            rebuildIfStale: !isProd,
+            rebuildIfStale: false,
           }).catch((uiErr) => {
             console.warn('Background UI bundle sync skipped:', uiErr);
           });

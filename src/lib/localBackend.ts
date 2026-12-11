@@ -145,6 +145,7 @@ interface StoredTest {
   scheduled_date: string;
   questions: TestQuestion[];
   attachments?: TestAttachment[];
+  external_url?: string;
   is_published: boolean;
   created_at: string;
 }
@@ -510,6 +511,23 @@ function normalizeProvidedUrl(raw: string): string {
   return `https://${trimmed}`;
 }
 
+function normalizeValidExternalTestUrl(raw: unknown): { url: string; valid: boolean } {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return { url: '', valid: true };
+  if (trimmed.length > 2000) return { url: '', valid: false };
+  const candidate = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { url: '', valid: false };
+    }
+    if (!parsed.hostname) return { url: '', valid: false };
+    return { url: parsed.toString(), valid: true };
+  } catch {
+    return { url: '', valid: false };
+  }
+}
+
 const LOCAL_PRESENCE_TIMEOUT_MS = 25_000;
 const localPresenceLastCloudSync = new Map<string, number>();
 
@@ -803,7 +821,15 @@ async function resolveCloudStudentAuthStateLocal(
 
 function relayPushFromNativeAdmin(
   passcode: string,
-  payload: { title: string; body: string; image?: string; tag?: string; targetScreen?: string; targetId?: string }
+  payload: {
+    userId?: string;
+    title: string;
+    body: string;
+    image?: string;
+    tag?: string;
+    targetScreen?: string;
+    targetId?: string;
+  }
 ): void {
   const cleanPass = passcode.trim();
   if (!cleanPass || !payload.title || !payload.body) return;
@@ -1109,7 +1135,7 @@ async function syncCloudToMemoryDb(db: MemoryDatabase, forceRefresh = false): Pr
   const cloud = await pullBatchContent(forceRefresh);
 
   const courseMetaMap = new Map<string, { access_key?: string; modules?: ReturnType<typeof normalizeCourseModules> }>();
-  const testMetaMap = new Map<string, { thumbnail_url?: string; folder_id?: string; attachments?: TestAttachment[] }>();
+  const testMetaMap = new Map<string, { thumbnail_url?: string; folder_id?: string; external_url?: string; attachments?: TestAttachment[] }>();
   const notifMetaMap = new Map<string, { thumbnail_url?: string }>();
   const cloudMetaFolders: FolderItem[] = [];
   const materialMetaMap = new Map<
@@ -1132,6 +1158,7 @@ async function syncCloudToMemoryDb(db: MemoryDatabase, forceRefresh = false): Pr
           access_key?: string;
           modules?: unknown;
           thumbnail_url?: string;
+          external_url?: string;
           attachments?: TestAttachment[];
           id?: string;
           course_id?: string;
@@ -1158,6 +1185,7 @@ async function syncCloudToMemoryDb(db: MemoryDatabase, forceRefresh = false): Pr
           testMetaMap.set(String(row.target_id), {
             thumbnail_url: String(parsed.thumbnail_url || ''),
             folder_id: String(parsed.folder_id || ''),
+            external_url: String(parsed.external_url || ''),
             attachments: Array.isArray(parsed.attachments) ? parsed.attachments : [],
           });
         } else if (kind === 'notification') {
@@ -1303,6 +1331,7 @@ async function syncCloudToMemoryDb(db: MemoryDatabase, forceRefresh = false): Pr
       scheduled_date: String(t.scheduled_date || ''),
       questions: parsedQuestions,
       attachments: Array.isArray(meta?.attachments) ? meta.attachments : [],
+      external_url: String(meta?.external_url ?? (t as unknown as Record<string, unknown>).external_url ?? '').trim(),
       is_published: t.is_published === undefined ? true : Boolean(t.is_published),
       created_at: String(t.created_at || new Date().toISOString()),
     };
@@ -2321,6 +2350,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
   // ==================== TESTS (SUPABASE CLOUD) ====================
   if (pathname === '/api/tests' && method === 'GET') {
     const user = requireCurrentUser(db);
+    const isAdmin = user.role === 'admin';
     await syncCloudToMemoryDb(db, forceRefreshParam);
     const tests: TestSummary[] = db.tests
       .filter((t) => t.is_published && isEntityUnlockedForLocalUser(db, user, t.course_id))
@@ -2332,6 +2362,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       .map((t) => {
         const userAttempts = db.attempts.filter((a) => a.user_id === user.id && a.test_id === t.id);
         const latest = userAttempts[userAttempts.length - 1];
+        const rawExternalUrl = String(t.external_url || '').trim();
         return {
           id: t.id,
           course_id: t.course_id,
@@ -2346,6 +2377,8 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
           created_at: t.created_at || '',
           question_count: t.questions.length,
           attachments: t.attachments || [],
+          external_url: isAdmin ? rawExternalUrl : '',
+          has_external_url: Boolean(rawExternalUrl),
           latest_score: latest ? latest.score : null,
           last_attempted_at: latest ? latest.submitted_at : null,
           attempt_count: userAttempts.length,
@@ -2371,6 +2404,12 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       const chosen = typeof savedAnswers[q.id] === 'number' ? savedAnswers[q.id] : -1;
       const isSkipped = chosen === -1;
       const isCorrect = !isSkipped && chosen === (q.correctIndex ?? 0);
+      const imgs =
+        Array.isArray(q.imageUrls) && q.imageUrls.length > 0
+          ? q.imageUrls.map((u) => String(u).trim()).filter(Boolean)
+          : q.imageUrl && q.imageUrl.trim()
+            ? [q.imageUrl.trim()]
+            : [];
       return {
         questionId: q.id,
         question: q.question,
@@ -2381,6 +2420,8 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         isSkipped,
         marks: q.marks,
         explanation: q.explanation || '',
+        imageUrl: imgs[0] || '',
+        imageUrls: imgs,
       };
     });
 
@@ -2430,6 +2471,74 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     } as T;
   }
 
+  if (pathname.startsWith('/api/tests/') && pathname.endsWith('/portal-session') && method === 'POST') {
+    const user = requireCurrentUser(db);
+    const testId = pathname.split('/')[3];
+    await syncCloudToMemoryDb(db);
+    let test = db.tests.find((t) => t.id === testId);
+    if (!test || !String(test.external_url || '').trim()) {
+      await syncCloudToMemoryDb(db, true);
+      test = db.tests.find((t) => t.id === testId);
+    }
+    if (!test) throw new Error('Test not found');
+    assertEntityUnlockedLocal(db, user, test.course_id);
+    const rawExternalUrl = String(test.external_url || '').trim();
+    if (!rawExternalUrl) {
+      throw new Error('This test does not have a website test portal configured.');
+    }
+    try {
+      const parsed = new URL(rawExternalUrl);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        throw new Error('Invalid protocol');
+      }
+      return {
+        portalPath: '',
+        nativeDirectUrl: parsed.toString(),
+      } as T;
+    } catch {
+      throw new Error('There is an error in loading the test. Please try again.');
+    }
+  }
+
+  if (pathname.startsWith('/api/tests/') && pathname.endsWith('/submit-external') && method === 'POST') {
+    const user = requireCurrentUser(db);
+    const testId = pathname.split('/')[3];
+    await syncCloudToMemoryDb(db);
+    let test = db.tests.find((t) => t.id === testId);
+    if (!test) {
+      await syncCloudToMemoryDb(db, true);
+      test = db.tests.find((t) => t.id === testId);
+    }
+    if (!test) throw new Error('Test not found');
+    assertEntityUnlockedLocal(db, user, test.course_id);
+    if (!String(test.external_url || '').trim()) {
+      throw new Error('This endpoint is only for external portal tests.');
+    }
+
+    const timeTakenSeconds = Math.max(1, Math.min(18000, Number(body.timeTakenSeconds || 60)));
+    const attemptId = genId('att');
+    db.attempts.push({
+      id: attemptId,
+      test_id: test.id,
+      user_id: user.id,
+      answers: {},
+      score: 0,
+      total_marks: test.total_marks || 0,
+      correct_count: 0,
+      wrong_count: 0,
+      total_questions: 0,
+      time_taken_seconds: timeTakenSeconds,
+      submitted_at: nowIso,
+    });
+
+    await persistNativeState();
+    if (user.role === 'student') {
+      await syncLocalStudentWithTimeout(db, user.id);
+    }
+
+    return { success: true, attemptId, submittedAt: nowIso } as T;
+  }
+
   if (pathname.startsWith('/api/tests/') && pathname.endsWith('/submit') && method === 'POST') {
     const user = requireCurrentUser(db);
     const testId = pathname.split('/')[3];
@@ -2459,6 +2568,12 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
           wrongCount += 1;
         }
       }
+      const imgs =
+        Array.isArray(q.imageUrls) && q.imageUrls.length > 0
+          ? q.imageUrls.map((u) => String(u).trim()).filter(Boolean)
+          : q.imageUrl && q.imageUrl.trim()
+            ? [q.imageUrl.trim()]
+            : [];
       return {
         questionId: q.id,
         question: q.question,
@@ -2469,6 +2584,8 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         isSkipped,
         marks: q.marks,
         explanation: q.explanation || '',
+        imageUrl: imgs[0] || '',
+        imageUrls: imgs,
       };
     });
 
@@ -2567,13 +2684,25 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       total_marks: test.total_marks,
       scheduled_date: test.scheduled_date,
       attachments: test.attachments || [],
-      questions: test.questions.map((q) => ({
-        id: q.id,
-        question: q.question,
-        options: q.options,
-        marks: q.marks,
-        ...(isAdmin ? { correctIndex: q.correctIndex ?? 0, explanation: q.explanation || '' } : {}),
-      })),
+      external_url: isAdmin ? String(test.external_url || '') : '',
+      has_external_url: Boolean(String(test.external_url || '').trim()),
+      questions: test.questions.map((q) => {
+        const imgs =
+          Array.isArray(q.imageUrls) && q.imageUrls.length > 0
+            ? q.imageUrls.map((u) => String(u).trim()).filter(Boolean)
+            : q.imageUrl && q.imageUrl.trim()
+              ? [q.imageUrl.trim()]
+              : [];
+        return {
+          id: q.id,
+          question: q.question,
+          options: q.options,
+          marks: q.marks,
+          ...(imgs[0] ? { imageUrl: imgs[0] } : {}),
+          ...(imgs.length > 0 ? { imageUrls: imgs } : {}),
+          ...(isAdmin ? { correctIndex: q.correctIndex ?? 0, explanation: q.explanation || '' } : {}),
+        };
+      }),
     };
     return { test: detail } as T;
   }
@@ -3234,6 +3363,14 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         created_at: nowIso,
       }).catch(() => {});
       syncSingleStudentToCloud(db, existing.user_id).catch(() => {});
+      relayPushFromNativeAdmin(passcode, {
+        userId: existing.user_id,
+        title: notifTitle,
+        body: notifMsg.slice(0, 200),
+        tag: `support-${existing.id}`,
+        targetScreen: 'help_support',
+        targetId: existing.id,
+      });
     }
 
     return { success: true, ticket: enriched } as T;
@@ -3855,22 +3992,36 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     const uploadedFiles = Array.isArray(body.uploadedFiles)
       ? (body.uploadedFiles as Array<{ name?: string; dataUrl?: string; mimeType?: string; sizeLabel?: string }>)
       : [];
+    const externalUrlCheck = normalizeValidExternalTestUrl(body.externalUrl ?? body.external_url);
 
     if (title.length < 3 || subject.length < 2) {
       throw new Error('Test title and subject are required.');
     }
-    if (rawQuestions.length === 0 && existingAttachments.length === 0 && uploadedFiles.length === 0) {
-      throw new Error('Add at least one question or upload a test PDF/file.');
+    if (!externalUrlCheck.valid) {
+      throw new Error('Invalid Test Website URL. Only http:// and https:// links are supported.');
+    }
+    const externalUrl = externalUrlCheck.url;
+    if (!externalUrl && rawQuestions.length === 0 && existingAttachments.length === 0 && uploadedFiles.length === 0) {
+      throw new Error('Add a test website link, at least one question, or upload a test PDF/file.');
     }
 
-    const questions: TestQuestion[] = rawQuestions.map((q, idx) => ({
-      id: q.id || `q_${idx + 1}_${Date.now().toString(36)}`,
-      question: String(q.question || '').trim(),
-      options: Array.isArray(q.options) ? q.options.map((o) => String(o).trim()).slice(0, 4) : ['A', 'B', 'C', 'D'],
-      correctIndex: Math.max(0, Math.min(3, Number(q.correctIndex || 0))),
-      marks: Math.max(1, Math.min(20, Number(q.marks || 4))),
-      explanation: String(q.explanation || '').trim(),
-    }));
+    const questions: TestQuestion[] = rawQuestions.map((q, idx) => {
+      const rawImgs = Array.isArray(q.imageUrls)
+        ? q.imageUrls.map((u) => String(u || '').trim()).filter(Boolean)
+        : q.imageUrl && String(q.imageUrl).trim()
+          ? [String(q.imageUrl).trim()]
+          : [];
+      return {
+        id: q.id || `q_${idx + 1}_${Date.now().toString(36)}`,
+        question: String(q.question || '').trim(),
+        options: Array.isArray(q.options) ? q.options.map((o) => String(o).trim()).slice(0, 4) : ['A', 'B', 'C', 'D'],
+        correctIndex: Math.max(0, Math.min(3, Number(q.correctIndex || 0))),
+        marks: Math.max(1, Math.min(20, Number(q.marks || 4))),
+        explanation: String(q.explanation || '').trim(),
+        ...(rawImgs[0] ? { imageUrl: rawImgs[0] } : {}),
+        ...(rawImgs.length > 0 ? { imageUrls: rawImgs } : {}),
+      };
+    });
     const totalMarks =
       questions.length > 0
         ? questions.reduce((acc, q) => acc + Number(q.marks || 4), 0)
@@ -3924,6 +4075,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       scheduled_date: String(body.scheduledDate ?? body.scheduled_date ?? nowIso.slice(0, 10)),
       questions,
       attachments: finalAttachments,
+      external_url: externalUrl,
       is_published: true,
       created_at: nowIso,
     };
@@ -3933,7 +4085,9 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         ? `${totalMarks} Marks · ${questions.length} Questions · ${finalAttachments.length} File(s)`
         : questions.length > 0
           ? `${totalMarks} Marks · ${durationMinutes} mins`
-          : `${finalAttachments.length} File(s) attached${totalMarks > 0 ? ` · ${totalMarks} Marks` : ''}`;
+          : externalUrl
+            ? `Online Website Test · ${durationMinutes} mins`
+            : `${finalAttachments.length} File(s) attached${totalMarks > 0 ? ` · ${totalMarks} Marks` : ''}`;
 
     const notif = {
       id: genId('notif'),
@@ -3961,7 +4115,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       is_published: 1,
       created_at: test.created_at,
     });
-    if (thumbnailUrl || finalAttachments.length > 0 || folderId) {
+    if (thumbnailUrl || finalAttachments.length > 0 || folderId || externalUrl) {
       await upsertBatchEntity(passcode, 'notification', {
         id: `meta_${test.id}`,
         user_id: '__entity_meta__',
@@ -3973,6 +4127,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
           thumbnail_url: thumbnailUrl,
           attachments: finalAttachments,
           folder_id: folderId,
+          external_url: externalUrl,
         }),
         target_screen: 'admin',
         target_id: test.id,
@@ -4008,6 +4163,14 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
 
     db.tests.unshift(test);
     db.notifications.unshift(notif);
+    relayPushFromNativeAdmin(passcode, {
+      title: notif.title,
+      body: notif.message,
+      image: thumbnailUrl,
+      tag: notif.id,
+      targetScreen: 'tests',
+      targetId: test.id,
+    });
     invalidateBatchPullCache();
     return { success: true, id: test.id, test } as T;
   }
@@ -4038,22 +4201,39 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
     const uploadedFiles = Array.isArray(body.uploadedFiles)
       ? (body.uploadedFiles as Array<{ name?: string; dataUrl?: string; mimeType?: string; sizeLabel?: string }>)
       : [];
+    const hasExternalUrlField = body.externalUrl !== undefined || body.external_url !== undefined;
+    const externalUrlCheck = hasExternalUrlField
+      ? normalizeValidExternalTestUrl(body.externalUrl ?? body.external_url)
+      : normalizeValidExternalTestUrl(existing.external_url || '');
 
     if (title.length < 3 || subject.length < 2) {
       throw new Error('Test title and subject are required.');
     }
-    if (rawQuestions.length === 0 && baseExistingAttachments.length === 0 && uploadedFiles.length === 0) {
-      throw new Error('Add at least one question or upload a test PDF/file.');
+    if (!externalUrlCheck.valid) {
+      throw new Error('Invalid Test Website URL. Only http:// and https:// links are supported.');
+    }
+    const externalUrl = externalUrlCheck.url;
+    if (!externalUrl && rawQuestions.length === 0 && baseExistingAttachments.length === 0 && uploadedFiles.length === 0) {
+      throw new Error('Add a test website link, at least one question, or upload a test PDF/file.');
     }
 
-    const questions: TestQuestion[] = rawQuestions.map((q, idx) => ({
-      id: q.id || `q_${idx + 1}_${Date.now().toString(36)}`,
-      question: String(q.question || '').trim(),
-      options: Array.isArray(q.options) ? q.options.map((o) => String(o).trim()).slice(0, 4) : ['A', 'B', 'C', 'D'],
-      correctIndex: Math.max(0, Math.min(3, Number(q.correctIndex || 0))),
-      marks: Math.max(1, Math.min(20, Number(q.marks || 4))),
-      explanation: String(q.explanation || '').trim(),
-    }));
+    const questions: TestQuestion[] = rawQuestions.map((q, idx) => {
+      const rawImgs = Array.isArray(q.imageUrls)
+        ? q.imageUrls.map((u) => String(u || '').trim()).filter(Boolean)
+        : q.imageUrl && String(q.imageUrl).trim()
+          ? [String(q.imageUrl).trim()]
+          : [];
+      return {
+        id: q.id || `q_${idx + 1}_${Date.now().toString(36)}`,
+        question: String(q.question || '').trim(),
+        options: Array.isArray(q.options) ? q.options.map((o) => String(o).trim()).slice(0, 4) : ['A', 'B', 'C', 'D'],
+        correctIndex: Math.max(0, Math.min(3, Number(q.correctIndex || 0))),
+        marks: Math.max(1, Math.min(20, Number(q.marks || 4))),
+        explanation: String(q.explanation || '').trim(),
+        ...(rawImgs[0] ? { imageUrl: rawImgs[0] } : {}),
+        ...(rawImgs.length > 0 ? { imageUrls: rawImgs } : {}),
+      };
+    });
     const totalMarks =
       questions.length > 0
         ? questions.reduce((acc, q) => acc + Number(q.marks || 4), 0)
@@ -4111,6 +4291,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       scheduled_date: String(body.scheduledDate ?? existing.scheduled_date),
       questions,
       attachments: finalAttachments,
+      external_url: externalUrl,
     };
 
     await upsertBatchEntity(passcode, 'test', {
@@ -4127,7 +4308,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
       is_published: 1,
       created_at: updated.created_at,
     });
-    if (thumbnailUrl || finalAttachments.length > 0 || nextFolderId) {
+    if (thumbnailUrl || finalAttachments.length > 0 || nextFolderId || externalUrl) {
       await upsertBatchEntity(passcode, 'notification', {
         id: `meta_${updated.id}`,
         user_id: '__entity_meta__',
@@ -4139,6 +4320,7 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
           thumbnail_url: thumbnailUrl,
           attachments: finalAttachments,
           folder_id: nextFolderId,
+          external_url: externalUrl,
         }),
         target_screen: 'admin',
         target_id: updated.id,
@@ -4243,6 +4425,14 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
 
     db.liveClasses.unshift(lc);
     db.notifications.unshift(notif);
+    relayPushFromNativeAdmin(passcode, {
+      title: notif.title,
+      body: notif.message,
+      image: thumbnailUrl,
+      tag: notif.id,
+      targetScreen: 'live_classes',
+      targetId: lc.id,
+    });
     invalidateBatchPullCache();
     return { success: true, id: lc.id, liveClass: lc } as T;
   }
@@ -4331,6 +4521,14 @@ export async function localApiRequest<T>(rawPath: string, options: RequestInit =
         created_at: notif.created_at,
       });
       db.notifications.unshift(notif);
+      relayPushFromNativeAdmin(passcode, {
+        title: notif.title,
+        body: notif.message,
+        image: nextThumbnail,
+        tag: notif.id,
+        targetScreen: 'live_classes',
+        targetId: lc.id,
+      });
     }
 
     invalidateBatchPullCache();

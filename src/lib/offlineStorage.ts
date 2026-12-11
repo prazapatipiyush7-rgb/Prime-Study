@@ -1,6 +1,7 @@
 import { FolderItem, StudyMaterial } from '../types';
 import { getAuthToken } from './api';
 import { generateLocalPdfBlob, isNativeStandalone } from './localBackend';
+import { probePublicBackendServer } from './remoteOrigin';
 import { getGoogleDriveDownloadUrl } from './videoSource';
 
 const OFFLINE_CACHE_NAME = 'prime-study-offline-files-v1';
@@ -192,20 +193,23 @@ export async function listOfflineFolders(key: string): Promise<FolderItem[]> {
   });
 }
 
-interface AndroidStorageBridge {
+export interface AndroidStorageBridge {
   saveFileToDownloads?: (base64Data: string, fileName: string, mimeType: string) => boolean;
+  openFileWithDefaultViewer?: (base64Data: string, fileName: string, mimeType: string) => boolean;
+  openUrlWithDefaultViewer?: (url: string, fileName: string, mimeType: string) => boolean;
+  openInBrowser?: (url: string) => void;
   downloadFileToDevice?: (url: string, fileName: string, mimeType: string) => void;
   requestAppPermissions?: () => void;
   getPermissionStatus?: () => string;
 }
 
-function getAndroidStorageBridge(): AndroidStorageBridge | null {
+export function getAndroidStorageBridge(): AndroidStorageBridge | null {
   if (typeof window === 'undefined') return null;
   const w = window as unknown as { AndroidBridge?: AndroidStorageBridge };
   return w.AndroidBridge || null;
 }
 
-function blobToBase64(blob: Blob): Promise<string> {
+export function blobToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onloadend = () => {
@@ -249,6 +253,7 @@ export async function downloadFileWithProgress(
     fallbackMimeType?: string;
     triggerDeviceSave?: boolean;
     fileName?: string;
+    rejectHtml?: boolean;
   }
 ): Promise<{ blob: Blob; sizeBytes: number; sizeLabel: string; mimeType: string }> {
   if (typeof window === 'undefined') {
@@ -256,8 +261,10 @@ export async function downloadFileWithProgress(
   }
   const onProgress = options?.onProgress;
   const localId = extractLocalMaterialId(url);
+  const nativeStandalone = isNativeStandalone();
+  const publicOrigin = nativeStandalone ? await probePublicBackendServer() : null;
 
-  if (isNativeStandalone() && localId) {
+  if (nativeStandalone && localId && !publicOrigin) {
     const blob = generateLocalPdfBlob(localId);
     onProgress?.({ receivedBytes: blob.size, totalBytes: blob.size, percent: 100 });
     await putIdbFile(url, blob, 'application/pdf');
@@ -283,30 +290,64 @@ export async function downloadFileWithProgress(
   const headers: Record<string, string> = {};
   if (token) headers.Authorization = `Bearer ${token}`;
 
-  const fetchTarget = async (targetUrl: string, useCredentials: boolean): Promise<Response> => {
+  const resolveApiFetchUrl = (rawPath: string): string => {
+    if (rawPath.startsWith('/') && nativeStandalone && publicOrigin) {
+      return `${publicOrigin}${rawPath}`;
+    }
+    return rawPath;
+  };
+
+  const fetchTarget = async (
+    targetUrl: string,
+    includeCredentials: boolean,
+    includeAuthHeader: boolean
+  ): Promise<Response> => {
     const res = await fetch(targetUrl, {
-      credentials: useCredentials ? 'include' : 'omit',
-      headers: useCredentials ? headers : undefined,
+      credentials: includeCredentials ? 'include' : 'omit',
+      headers: includeAuthHeader && token ? headers : undefined,
     });
     if (!res.ok) {
-      throw new Error(`Download failed (HTTP ${res.status})`);
+      throw new Error(`File request failed (HTTP ${res.status})`);
     }
     return res;
   };
 
-  const downloadTargetUrl = getGoogleDriveDownloadUrl(url) || url;
+  const rawTargetUrl = getGoogleDriveDownloadUrl(url) || url;
+  if (rawTargetUrl.startsWith('/api/') && nativeStandalone && !publicOrigin) {
+    throw new Error('Server connection required to open or download this file.');
+  }
+
+  const downloadTargetUrl = resolveApiFetchUrl(rawTargetUrl);
+  const isOwnBackend =
+    rawTargetUrl.startsWith('/') ||
+    downloadTargetUrl.startsWith(window.location.origin) ||
+    Boolean(publicOrigin && downloadTargetUrl.startsWith(publicOrigin));
+  const isExternal = /^https?:\/\//i.test(downloadTargetUrl) && !isOwnBackend;
+
   let response: Response;
-  const isExternal =
-    /^https?:\/\//i.test(downloadTargetUrl) && !downloadTargetUrl.startsWith(window.location.origin);
   try {
-    response = await fetchTarget(downloadTargetUrl, !isExternal);
+    response = await fetchTarget(downloadTargetUrl, !isExternal && !nativeStandalone, isOwnBackend);
   } catch (err) {
     if (isExternal) {
-      const proxyUrl = `/api/files/proxy-download?url=${encodeURIComponent(downloadTargetUrl)}`;
-      response = await fetchTarget(proxyUrl, true);
+      if (nativeStandalone && !publicOrigin) {
+        throw err instanceof Error ? err : new Error('Server connection required to open this file.');
+      }
+      const proxyPath = `/api/files/proxy-download?url=${encodeURIComponent(downloadTargetUrl)}`;
+      const proxyUrl = resolveApiFetchUrl(proxyPath);
+      response = await fetchTarget(proxyUrl, !nativeStandalone, true);
     } else {
-      throw err instanceof Error ? err : new Error('Network error while downloading file.');
+      throw err instanceof Error ? err : new Error('Network error while loading file.');
     }
+  }
+
+  const rawMimeHeader = (response.headers.get('content-type') || '').toLowerCase();
+  const shouldRejectHtml = Boolean(options?.rejectHtml || isOwnBackend || downloadTargetUrl.includes('/api/files/'));
+  if (rawMimeHeader.includes('text/html') && shouldRejectHtml) {
+    const htmlErr = new Error('This resource returned a webpage instead of a direct file.') as Error & {
+      isHtmlResponse?: boolean;
+    };
+    htmlErr.isHtmlResponse = true;
+    throw htmlErr;
   }
 
   const mimeType = response.headers.get('content-type') || options?.fallbackMimeType || 'application/octet-stream';
@@ -523,11 +564,16 @@ export async function hasOfflineCachedFile(url: string): Promise<boolean> {
   return false;
 }
 
-export async function getOfflineCachedBlobUrl(fileUrl: string): Promise<string | null> {
+export async function getOfflineCachedBlob(
+  fileUrl: string
+): Promise<{ blob: Blob; mimeType: string } | null> {
   if (typeof window === 'undefined' || !fileUrl) return null;
   const idb = await getIdbFile(fileUrl);
-  if (idb?.blob) {
-    return URL.createObjectURL(idb.blob);
+  if (idb?.blob && !String(idb.mimeType || idb.blob.type || '').toLowerCase().includes('text/html')) {
+    return {
+      blob: idb.blob,
+      mimeType: idb.mimeType || idb.blob.type || 'application/octet-stream',
+    };
   }
   if ('caches' in window) {
     try {
@@ -535,8 +581,11 @@ export async function getOfflineCachedBlobUrl(fileUrl: string): Promise<string |
       const match = await cache.match(fileUrl);
       if (match) {
         const blob = await match.blob();
-        await putIdbFile(fileUrl, blob, blob.type).catch(() => {});
-        return URL.createObjectURL(blob);
+        const mimeType = (blob.type || match.headers.get('content-type') || 'application/octet-stream').toLowerCase();
+        if (!mimeType.includes('text/html')) {
+          await putIdbFile(fileUrl, blob, mimeType).catch(() => {});
+          return { blob, mimeType };
+        }
       }
     } catch {
       // fall through
@@ -544,9 +593,14 @@ export async function getOfflineCachedBlobUrl(fileUrl: string): Promise<string |
   }
   const localId = extractLocalMaterialId(fileUrl);
   if (isNativeStandalone() && localId) {
-    return URL.createObjectURL(generateLocalPdfBlob(localId));
+    return { blob: generateLocalPdfBlob(localId), mimeType: 'application/pdf' };
   }
   return null;
+}
+
+export async function getOfflineCachedBlobUrl(fileUrl: string): Promise<string | null> {
+  const cached = await getOfflineCachedBlob(fileUrl);
+  return cached ? URL.createObjectURL(cached.blob) : null;
 }
 
 export async function removeOfflineCachedFile(fileUrl: string): Promise<void> {

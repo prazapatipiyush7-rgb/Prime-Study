@@ -167,6 +167,8 @@ export interface TestSummary {
   created_at?: string;
   question_count: number;
   attachments?: TestAttachment[];
+  external_url?: string;
+  has_external_url?: boolean;
   latest_score: number | null;
   last_attempted_at: string | null;
   attempt_count: number;
@@ -179,6 +181,8 @@ export interface TestQuestion {
   marks: number;
   correctIndex?: number;
   explanation?: string;
+  imageUrl?: string;
+  imageUrls?: string[];
 }
 
 export interface TestDetail {
@@ -194,6 +198,8 @@ export interface TestDetail {
   scheduled_date: string;
   questions: TestQuestion[];
   attachments?: TestAttachment[];
+  external_url?: string;
+  has_external_url?: boolean;
 }
 
 export interface TestQuestionBreakdown {
@@ -206,6 +212,8 @@ export interface TestQuestionBreakdown {
   isSkipped?: boolean;
   marks: number;
   explanation: string;
+  imageUrl?: string;
+  imageUrls?: string[];
 }
 
 export interface TestResultResponse {

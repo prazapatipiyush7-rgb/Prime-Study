@@ -27,6 +27,9 @@ import {
 } from 'lucide-react';
 import {
   getNativeAndroidPermissions,
+  hasActiveWebPushSubscription,
+  isAndroidBatteryOptimizationIgnored,
+  requestAndroidBatteryOptimizationExemption,
   requestNotificationPermission,
   sendBrowserNotification,
   subscribeToWebPush,
@@ -1192,37 +1195,25 @@ export const StudyMaterialsHubPage: React.FC<{
                 {errMsg && (
                   <div className="text-[11px] text-red-600 dark:text-red-400 font-medium">{errMsg}</div>
                 )}
-                {m.category === 'notes' ? (
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onOpenPdf(m)}
+                    className="flex-1 min-h-[40px] rounded-xl bg-[#0A192F] text-white text-xs font-semibold flex items-center justify-center gap-2"
+                  >
+                    <FileText className="w-4 h-4 text-amber-400 shrink-0" />
+                    <span>{m.category === 'notes' ? 'Open Notes' : 'Open Material'}</span>
+                  </button>
                   <button
                     type="button"
                     disabled={Boolean(prog)}
                     onClick={() => void handleDownloadDoc(m)}
-                    className="w-full min-h-[40px] px-3.5 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold flex items-center justify-center gap-1.5 hover:bg-amber-300 transition disabled:opacity-60"
+                    className="min-h-[40px] px-3.5 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold flex items-center justify-center gap-1.5 hover:bg-amber-300 transition disabled:opacity-60"
                   >
                     {prog ? <Loader2 className="w-4 h-4 animate-spin shrink-0" /> : <Download className="w-4 h-4 shrink-0" />}
-                    <span>{prog ? `${prog.percent ?? 0}%` : isSaved ? 'Saved · Download Again' : 'Download Notes'}</span>
+                    <span>{prog ? `${prog.percent ?? 0}%` : isSaved ? 'Saved' : 'Download'}</span>
                   </button>
-                ) : (
-                  <div className="flex flex-col sm:flex-row gap-2">
-                    <button
-                      type="button"
-                      onClick={() => onOpenPdf(m)}
-                      className="flex-1 min-h-[40px] rounded-xl bg-[#0A192F] text-white text-xs font-semibold flex items-center justify-center gap-2"
-                    >
-                      <FileText className="w-4 h-4 text-amber-400 shrink-0" />
-                      <span>Open Material</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={Boolean(prog)}
-                      onClick={() => void handleDownloadDoc(m)}
-                      className="min-h-[40px] px-3.5 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold flex items-center justify-center gap-1.5 hover:bg-amber-300 transition disabled:opacity-60"
-                    >
-                      {prog ? <Loader2 className="w-4 h-4 animate-spin shrink-0" /> : <Download className="w-4 h-4 shrink-0" />}
-                      <span>{prog ? `${prog.percent ?? 0}%` : isSaved ? 'Saved' : 'Download'}</span>
-                    </button>
-                  </div>
-                )}
+                </div>
               </div>
             );
           })}
@@ -1606,11 +1597,17 @@ export const SettingsPage: React.FC<{
     return 'denied';
   });
   const [pushSubscribed, setPushSubscribed] = useState(false);
+  const [batteryUnrestricted, setBatteryUnrestricted] = useState<boolean | null>(() =>
+    isAndroidBatteryOptimizationIgnored()
+  );
 
   useEffect(() => {
     let active = true;
     const syncPerms = () => {
       const native = getNativeAndroidPermissions();
+      if (active) {
+        setBatteryUnrestricted(isAndroidBatteryOptimizationIgnored());
+      }
       if (native && active) {
         setNotifPerm(native.notifications);
         setStoragePerm(native.storage);
@@ -1619,15 +1616,23 @@ export const SettingsPage: React.FC<{
       if (active) {
         setNotifPerm(typeof Notification !== 'undefined' ? Notification.permission : 'unsupported');
       }
+      void hasActiveWebPushSubscription().then((subOk) => {
+        if (active) setPushSubscribed(subOk);
+      });
       void getDeviceStoragePermissionStatus().then((st) => {
         if (active) setStoragePerm(st);
       });
     };
     syncPerms();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') syncPerms();
+    };
     window.addEventListener('prime-study-android-permissions', syncPerms);
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       active = false;
       window.removeEventListener('prime-study-android-permissions', syncPerms);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, []);
 
@@ -1639,6 +1644,9 @@ export const SettingsPage: React.FC<{
     if (res === 'granted') {
       const ok = await subscribeToWebPush();
       setPushSubscribed(ok);
+      if (batteryUnrestricted === false) {
+        requestAndroidBatteryOptimizationExemption();
+      }
       sendBrowserNotification(
         'Prime Study Notifications Active',
         'Live classes, tests, and batch announcements will appear here in your status bar.'
@@ -1733,7 +1741,7 @@ export const SettingsPage: React.FC<{
                 Status:{' '}
                 {notifPerm === 'granted'
                   ? pushSubscribed
-                    ? 'Active (Status bar push alerts enabled)'
+                    ? 'Active (Background push alerts enabled)'
                     : 'Enabled (Status bar alerts active)'
                   : notifPerm === 'denied'
                     ? 'Permission required for status bar alerts'
@@ -1741,13 +1749,24 @@ export const SettingsPage: React.FC<{
               </div>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => void handleEnableNotifications()}
-            className="min-h-[40px] px-4 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold shrink-0 self-start sm:self-auto"
-          >
-            {notifPerm === 'granted' ? 'Test Notification' : 'Enable Alerts'}
-          </button>
+          <div className="flex items-center gap-2 shrink-0 self-start sm:self-auto">
+            {batteryUnrestricted === false && (
+              <button
+                type="button"
+                onClick={() => requestAndroidBatteryOptimizationExemption()}
+                className="min-h-[40px] px-3 rounded-xl bg-amber-400 text-[#0A192F] text-xs font-bold shrink-0"
+              >
+                Allow Background Delivery
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleEnableNotifications()}
+              className="min-h-[40px] px-4 rounded-xl bg-[#0A192F] text-amber-400 text-xs font-semibold shrink-0"
+            >
+              {notifPerm === 'granted' ? 'Test Notification' : 'Enable Alerts'}
+            </button>
+          </div>
         </div>
 
         {/* Admin-Only App Testing Mode (Student View Preview) */}
